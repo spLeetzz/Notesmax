@@ -22,6 +22,8 @@ Dialog {
         { key: "Esc", desc: qsTr("Dismiss AI Suggestion") },
         { key: "Ctrl+Space", desc: qsTr("Trigger AI Suggestion") },
         { key: "Ctrl+,", desc: qsTr("AI Autocomplete Settings") },
+        { key: "Ctrl+\\", desc: qsTr("Collections Sidebar") },
+        { key: "Ctrl+Shift+Y", desc: qsTr("Phone Sync & QR") },
         { key: "Ctrl+S", desc: qsTr("Save") },
         { key: "Ctrl+Shift+S", desc: qsTr("Save As") },
         { key: "Ctrl+O", desc: qsTr("Open") },

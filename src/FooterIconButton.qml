@@ -93,6 +93,14 @@ Item {
                 context.bezierCurveTo(9.8, 7.6, 8, 7.7, 8, 9.2);
                 context.moveTo(8, 11.4);
                 context.lineTo(8, 11.5);
+            } else if (control.iconName === "vault") {
+                context.rect(2.5, 3, 11, 10);
+                context.moveTo(6.5, 3);
+                context.lineTo(6.5, 13);
+            } else if (control.iconName === "sync") {
+                context.rect(4.5, 2, 7, 12);
+                context.moveTo(7.2, 11.5);
+                context.lineTo(8.8, 11.5);
             } else {
                 context.moveTo(2.5, 13);
                 context.lineTo(2.5, 3.5);

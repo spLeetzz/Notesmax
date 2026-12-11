@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "aicompleter.h"
+#include "vaultmanager.h"
 
 class MarkdownHighlighter;
 class QFont;
@@ -39,6 +40,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString editorFont READ editorFont WRITE setEditorFont NOTIFY editorFontChanged)
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
     Q_PROPERTY(AiCompleter *ai READ ai CONSTANT)
+    Q_PROPERTY(VaultManager *vault READ vault CONSTANT)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -68,6 +70,7 @@ public:
     void setEditorFont(const QString &family);
     QStringList availableFonts() const;
     AiCompleter *ai() const { return m_ai; }
+    VaultManager *vault() const { return m_vault; }
     static QString defaultEditorFont();
     static QStringList selectableFontFamilies(const QStringList &families);
     static int countWords(const QString &text);
@@ -214,4 +217,5 @@ private:
     QFileSystemWatcher m_themeWatcher;
     QTimer m_themeReloadTimer;
     AiCompleter *m_ai = nullptr;
+    VaultManager *m_vault = nullptr;
 };

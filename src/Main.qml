@@ -30,12 +30,16 @@ ApplicationWindow {
     readonly property real textScale: backend.textScale
     readonly property int editorFontPixelSize: scaledSize(20)
     readonly property int footerHeight: scaledSize(32)
+    property bool sidebarOpen: false
+    readonly property int sidebarWidth: sidebarOpen
+        ? Math.min(scaledSize(250), Math.round(width * 0.35))
+        : 0
     // Never wider than the Flickable's viewport, whatever the floor asks for:
     // a tiling compositor can resize the window below its minimum width.
     readonly property int editorWidth: Math.min(
         Math.round(writerFontMetrics.averageCharacterWidth * 65),
-        Math.max(360, width - Math.round(writerFontMetrics.averageCharacterWidth * 20)),
-        Math.max(0, width - 48))
+        Math.max(360, (width - sidebarWidth) - Math.round(writerFontMetrics.averageCharacterWidth * 20)),
+        Math.max(0, (width - sidebarWidth) - 48))
     property bool closeConfirmed: false
     property bool searchOpen: false
     property bool searchUpdating: false
@@ -235,6 +239,22 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+,"
         onActivated: aiSettingsDialog.open()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+\\"
+        onActivated: {
+            win.sidebarOpen = !win.sidebarOpen;
+            if (win.sidebarOpen) {
+                backend.vault.refresh();
+                backend.vault.refreshSyncStatus();
+            }
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+Y"
+        onActivated: syncDialog.open()
     }
 
     Shortcut {
@@ -464,6 +484,23 @@ ApplicationWindow {
         }
     }
 
+    SyncDialog {
+        id: syncDialog
+        vault: backend.vault
+        darkMode: win.darkMode
+        pageColor: win.pageColor
+        panelColor: win.panelColor
+        textScale: win.textScale
+        textColor: win.textColor
+        strongTextColor: win.textColor
+        mutedColor: win.mutedColor
+        activeButtonColor: backend.themeAccent
+        activeButtonLabelColor: backend.themeAccentForeground
+        containerWidth: win.width
+        containerHeight: win.height
+        onClosed: editor.forceActiveFocus()
+    }
+
     // Right-to-left languages mirror the window; the Translator sets the
     // application's layout direction.
     Item {
@@ -471,11 +508,40 @@ ApplicationWindow {
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
+        VaultSidebar {
+            id: vaultSidebar
+            visible: win.sidebarOpen
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: win.sidebarWidth
+            z: 5
+            vault: backend.vault
+            activeFileUrl: backend.fileUrl.toString()
+            darkMode: win.darkMode
+            panelColor: win.panelColor
+            textColor: win.textColor
+            strongTextColor: win.textColor
+            mutedColor: win.mutedColor
+            accentColor: backend.themeAccent
+            textScale: win.textScale
+            onOpenPageRequested: function(pageUrl) {
+                if (backend.modified) {
+                    win.pendingOpenUrl = pageUrl;
+                    unsavedChangesDialog.open();
+                } else {
+                    backend.open(pageUrl);
+                    editor.forceActiveFocus();
+                }
+            }
+            onSyncRequested: syncDialog.open()
+        }
+
         Flickable {
             id: editorFlick
             objectName: "editorScroll"
             anchors.fill: parent
-            anchors.leftMargin: 24
+            anchors.leftMargin: win.sidebarWidth + 24
             anchors.rightMargin: 24
             // Inset the scrolling area by the footer strip at both ends, so
             // scrolled text never runs under the footer buttons, status, or
@@ -1395,9 +1461,28 @@ ApplicationWindow {
             id: footerStatus
             anchors.left: parent.left
             anchors.bottom: parent.bottom
-            anchors.leftMargin: 12
+            anchors.leftMargin: win.sidebarWidth + 12
             anchors.bottomMargin: 10
             spacing: win.scaledSize(12)
+
+            FooterIconButton {
+                id: vaultButton
+                objectName: "vaultButton"
+                iconName: "vault"
+                size: win.scaledSize(16)
+                iconColor: win.sidebarOpen ? backend.themeAccent : win.mutedColor
+                opacity: win.sidebarOpen ? 0.9 : 0.55
+                tooltip: qsTr("Collections")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
+                onClicked: {
+                    win.sidebarOpen = !win.sidebarOpen;
+                    if (win.sidebarOpen) {
+                        backend.vault.refresh();
+                        backend.vault.refreshSyncStatus();
+                    }
+                }
+            }
 
             // Brighter while there are unsaved changes, as in Plain.
             FooterIconButton {
@@ -1467,6 +1552,19 @@ ApplicationWindow {
                     NumberAnimation { from: 0.45; to: 1.0; duration: 450; easing.type: Easing.InOutSine }
                     NumberAnimation { from: 1.0; to: 0.45; duration: 450; easing.type: Easing.InOutSine }
                 }
+            }
+
+            FooterIconButton {
+                id: syncButton
+                objectName: "syncButton"
+                iconName: "sync"
+                size: win.scaledSize(16)
+                iconColor: backend.vault.syncOnline ? backend.themeAccent : win.mutedColor
+                opacity: backend.vault.syncOnline ? 0.85 : 0.55
+                tooltip: syncDialog.opened ? "" : qsTr("Phone Sync & QR (Ctrl+Shift+Y)")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
+                onClicked: syncDialog.open()
             }
 
             FooterIconButton {

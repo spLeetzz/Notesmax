@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Omawrite</string>
+    <string name="ime_name">Omawrite Keyboard</string>
+    <string name="ime_subtype_en">English (Omawrite)</string>
+    <string name="a11y_service_name">Omawrite Text Vault Watcher</string>
+    <string name="a11y_service_description">Records meaningful typed drafts and deleted text locally on-device (skips password fields, never leaves your phone).</string>
+</resources>

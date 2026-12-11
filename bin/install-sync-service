@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUN_BIN="$(command -v bun || echo "$HOME/.bun/bin/bun")"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_FILE="$UNIT_DIR/omawrite-sync.service"
+
+mkdir -p "$UNIT_DIR"
+cat > "$UNIT_FILE" <<EOF
+[Unit]
+Description=Omawrite Local Vault Sync Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$BUN_BIN run $ROOT_DIR/sync-daemon/server.ts
+Restart=on-failure
+RestartSec=2
+Environment=PATH=$HOME/.bun/bin:/usr/local/bin:/usr/bin
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now omawrite-sync.service
+systemctl --user status omawrite-sync.service --no-pager | head -n 15
