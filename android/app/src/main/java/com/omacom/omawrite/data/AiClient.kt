@@ -55,8 +55,11 @@ class AiClient(private val prefs: PrefsStore) {
 
     suspend fun suggest(prefix: String, suffix: String = ""): String = withContext(Dispatchers.IO) {
         if (!prefs.isAiConfigured) return@withContext ""
-        if (prefix.count { !it.isWhitespace() } < 3) return@withContext ""
-        requestSuggestion(prefix.takeLast(1800), suffix.take(320), allowRetry = true)
+        if (prefix.count { !it.isWhitespace() } < 2) return@withContext ""
+        val totalChars = prefs.aiContextTokens.coerceIn(50, 4000) * 4
+        val maxPrefix = maxOf(120, (totalChars * 85) / 100)
+        val maxSuffix = maxOf(40, totalChars - maxPrefix)
+        requestSuggestion(prefix.takeLast(maxPrefix), suffix.take(maxSuffix), allowRetry = true)
     }
 
     private fun requestSuggestion(prefix: String, suffix: String, allowRetry: Boolean): String {
@@ -71,15 +74,15 @@ class AiClient(private val prefs: PrefsStore) {
                 put("role", "system")
                 put(
                     "content",
-                    "You are a fast inline autocomplete engine in a writing editor.\n" +
-                        "Output ONLY the exact continuation text to insert directly at <CURSOR> — no quotes, no markdown fences, no commentary, never repeat text before or after <CURSOR>.\n" +
-                        "Normally suggest the next 1 to 4 natural words. Only when the continuation is very clear or idiomatic, finish the current sentence.\n" +
-                        "Match spacing (include a leading space only when needed). Stay on one line."
+                    "Inline autocomplete engine. Output ONLY the text to insert at <CURSOR> (no quotes, fences, commentary, or repeated text).\n" +
+                        "Use ASD-STE100 (Simplified Technical English): simple everyday approved words with one clear meaning and one part of speech, active voice, clear grammar, consistent technical nouns/verbs, and NEVER use em dashes (—) or en dashes (–).\n" +
+                        "Suggest the next 1-4 natural words, or finish the current sentence if obvious. Always output a natural continuation.\n" +
+                        "Start with a leading space if <CURSOR> follows a completed word with no trailing space. Stay on one line."
                 )
             })
             put(JSONObject().apply {
                 put("role", "user")
-                put("content", "Complete from <CURSOR>:\n\n$prefix<CURSOR>$suffix")
+                put("content", "Complete at <CURSOR>:\n$prefix<CURSOR>$suffix")
             })
         }
 
@@ -177,8 +180,23 @@ class AiClient(private val prefs: PrefsStore) {
                     break
                 }
             }
+            // Never allow em dashes or en dashes (ASD-STE100 plain style)
+            out = out.replace(Regex("\\s*[\\u2014\\u2013]\\s*"), ", ")
+
             if (prefix.isNotEmpty() && prefix.last().isWhitespace()) {
                 out = out.trimStart(' ')
+            } else if (prefix.isNotEmpty() && out.isNotEmpty() && !out.first().isWhitespace()) {
+                val prevCh = prefix.last()
+                val firstCh = out.first()
+                if (prevCh in ".,!?:;)]" && firstCh.isLetterOrDigit()) {
+                    out = " $out"
+                } else if (prevCh.isLetterOrDigit() && firstCh.isLetter()) {
+                    val firstToken = out.takeWhile { it.isLetter() || it == '\'' }.lowercase()
+                    val boundary = firstToken.length == out.length || !out[firstToken.length].isLetterOrDigit()
+                    if (firstCh.isUpperCase() || (boundary && firstToken in STANDALONE_STARTERS)) {
+                        out = " $out"
+                    }
+                }
             }
             // Strip suffix overlap
             if (suffix.isNotEmpty() && out.isNotEmpty()) {
@@ -193,5 +211,18 @@ class AiClient(private val prefs: PrefsStore) {
             out = out.trimEnd()
             return if (out.isBlank()) "" else out.take(240)
         }
+
+        private val STANDALONE_STARTERS = setOf(
+            "the", "a", "an", "and", "or", "but", "is", "are", "was", "were", "be", "been",
+            "being", "to", "of", "in", "on", "at", "for", "with", "from", "by", "about", "as",
+            "into", "that", "this", "these", "those", "it", "it's", "you", "you're", "we", "we're",
+            "they", "they're", "he", "she", "i", "i'm", "my", "your", "our", "their", "not", "no",
+            "do", "does", "did", "don't", "can", "can't", "could", "will", "won't", "would",
+            "should", "must", "may", "have", "has", "had", "if", "when", "where", "what", "why",
+            "how", "who", "which", "so", "then", "than", "just", "very", "more", "most", "all",
+            "some", "any", "now", "here", "there", "also", "still", "even", "only", "because",
+            "while", "before", "after", "use", "make", "get", "go", "take", "give", "need",
+            "want", "know", "think", "see", "work", "works", "help", "keep", "show",
+        )
     }
 }

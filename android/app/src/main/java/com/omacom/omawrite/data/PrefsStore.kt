@@ -52,6 +52,10 @@ class PrefsStore(context: Context) {
         get() = prefs.getString("ai_model", "") ?: ""
         set(value) = prefs.edit().putString("ai_model", value.trim()).apply()
 
+    var aiContextTokens: Int
+        get() = prefs.getInt("ai_context_tokens", 400).coerceIn(50, 4000)
+        set(value) = prefs.edit().putInt("ai_context_tokens", value.coerceIn(50, 4000)).apply()
+
     var floatingPillEnabled: Boolean
         get() = prefs.getBoolean("floating_pill_enabled", true)
         set(value) = prefs.edit().putBoolean("floating_pill_enabled", value).apply()

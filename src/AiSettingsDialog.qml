@@ -21,6 +21,7 @@ Dialog {
 
     property bool draftEnabled: true
     property bool draftMouseFlickAccept: true
+    property int draftContextTokens: 400
     property string draftBaseUrl: ""
     property string draftApiKey: ""
     property string draftModel: ""
@@ -46,6 +47,7 @@ Dialog {
         if (ai) {
             var chosenModel = modelInput.text.trim();
             ai.mouseFlickAccept = draftMouseFlickAccept;
+            ai.contextTokens = draftContextTokens;
             ai.configure(draftEnabled, baseUrlInput.text.trim(),
                          apiKeyInput.text.trim(), chosenModel);
         }
@@ -62,7 +64,7 @@ Dialog {
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     implicitWidth: Math.round(640 * textScale)
-    implicitHeight: Math.round(680 * textScale)
+    implicitHeight: Math.round(720 * textScale)
     width: Math.max(0, Math.min(implicitWidth, containerWidth - 32))
     height: Math.max(0, Math.min(implicitHeight, containerHeight - 32))
     x: Math.round((containerWidth - width) / 2)
@@ -73,6 +75,7 @@ Dialog {
         if (ai) {
             draftEnabled = ai.enabled;
             draftMouseFlickAccept = ai.mouseFlickAccept;
+            draftContextTokens = ai.contextTokens;
             draftBaseUrl = ai.baseUrl;
             draftApiKey = ai.apiKey;
             draftModel = ai.model;
@@ -622,6 +625,42 @@ Dialog {
                             }
                         }
                     }
+                }
+            }
+
+            // Context tokens slider (50 - 4000, default 400)
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 4
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label {
+                        text: qsTr("CONTEXT WINDOW")
+                        color: root.mutedColor
+                        font.family: "IBM Plex Mono"
+                        font.pixelSize: root.scaledSize(10)
+                        font.bold: true
+                    }
+                    Item { Layout.fillWidth: true }
+                    Label {
+                        text: qsTr("%1 tokens").arg(root.draftContextTokens)
+                        color: root.strongTextColor
+                        font.family: "IBM Plex Mono"
+                        font.pixelSize: root.scaledSize(11)
+                        font.bold: true
+                    }
+                }
+
+                Slider {
+                    id: contextSlider
+                    objectName: "aiContextSlider"
+                    Layout.fillWidth: true
+                    from: 50
+                    to: 4000
+                    stepSize: 50
+                    value: root.draftContextTokens
+                    onMoved: root.draftContextTokens = Math.round(value)
                 }
             }
 

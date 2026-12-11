@@ -1626,6 +1626,45 @@ ApplicationWindow {
                 }
             }
 
+            Rectangle {
+                id: aiQuickToggle
+                objectName: "aiQuickToggle"
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: aiQuickLabel.implicitWidth + 12
+                implicitHeight: win.scaledSize(18)
+                color: backend.ai.active
+                    ? Qt.rgba(backend.themeAccent.r, backend.themeAccent.g, backend.themeAccent.b, 0.22)
+                    : "transparent"
+                border.color: backend.ai.active
+                    ? backend.themeAccent
+                    : (win.darkMode ? "#383838" : "#c8c8c8")
+                border.width: 1
+                radius: 3
+
+                Label {
+                    id: aiQuickLabel
+                    anchors.centerIn: parent
+                    text: backend.ai.enabled ? qsTr("AI On") : qsTr("AI Off")
+                    color: backend.ai.active ? backend.themeAccent : win.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(9)
+                    font.bold: backend.ai.active
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        if (!backend.ai.configured) {
+                            aiSettingsDialog.open();
+                        } else {
+                            backend.ai.enabled = !backend.ai.enabled;
+                            editor.forceActiveFocus();
+                        }
+                    }
+                }
+            }
+
             FooterIconButton {
                 id: syncButton
                 objectName: "syncButton"

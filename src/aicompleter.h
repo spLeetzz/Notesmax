@@ -17,6 +17,7 @@ class AiCompleter : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY settingsChanged)
     Q_PROPERTY(bool mouseFlickAccept READ mouseFlickAccept WRITE setMouseFlickAccept NOTIFY settingsChanged)
+    Q_PROPERTY(int contextTokens READ contextTokens WRITE setContextTokens NOTIFY settingsChanged)
     Q_PROPERTY(bool configured READ configured NOTIFY settingsChanged)
     Q_PROPERTY(bool active READ active NOTIFY settingsChanged)
     Q_PROPERTY(QString baseUrl READ baseUrl NOTIFY settingsChanged)
@@ -41,6 +42,8 @@ public:
     void setEnabled(bool enabled);
     bool mouseFlickAccept() const { return m_mouseFlickAccept; }
     void setMouseFlickAccept(bool enabled);
+    int contextTokens() const { return m_contextTokens; }
+    void setContextTokens(int tokens);
     bool configured() const;
     bool active() const { return m_enabled && configured(); }
     QString baseUrl() const { return m_baseUrl; }
@@ -112,6 +115,7 @@ private:
 
     bool m_enabled = true;
     bool m_mouseFlickAccept = true;
+    int m_contextTokens = 400;
     QString m_baseUrl;
     QString m_apiKey;
     QString m_model;

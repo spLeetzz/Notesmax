@@ -1,4 +1,5 @@
 {
+  "%1 tokens": "%1 tokens",
   "%n Words": {
     "one": "%n Word",
     "other": "%n Words"
@@ -12,6 +13,8 @@
   "AI Autocomplete (Ctrl+,)": "AI Autocomplete (Ctrl+,)",
   "AI Autocomplete Settings": "AI Autocomplete Settings",
   "AI error: %1": "AI error: %1",
+  "AI Off": "AI Off",
+  "AI On": "AI On",
   "AI: %1 (Ctrl+,)": "AI: %1 (Ctrl+,)",
   "All": "All",
   "All files": "All files",
@@ -26,6 +29,7 @@
   "COLLECTIONS": "COLLECTIONS",
   "Collections": "Collections",
   "Collections Sidebar": "Collections Sidebar",
+  "CONTEXT WINDOW": "CONTEXT WINDOW",
   "Controls": "Controls",
   "Controls & Shortcuts (F1)": "Controls & Shortcuts (F1)",
   "Copied as HTML.": "Copied as HTML.",

@@ -37,6 +37,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -1130,6 +1131,7 @@ private fun SyncAndSettingsScreen(
     var shortCode by remember { mutableStateOf("") }
 
     var aiEnabled by remember { mutableStateOf(prefs.aiEnabled) }
+    var aiContextTokens by remember { mutableStateOf(prefs.aiContextTokens) }
     var aiBaseUrl by remember { mutableStateOf(prefs.aiBaseUrl) }
     var aiApiKey by remember { mutableStateOf(prefs.aiApiKey) }
     var aiModel by remember { mutableStateOf(prefs.aiModel) }
@@ -1313,9 +1315,20 @@ private fun SyncAndSettingsScreen(
                     }
                 }
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Context Window", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                Text("$aiContextTokens tokens", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+            Slider(
+                value = aiContextTokens.toFloat(),
+                onValueChange = { aiContextTokens = (it.toInt() / 50) * 50 },
+                valueRange = 50f..4000f,
+                modifier = Modifier.fillMaxWidth()
+            )
             Button(
                 onClick = {
                     prefs.aiEnabled = aiEnabled
+                    prefs.aiContextTokens = aiContextTokens
                     prefs.aiBaseUrl = aiBaseUrl
                     prefs.aiApiKey = aiApiKey
                     prefs.aiModel = aiModel

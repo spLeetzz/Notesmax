@@ -16,16 +16,18 @@
 
 namespace {
 
-constexpr int defaultDebounceMs = 240;
+constexpr int defaultDebounceMs = 200;
 constexpr int completionTimeoutMs = 15000;
 constexpr int modelsTimeoutMs = 15000;
-constexpr int maxPrefixChars = 2400;
-constexpr int maxSuffixChars = 480;
+constexpr int defaultContextTokens = 400;
+constexpr int minContextTokens = 50;
+constexpr int maxContextTokens = 4000;
 constexpr int maxSuggestionChars = 240;
-constexpr int minNonWhitespacePrefixChars = 3;
+constexpr int minNonWhitespacePrefixChars = 2;
 
 const QString enabledSetting = QStringLiteral("ai/enabled");
 const QString mouseFlickSetting = QStringLiteral("ai/mouseFlickAccept");
+const QString contextTokensSetting = QStringLiteral("ai/contextTokens");
 const QString baseUrlSetting = QStringLiteral("ai/baseUrl");
 const QString apiKeySetting = QStringLiteral("ai/apiKey");
 const QString modelSetting = QStringLiteral("ai/model");
@@ -33,13 +35,17 @@ const QString defaultBaseUrl = QStringLiteral("https://api.openai.com/v1");
 
 QString systemPrompt() {
     return QStringLiteral(
-        "You are a fast inline autocomplete engine in a Markdown writing editor.\n"
-        "Output ONLY the exact continuation text to insert directly at <CURSOR> — no quotes, no markdown fences, no commentary, and never repeat text already before or after <CURSOR>.\n"
-        "Normally suggest the next 1 to 4 natural words. Only when the continuation is very clear or idiomatic, finish the rest of the current sentence.\n"
-        "Match the writer's language, voice, and spacing (include a leading space only when needed). Stay on one line.");
+        "Inline autocomplete engine. Output ONLY the text to insert at <CURSOR> (no quotes, fences, commentary, or repeated text).\n"
+        "Use ASD-STE100 (Simplified Technical English): simple everyday approved words with one clear meaning and one part of speech, active voice, clear grammar, consistent technical nouns/verbs, and NEVER use em dashes (—) or en dashes (–).\n"
+        "Suggest the next 1-4 natural words, or finish the current sentence if obvious. Always output a natural continuation.\n"
+        "Start with a leading space if <CURSOR> follows a completed word with no trailing space. Stay on one line.");
 }
 
-QString buildUserPrompt(const QString &prefix, const QString &suffix) {
+QString buildUserPrompt(const QString &prefix, const QString &suffix, int contextTokens) {
+    const int totalChars = qBound(minContextTokens, contextTokens, maxContextTokens) * 4;
+    const int maxPrefixChars = qMax(120, (totalChars * 85) / 100);
+    const int maxSuffixChars = qMax(40, totalChars - maxPrefixChars);
+
     const QString clippedPrefix = prefix.size() > maxPrefixChars
         ? prefix.right(maxPrefixChars)
         : prefix;
@@ -48,8 +54,8 @@ QString buildUserPrompt(const QString &prefix, const QString &suffix) {
         : suffix;
 
     QString prompt;
-    prompt.reserve(clippedPrefix.size() + clippedSuffix.size() + 64);
-    prompt += QStringLiteral("Complete from <CURSOR>:\n\n");
+    prompt.reserve(clippedPrefix.size() + clippedSuffix.size() + 32);
+    prompt += QStringLiteral("Complete at <CURSOR>:\n");
     prompt += clippedPrefix;
     prompt += QStringLiteral("<CURSOR>");
     prompt += clippedSuffix;
@@ -168,6 +174,15 @@ void AiCompleter::setMouseFlickAccept(bool enabled) {
     emit settingsChanged();
 }
 
+void AiCompleter::setContextTokens(int tokens) {
+    const int bounded = qBound(minContextTokens, tokens, maxContextTokens);
+    if (m_contextTokens == bounded)
+        return;
+    m_contextTokens = bounded;
+    saveSettings();
+    emit settingsChanged();
+}
+
 void AiCompleter::configure(bool enabled, const QString &baseUrl,
                             const QString &apiKey, const QString &model) {
     const QString normalizedUrl = normalizeBaseUrl(baseUrl);
@@ -189,6 +204,9 @@ void AiCompleter::loadSettings() {
     QSettings settings;
     m_enabled = settings.value(enabledSetting, true).toBool();
     m_mouseFlickAccept = settings.value(mouseFlickSetting, true).toBool();
+    m_contextTokens = qBound(minContextTokens,
+                             settings.value(contextTokensSetting, defaultContextTokens).toInt(),
+                             maxContextTokens);
     const QString savedUrl = normalizeBaseUrl(settings.value(baseUrlSetting).toString());
     m_baseUrl = savedUrl.isEmpty() ? defaultBaseUrl : savedUrl;
     m_apiKey = settings.value(apiKeySetting).toString().trimmed();
@@ -199,6 +217,7 @@ void AiCompleter::saveSettings() {
     QSettings settings;
     settings.setValue(enabledSetting, m_enabled);
     settings.setValue(mouseFlickSetting, m_mouseFlickAccept);
+    settings.setValue(contextTokensSetting, m_contextTokens);
     settings.setValue(baseUrlSetting, m_baseUrl);
     settings.setValue(apiKeySetting, m_apiKey);
     settings.setValue(modelSetting, m_model);
@@ -376,10 +395,74 @@ QString AiCompleter::sanitizeSuggestion(const QString &raw, const QString &prefi
         }
     }
 
+    // Never allow em dashes (—) or en dashes (–) in replies (STE plain style).
+    out.replace(QRegularExpression(QStringLiteral("\\s*[\\x{2014}\\x{2013}]\\s*")), QStringLiteral(", "));
+    out.replace(QRegularExpression(QStringLiteral("^,\\s+")), QStringLiteral(", "));
+
     // Avoid duplicate leading whitespace when prefix already ends with whitespace.
     if (!prefix.isEmpty() && prefix.back().isSpace()) {
         while (!out.isEmpty() && out.front() == QLatin1Char(' '))
             out.remove(0, 1);
+    } else if (!prefix.isEmpty() && !out.isEmpty() && !out.front().isSpace()) {
+        const QChar prevCh = prefix.back();
+        const QChar firstCh = out.front();
+        const bool prevClosingPunct = prevCh == QLatin1Char('.') || prevCh == QLatin1Char(',')
+            || prevCh == QLatin1Char('!') || prevCh == QLatin1Char('?')
+            || prevCh == QLatin1Char(':') || prevCh == QLatin1Char(';')
+            || prevCh == QLatin1Char(')') || prevCh == QLatin1Char(']');
+        if (prevClosingPunct && isWordChar(firstCh)) {
+            out.prepend(QLatin1Char(' '));
+        } else if (isWordChar(prevCh) && firstCh.isLetter()) {
+            // Detect standalone next words when models omit leading space (e.g. "how" + "are you").
+            int wordEnd = 0;
+            while (wordEnd < out.size() && (out.at(wordEnd).isLetter() || out.at(wordEnd) == QLatin1Char('\'')))
+                ++wordEnd;
+            const QString firstToken = out.left(wordEnd).toLower();
+            const bool tokenEndsAtBoundary = (wordEnd == out.size())
+                || out.at(wordEnd).isSpace()
+                || !isWordChar(out.at(wordEnd));
+            static const QSet<QString> standaloneStarters = {
+                QStringLiteral("the"), QStringLiteral("a"), QStringLiteral("an"),
+                QStringLiteral("and"), QStringLiteral("or"), QStringLiteral("but"),
+                QStringLiteral("is"), QStringLiteral("are"), QStringLiteral("was"),
+                QStringLiteral("were"), QStringLiteral("be"), QStringLiteral("been"),
+                QStringLiteral("being"), QStringLiteral("to"), QStringLiteral("of"),
+                QStringLiteral("in"), QStringLiteral("on"), QStringLiteral("at"),
+                QStringLiteral("for"), QStringLiteral("with"), QStringLiteral("from"),
+                QStringLiteral("by"), QStringLiteral("about"), QStringLiteral("as"),
+                QStringLiteral("into"), QStringLiteral("that"), QStringLiteral("this"),
+                QStringLiteral("these"), QStringLiteral("those"), QStringLiteral("it"),
+                QStringLiteral("it's"), QStringLiteral("you"), QStringLiteral("you're"),
+                QStringLiteral("we"), QStringLiteral("we're"), QStringLiteral("they"),
+                QStringLiteral("they're"), QStringLiteral("he"), QStringLiteral("she"),
+                QStringLiteral("i"), QStringLiteral("i'm"), QStringLiteral("my"),
+                QStringLiteral("your"), QStringLiteral("our"), QStringLiteral("their"),
+                QStringLiteral("not"), QStringLiteral("no"), QStringLiteral("do"),
+                QStringLiteral("does"), QStringLiteral("did"), QStringLiteral("don't"),
+                QStringLiteral("can"), QStringLiteral("can't"), QStringLiteral("could"),
+                QStringLiteral("will"), QStringLiteral("won't"), QStringLiteral("would"),
+                QStringLiteral("should"), QStringLiteral("must"), QStringLiteral("may"),
+                QStringLiteral("have"), QStringLiteral("has"), QStringLiteral("had"),
+                QStringLiteral("if"), QStringLiteral("when"), QStringLiteral("where"),
+                QStringLiteral("what"), QStringLiteral("why"), QStringLiteral("how"),
+                QStringLiteral("who"), QStringLiteral("which"), QStringLiteral("so"),
+                QStringLiteral("then"), QStringLiteral("than"), QStringLiteral("just"),
+                QStringLiteral("very"), QStringLiteral("more"), QStringLiteral("most"),
+                QStringLiteral("all"), QStringLiteral("some"), QStringLiteral("any"),
+                QStringLiteral("now"), QStringLiteral("here"), QStringLiteral("there"),
+                QStringLiteral("also"), QStringLiteral("still"), QStringLiteral("even"),
+                QStringLiteral("only"), QStringLiteral("because"), QStringLiteral("while"),
+                QStringLiteral("before"), QStringLiteral("after"), QStringLiteral("use"),
+                QStringLiteral("make"), QStringLiteral("get"), QStringLiteral("go"),
+                QStringLiteral("take"), QStringLiteral("give"), QStringLiteral("need"),
+                QStringLiteral("want"), QStringLiteral("know"), QStringLiteral("think"),
+                QStringLiteral("see"), QStringLiteral("work"), QStringLiteral("works"),
+                QStringLiteral("help"), QStringLiteral("keep"), QStringLiteral("show"),
+            };
+            if (firstCh.isUpper() || (tokenEndsAtBoundary && standaloneStarters.contains(firstToken))) {
+                out.prepend(QLatin1Char(' '));
+            }
+        }
     }
 
     // Cap to at most one sentence so chatty models never flood the editor.
@@ -789,7 +872,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     });
     messages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("user")},
-        {QStringLiteral("content"), buildUserPrompt(prefix, suffix)},
+        {QStringLiteral("content"), buildUserPrompt(prefix, suffix, m_contextTokens)},
     });
 
     QJsonObject payload{
@@ -878,8 +961,12 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
 
         setLastError(QString());
         const QString cleaned = sanitizeSuggestion(rawText, prefix, suffix);
-        if (!cleaned.isEmpty())
+        if (!cleaned.isEmpty()) {
             setSuggestion(cleaned, anchor);
+        } else if (allowRetry && rawText.trimmed().isEmpty()) {
+            // Rare empty reply from a reasoning model — retry once cleanly.
+            sendPendingCompletion(false);
+        }
     });
 }
 

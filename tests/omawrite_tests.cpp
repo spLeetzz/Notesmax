@@ -4800,6 +4800,22 @@ private slots:
                  QStringLiteral(" the,"));
         QCOMPARE(AiCompleter::extractNextWordChunk(QStringLiteral(" quick.")),
                  QStringLiteral(" quick."));
+
+        // Missing leading space after a completed word is fixed automatically, while mid-word suffixes stay attached.
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("are you doing"),
+                     QStringLiteral("how"), QString()),
+                 QStringLiteral(" are you doing"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("ing a note"),
+                     QStringLiteral("I am writ"), QString()),
+                 QStringLiteral("ing a note"));
+
+        // Em dashes and en dashes are replaced cleanly (ASD-STE100 plain style).
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("works — very fast"),
+                     QStringLiteral("this "), QString()),
+                 QStringLiteral("works, very fast"));
     }
 
     void aiSettingsDialogLaysOutWithoutOverlap() {

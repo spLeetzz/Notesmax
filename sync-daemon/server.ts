@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { hostname, homedir, networkInterfaces } from "node:os";
 import { basename, dirname, join, normalize, relative, resolve, sep } from "node:path";
-import { ClipboardBridge } from "./clipboard";
+import { ClipboardBridge, type ClipboardProvider } from "./clipboard";
 
 export interface PairedDevice {
   id: string;
@@ -28,6 +28,7 @@ export interface SyncServerOptions {
   host?: string;
   omawriteConfPath?: string;
   enableSystemClipboard?: boolean;
+  clipboardProvider?: ClipboardProvider;
 }
 
 interface PendingPair {
@@ -216,7 +217,10 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   let tombstones: Record<string, number> = loadJson<Record<string, number>>(tombstonesFile, {});
   let settings: SyncSettings = loadJson<SyncSettings>(settingsFile, { shareAiOnPair: true });
   let pendingPair: PendingPair | null = null;
-  const clipboard = new ClipboardBridge(options.enableSystemClipboard ?? true);
+  const clipboard = new ClipboardBridge(
+    options.enableSystemClipboard ?? true,
+    options.clipboardProvider,
+  );
 
   function persistDevices() {
     saveJson(devicesFile, devices, true);
@@ -313,6 +317,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             port: srv.port,
             host: hostname(),
             vaultDir,
+            clipboardProvider: clipboard.providerName,
             urls: discoverUrls(srv.port),
             shareAiOnPair: settings.shareAiOnPair,
             pairedDevices: devices.map((d) => ({
