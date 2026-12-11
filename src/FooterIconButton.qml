@@ -79,6 +79,13 @@ Item {
                 context.lineTo(13, 13.5);
                 context.moveTo(5, 9.5);
                 context.lineTo(11, 9.5);
+            } else if (control.iconName === "ai") {
+                context.moveTo(8, 2);
+                context.quadraticCurveTo(8, 8, 14, 8);
+                context.quadraticCurveTo(8, 8, 8, 14);
+                context.quadraticCurveTo(8, 8, 2, 8);
+                context.quadraticCurveTo(8, 8, 8, 2);
+                context.closePath();
             } else {
                 context.moveTo(2.5, 13);
                 context.lineTo(2.5, 3.5);

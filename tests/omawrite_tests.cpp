@@ -23,6 +23,7 @@
 #include "cli.h"
 
 #include "backend.h"
+#include "aicompleter.h"
 #include "markdownhighlighter.h"
 #include "portalfilepicker.h"
 #include "translator.h"
@@ -30,11 +31,14 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QTcpServer>
+#include <QTcpSocket>
 
 class FakePortalRequest : public QObject {
     Q_OBJECT
@@ -4539,6 +4543,248 @@ private slots:
         QObject *keep = dialog->findChild<QObject *>(QStringLiteral("keepButton"));
         QVERIFY(keep);
         QTRY_VERIFY(keep->property("activeFocus").toBool());
+    }
+
+    void aiFetchesModelsAndPersistsSettings() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QString seenAuth;
+        QString seenPath;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &seenAuth, &seenPath]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                const QStringList lines = headers.split(QStringLiteral("\r\n"));
+                if (!lines.isEmpty()) {
+                    const QStringList parts = lines.first().split(QLatin1Char(' '));
+                    if (parts.size() >= 2)
+                        seenPath = parts.at(1);
+                }
+                for (const QString &line : lines) {
+                    if (line.startsWith(QStringLiteral("Authorization:"), Qt::CaseInsensitive))
+                        seenAuth = line.mid(14).trimmed();
+                }
+
+                const QByteArray payload = R"({"data":[{"id":"gpt-4o-mini"},{"id":"claude-3.5-haiku"},{"id":"gpt-4o-mini"}]})";
+                const QByteArray response =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Connection: close\r\n"
+                    "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                sock->write(response);
+                sock->flush();
+                sock->disconnectFromHost();
+                delete buf;
+            });
+        });
+
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        QVERIFY(ai);
+
+        ai->fetchModels(baseUrl, QStringLiteral("sk-test-key"));
+        QTRY_COMPARE(ai->fetchingModels(), false);
+        QCOMPARE(seenPath, QStringLiteral("/v1/models"));
+        QCOMPARE(seenAuth, QStringLiteral("Bearer sk-test-key"));
+        QCOMPARE(ai->fetchError(), QString());
+        QCOMPARE(ai->availableModels(),
+                 QStringList({QStringLiteral("claude-3.5-haiku"), QStringLiteral("gpt-4o-mini")}));
+
+        ai->configure(true, baseUrl + QStringLiteral("/"), QStringLiteral("sk-test-key"),
+                      QStringLiteral("gpt-4o-mini"));
+        QVERIFY(ai->active());
+        QCOMPARE(ai->baseUrl(), baseUrl);
+
+        // Fresh instance reloads persisted settings cleanly.
+        AiCompleter reloaded;
+        QCOMPARE(reloaded.enabled(), true);
+        QCOMPARE(reloaded.baseUrl(), baseUrl);
+        QCOMPARE(reloaded.apiKey(), QStringLiteral("sk-test-key"));
+        QCOMPARE(reloaded.model(), QStringLiteral("gpt-4o-mini"));
+        QVERIFY(reloaded.active());
+
+        // Clear AI settings so later tests stay unaffected.
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiGhostTextTabAcceptsFullAndCtrlRightAcceptsWordByWord() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        QString seenModel;
+        QString completionReply = QStringLiteral("fox jumps over the lazy dog.");
+
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &completionRequests, &seenModel, &completionReply]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                const QByteArray body = buf->mid(headerEnd + 4);
+                if (body.size() < contentLength)
+                    return;
+
+                ++completionRequests;
+                const QJsonObject reqObj = QJsonDocument::fromJson(body).object();
+                seenModel = reqObj.value(QStringLiteral("model")).toString();
+
+                const QJsonObject respObj{
+                    {QStringLiteral("choices"), QJsonArray{
+                        QJsonObject{{QStringLiteral("message"), QJsonObject{
+                            {QStringLiteral("role"), QStringLiteral("assistant")},
+                            {QStringLiteral("content"), completionReply},
+                        }}},
+                    }},
+                };
+                const QByteArray payload = QJsonDocument(respObj).toJson(QJsonDocument::Compact);
+                const QByteArray response =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Connection: close\r\n"
+                    "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                sock->write(response);
+                sock->flush();
+                sock->disconnectFromHost();
+                delete buf;
+            });
+        });
+
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+        Backend backend;
+        backend.ai()->setDebounceMs(15);
+        backend.ai()->configure(true, baseUrl, QStringLiteral("sk-inline"),
+                                QStringLiteral("fast-writer-model"));
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        QVERIFY(QMetaObject::invokeMethod(editor, "forceActiveFocus"));
+        QTRY_VERIFY(editor->hasActiveFocus());
+
+        const auto typeText = [window](const QByteArray &text) {
+            for (char ch : text)
+                QTest::keyClick(window, ch);
+        };
+
+        typeText("The quick brown ");
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral("fox jumps over the lazy dog."));
+        QCOMPARE(completionRequests, 1);
+        QCOMPARE(seenModel, QStringLiteral("fast-writer-model"));
+
+        auto *ghostText = window->findChild<QQuickItem *>(QStringLiteral("aiGhostText"));
+        QVERIFY(ghostText);
+        QTRY_VERIFY(ghostText->property("visible").toBool());
+        QVERIFY(ghostText->property("text").toString().startsWith(QStringLiteral("fox")));
+
+        // Typing matching prefix consumes ghost text with zero extra network call.
+        typeText("fo");
+        QCOMPARE(backend.ai()->suggestion(), QStringLiteral("x jumps over the lazy dog."));
+        QCOMPARE(completionRequests, 1);
+
+        // Ctrl+Right accepts next word chunk ("x"), then next (" jumps").
+        QTest::keyClick(window, Qt::Key_Right, Qt::ControlModifier);
+        QCOMPARE(backend.documentText(), QStringLiteral("The quick brown fox"));
+        QCOMPARE(backend.ai()->suggestion(), QStringLiteral(" jumps over the lazy dog."));
+        QCOMPARE(completionRequests, 1);
+
+        QTest::keyClick(window, Qt::Key_Right, Qt::ControlModifier);
+        QCOMPARE(backend.documentText(), QStringLiteral("The quick brown fox jumps"));
+        QCOMPARE(backend.ai()->suggestion(), QStringLiteral(" over the lazy dog."));
+        QCOMPARE(completionRequests, 1);
+
+        // Tab accepts the full remaining suggestion in one shot.
+        QTest::keyClick(window, Qt::Key_Tab);
+        QCOMPARE(backend.documentText(), QStringLiteral("The quick brown fox jumps over the lazy dog."));
+        QCOMPARE(backend.ai()->hasSuggestion(), false);
+
+        // Escape dismisses an active suggestion cleanly.
+        completionReply = QStringLiteral(" And it stayed warm.");
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" And it stayed warm."));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(backend.ai()->hasSuggestion(), false);
+
+        // Bare Right arrow at end of line accepts the full suggestion.
+        completionReply = QStringLiteral(" All day long.");
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" All day long."));
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(backend.documentText(),
+                 QStringLiteral("The quick brown fox jumps over the lazy dog. All day long."));
+        QCOMPARE(backend.ai()->hasSuggestion(), false);
+
+        // Moving mouse to the right across the editor accepts the suggestion; moving left does not.
+        completionReply = QStringLiteral(" Every single time.");
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" Every single time."));
+        const QPointF editorOrigin = editor->mapToScene(QPointF(0, 0));
+        const int y = qRound(editorOrigin.y() + 24);
+        const int x0 = qRound(editorOrigin.x() + 140);
+        // Move left: should not accept.
+        QTest::mouseMove(window, QPoint(x0, y));
+        QTest::mouseMove(window, QPoint(x0 - 50, y));
+        QTest::mouseMove(window, QPoint(x0 - 110, y));
+        QCOMPARE(backend.ai()->suggestion(), QStringLiteral(" Every single time."));
+        // Move right: should accept.
+        QTest::mouseMove(window, QPoint(x0 - 110, y));
+        QTest::mouseMove(window, QPoint(x0 - 60, y));
+        QTest::mouseMove(window, QPoint(x0 - 10, y));
+        QTRY_COMPARE(backend.documentText(),
+                     QStringLiteral("The quick brown fox jumps over the lazy dog. All day long. Every single time."));
+        QCOMPARE(backend.ai()->hasSuggestion(), false);
+
+        backend.ai()->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiSanitizesOverlapsReasoningTagsAndSentenceCap() {
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("<think>hmm</think> going to the store. Then we walked home."),
+                     QStringLiteral("I was "), QString()),
+                 QStringLiteral("going to the store."));
+
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("brown fox jumps"),
+                     QStringLiteral("The quick brown "), QString()),
+                 QStringLiteral("fox jumps"));
+
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral(" fast and smooth"),
+                     QStringLiteral("typing"), QStringLiteral(" and smooth")),
+                 QStringLiteral(" fast"));
+
+        QCOMPARE(AiCompleter::extractNextWordChunk(QStringLiteral(" the, quick.")),
+                 QStringLiteral(" the,"));
+        QCOMPARE(AiCompleter::extractNextWordChunk(QStringLiteral(" quick.")),
+                 QStringLiteral(" quick."));
     }
 
 private:

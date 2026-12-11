@@ -1,0 +1,903 @@
+#include "aicompleter.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileDevice>
+#include <QFontMetricsF>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QRegularExpression>
+#include <QSet>
+#include <QSettings>
+#include <QUrl>
+
+namespace {
+
+constexpr int defaultDebounceMs = 240;
+constexpr int completionTimeoutMs = 15000;
+constexpr int modelsTimeoutMs = 15000;
+constexpr int maxPrefixChars = 2400;
+constexpr int maxSuffixChars = 480;
+constexpr int maxSuggestionChars = 240;
+constexpr int minNonWhitespacePrefixChars = 3;
+
+const QString enabledSetting = QStringLiteral("ai/enabled");
+const QString mouseFlickSetting = QStringLiteral("ai/mouseFlickAccept");
+const QString baseUrlSetting = QStringLiteral("ai/baseUrl");
+const QString apiKeySetting = QStringLiteral("ai/apiKey");
+const QString modelSetting = QStringLiteral("ai/model");
+const QString defaultBaseUrl = QStringLiteral("https://api.openai.com/v1");
+
+QString systemPrompt() {
+    return QStringLiteral(
+        "You are an inline ghost-text autocomplete engine inside a distraction-free Markdown writing editor.\n"
+        "Continue the writer's text seamlessly from the exact <CURSOR> position.\n"
+        "Rules:\n"
+        "- Return ONLY the exact text to insert at <CURSOR> — no quotes, no markdown fences, no commentary, no labels.\n"
+        "- Never repeat any text that already appears immediately before <CURSOR> or immediately after <CURSOR>.\n"
+        "- Match the writer's language, voice, capitalization, and spacing. Include a leading space ONLY when needed to separate from the preceding word.\n"
+        "- Normally suggest only the next 1 to 4 words.\n"
+        "- ONLY when you are very confident in the continuation (an obvious phrase, idiomatic completion, or clear finish to the current thought), complete the rest of the current sentence.\n"
+        "- Never output more than one sentence and never start a new paragraph.\n"
+        "- If no natural continuation exists, return an empty string.");
+}
+
+QString buildUserPrompt(const QString &prefix, const QString &suffix) {
+    const QString clippedPrefix = prefix.size() > maxPrefixChars
+        ? prefix.right(maxPrefixChars)
+        : prefix;
+    const QString clippedSuffix = suffix.size() > maxSuffixChars
+        ? suffix.left(maxSuffixChars)
+        : suffix;
+
+    QString prompt;
+    prompt.reserve(clippedPrefix.size() + clippedSuffix.size() + 64);
+    prompt += QStringLiteral("Complete from <CURSOR>:\n\n");
+    prompt += clippedPrefix;
+    prompt += QStringLiteral("<CURSOR>");
+    prompt += clippedSuffix;
+    return prompt;
+}
+
+bool isWordChar(QChar ch) {
+    return ch.isLetterOrNumber() || ch == QLatin1Char('_');
+}
+
+bool isSentenceTerminator(QChar ch) {
+    return ch == QLatin1Char('.') || ch == QLatin1Char('!') || ch == QLatin1Char('?')
+        || ch == QChar(0x3002) || ch == QChar(0xFF01) || ch == QChar(0xFF1F);
+}
+
+QString stripReasoningTags(const QString &input) {
+    static const QRegularExpression thinkBlock(
+        QStringLiteral("<think>[\\s\\S]*?</think>"),
+        QRegularExpression::CaseInsensitiveOption);
+    QString out = input;
+    out.remove(thinkBlock);
+    const int unclosed = out.indexOf(QStringLiteral("<think>"), 0, Qt::CaseInsensitive);
+    if (unclosed >= 0)
+        out = out.left(unclosed);
+    return out;
+}
+
+QString extractApiErrorMessage(const QByteArray &body, const QString &fallback) {
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    if (doc.isObject()) {
+        const QJsonObject root = doc.object();
+        const QJsonValue errVal = root.value(QStringLiteral("error"));
+        if (errVal.isObject()) {
+            const QString msg = errVal.toObject().value(QStringLiteral("message")).toString().trimmed();
+            if (!msg.isEmpty())
+                return msg;
+        } else if (errVal.isString() && !errVal.toString().trimmed().isEmpty()) {
+            return errVal.toString().trimmed();
+        }
+        const QString msg = root.value(QStringLiteral("message")).toString().trimmed();
+        if (!msg.isEmpty())
+            return msg;
+    }
+    return fallback;
+}
+
+} // namespace
+
+AiCompleter::AiCompleter(QObject *parent)
+    : QObject(parent)
+    , m_baseUrl(defaultBaseUrl) {
+    m_debounceTimer.setSingleShot(true);
+    m_debounceTimer.setInterval(defaultDebounceMs);
+    connect(&m_debounceTimer, &QTimer::timeout, this, &AiCompleter::sendPendingCompletion);
+
+    loadSettings();
+}
+
+AiCompleter::~AiCompleter() {
+    abortCompletionRequest();
+    abortModelsRequest();
+}
+
+bool AiCompleter::configured() const {
+    const QString url = normalizeBaseUrl(m_baseUrl);
+    if (url.isEmpty() || m_model.trimmed().isEmpty())
+        return false;
+    return !m_apiKey.trimmed().isEmpty() || isLocalBaseUrl(url);
+}
+
+QVariantList AiCompleter::baseUrlPresets() const {
+    auto preset = [](const QString &name, const QString &url, bool needsKey) {
+        return QVariantMap{
+            {QStringLiteral("name"), name},
+            {QStringLiteral("url"), url},
+            {QStringLiteral("needsKey"), needsKey},
+        };
+    };
+
+    return QVariantList{
+        preset(QStringLiteral("OpenAI"), QStringLiteral("https://api.openai.com/v1"), true),
+        preset(QStringLiteral("OpenRouter"), QStringLiteral("https://openrouter.ai/api/v1"), true),
+        preset(QStringLiteral("Groq"), QStringLiteral("https://api.groq.com/openai/v1"), true),
+        preset(QStringLiteral("Cerebras"), QStringLiteral("https://api.cerebras.ai/v1"), true),
+        preset(QStringLiteral("Together"), QStringLiteral("https://api.together.xyz/v1"), true),
+        preset(QStringLiteral("Fireworks"), QStringLiteral("https://api.fireworks.ai/inference/v1"), true),
+        preset(QStringLiteral("DeepSeek"), QStringLiteral("https://api.deepseek.com/v1"), true),
+        preset(QStringLiteral("xAI"), QStringLiteral("https://api.x.ai/v1"), true),
+        preset(QStringLiteral("Mistral"), QStringLiteral("https://api.mistral.ai/v1"), true),
+        preset(QStringLiteral("Gemini"), QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai"), true),
+        preset(QStringLiteral("Ollama"), QStringLiteral("http://localhost:11434/v1"), false),
+        preset(QStringLiteral("LM Studio"), QStringLiteral("http://localhost:1234/v1"), false),
+    };
+}
+
+void AiCompleter::setDebounceMs(int ms) {
+    m_debounceTimer.setInterval(qMax(0, ms));
+}
+
+void AiCompleter::setEnabled(bool enabled) {
+    if (m_enabled == enabled)
+        return;
+    m_enabled = enabled;
+    saveSettings();
+    if (!active())
+        dismiss();
+    emit settingsChanged();
+}
+
+void AiCompleter::setMouseFlickAccept(bool enabled) {
+    if (m_mouseFlickAccept == enabled)
+        return;
+    m_mouseFlickAccept = enabled;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void AiCompleter::configure(bool enabled, const QString &baseUrl,
+                            const QString &apiKey, const QString &model) {
+    const QString normalizedUrl = normalizeBaseUrl(baseUrl);
+    const QString cleanKey = apiKey.trimmed();
+    const QString cleanModel = model.trimmed();
+
+    m_enabled = enabled;
+    m_baseUrl = normalizedUrl.isEmpty() ? defaultBaseUrl : normalizedUrl;
+    m_apiKey = cleanKey;
+    m_model = cleanModel;
+
+    saveSettings();
+    dismiss();
+    setLastError(QString());
+    emit settingsChanged();
+}
+
+void AiCompleter::loadSettings() {
+    QSettings settings;
+    m_enabled = settings.value(enabledSetting, true).toBool();
+    m_mouseFlickAccept = settings.value(mouseFlickSetting, true).toBool();
+    const QString savedUrl = normalizeBaseUrl(settings.value(baseUrlSetting).toString());
+    m_baseUrl = savedUrl.isEmpty() ? defaultBaseUrl : savedUrl;
+    m_apiKey = settings.value(apiKeySetting).toString().trimmed();
+    m_model = settings.value(modelSetting).toString().trimmed();
+}
+
+void AiCompleter::saveSettings() {
+    QSettings settings;
+    settings.setValue(enabledSetting, m_enabled);
+    settings.setValue(mouseFlickSetting, m_mouseFlickAccept);
+    settings.setValue(baseUrlSetting, m_baseUrl);
+    settings.setValue(apiKeySetting, m_apiKey);
+    settings.setValue(modelSetting, m_model);
+    settings.sync();
+
+    // Protect stored API key on disk with owner-only read/write permissions.
+    if (!m_apiKey.isEmpty() && !settings.fileName().isEmpty()) {
+        QFile::setPermissions(settings.fileName(),
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    }
+}
+
+QString AiCompleter::normalizeBaseUrl(const QString &url) {
+    QString trimmed = url.trimmed();
+    while (trimmed.endsWith(QLatin1Char('/')))
+        trimmed.chop(1);
+    return trimmed;
+}
+
+bool AiCompleter::isLocalBaseUrl(const QString &url) {
+    const QUrl parsed(normalizeBaseUrl(url));
+    const QString host = parsed.host().toLower();
+    return host == QStringLiteral("localhost")
+        || host == QStringLiteral("127.0.0.1")
+        || host == QStringLiteral("::1")
+        || host == QStringLiteral("0.0.0.0")
+        || host.endsWith(QStringLiteral(".local"));
+}
+
+QStringList AiCompleter::parseModelsResponse(const QByteArray &body, QString *errorOut) {
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Invalid JSON response from /models.");
+        return {};
+    }
+
+    QJsonArray array;
+    if (doc.isObject()) {
+        const QJsonObject obj = doc.object();
+        if (obj.value(QStringLiteral("data")).isArray())
+            array = obj.value(QStringLiteral("data")).toArray();
+        else if (obj.value(QStringLiteral("models")).isArray())
+            array = obj.value(QStringLiteral("models")).toArray();
+        else if (obj.contains(QStringLiteral("error"))) {
+            if (errorOut)
+                *errorOut = extractApiErrorMessage(body, QStringLiteral("Provider returned an error."));
+            return {};
+        }
+    } else if (doc.isArray()) {
+        array = doc.array();
+    }
+
+    QSet<QString> seen;
+    QStringList models;
+    for (const QJsonValue &entry : array) {
+        QString id;
+        if (entry.isString()) {
+            id = entry.toString().trimmed();
+        } else if (entry.isObject()) {
+            const QJsonObject item = entry.toObject();
+            id = item.value(QStringLiteral("id")).toString().trimmed();
+            if (id.isEmpty())
+                id = item.value(QStringLiteral("name")).toString().trimmed();
+        }
+        if (id.isEmpty() || seen.contains(id))
+            continue;
+        seen.insert(id);
+        models.append(id);
+    }
+
+    models.sort(Qt::CaseInsensitive);
+    if (models.isEmpty() && errorOut)
+        *errorOut = QStringLiteral("No models returned by endpoint.");
+    return models;
+}
+
+QString AiCompleter::extractCompletionText(const QByteArray &body, QString *errorOut) {
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Invalid JSON from completion endpoint.");
+        return {};
+    }
+
+    const QJsonObject root = doc.object();
+    if (root.contains(QStringLiteral("error"))) {
+        if (errorOut)
+            *errorOut = extractApiErrorMessage(body, QStringLiteral("Completion error."));
+        return {};
+    }
+
+    const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
+    if (choices.isEmpty())
+        return {};
+
+    const QJsonObject first = choices.first().toObject();
+    if (first.value(QStringLiteral("message")).isObject()) {
+        const QJsonValue content = first.value(QStringLiteral("message")).toObject()
+            .value(QStringLiteral("content"));
+        if (content.isString())
+            return content.toString();
+        if (content.isArray()) {
+            QString joined;
+            for (const QJsonValue &part : content.toArray()) {
+                if (part.isObject() && part.toObject().value(QStringLiteral("text")).isString())
+                    joined += part.toObject().value(QStringLiteral("text")).toString();
+            }
+            return joined;
+        }
+    }
+    if (first.value(QStringLiteral("text")).isString())
+        return first.value(QStringLiteral("text")).toString();
+
+    return {};
+}
+
+QString AiCompleter::sanitizeSuggestion(const QString &raw, const QString &prefix,
+                                        const QString &suffix) {
+    if (raw.isEmpty())
+        return {};
+
+    QString out = stripReasoningTags(raw);
+    out.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    out.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+
+    // Strip accidental markdown code fences wrapping the whole output.
+    if (out.startsWith(QStringLiteral("```"))) {
+        const int firstNl = out.indexOf(QLatin1Char('\n'));
+        if (firstNl >= 0)
+            out = out.mid(firstNl + 1);
+        if (out.endsWith(QStringLiteral("```")))
+            out.chop(3);
+    }
+
+    // Strip accidental <CURSOR> tag echo.
+    out.remove(QStringLiteral("<CURSOR>"));
+
+    // Keep inline suggestions single-line: reject leading newline, truncate at first newline.
+    if (out.startsWith(QLatin1Char('\n')))
+        return {};
+    const int newlineIdx = out.indexOf(QLatin1Char('\n'));
+    if (newlineIdx >= 0)
+        out = out.left(newlineIdx);
+
+    // Strip matching outer double quotes if the writer wasn't opening a quote.
+    if (out.size() >= 2 && out.startsWith(QLatin1Char('"')) && out.endsWith(QLatin1Char('"'))
+            && !prefix.endsWith(QLatin1Char('"'))) {
+        out = out.mid(1, out.size() - 2);
+    }
+
+    // Remove echoed tail of prefix (longest suffix of prefix matching start of out).
+    if (!prefix.isEmpty() && !out.isEmpty()) {
+        const int maxOverlap = qMin(qMin(prefix.size(), out.size()), 80);
+        for (int len = maxOverlap; len >= 2; --len) {
+            const int startInPrefix = prefix.size() - len;
+            // Only cut at a boundary or whole-tail overlap so we don't eat mid-word syllables.
+            const bool boundary = startInPrefix == 0
+                || !isWordChar(prefix.at(startInPrefix - 1))
+                || !isWordChar(prefix.at(startInPrefix));
+            if (boundary && prefix.right(len) == out.left(len)) {
+                out = out.mid(len);
+                break;
+            }
+        }
+    }
+
+    // Avoid duplicate leading whitespace when prefix already ends with whitespace.
+    if (!prefix.isEmpty() && prefix.back().isSpace()) {
+        while (!out.isEmpty() && out.front() == QLatin1Char(' '))
+            out.remove(0, 1);
+    }
+
+    // Cap to at most one sentence so chatty models never flood the editor.
+    for (int i = 0; i < out.size(); ++i) {
+        if (!isSentenceTerminator(out.at(i)))
+            continue;
+        // Skip decimals like "3.14" or ellipses "...".
+        if (out.at(i) == QLatin1Char('.') && i + 1 < out.size()
+                && (out.at(i + 1).isDigit() || out.at(i + 1) == QLatin1Char('.'))) {
+            continue;
+        }
+        // Only terminate when followed by whitespace (a second sentence begins).
+        if (i + 1 < out.size() && out.at(i + 1).isSpace()) {
+            // Avoid cutting on single-letter abbreviations like "e.g. " or "Mr. ".
+            int wordLen = 0;
+            for (int j = i - 1; j >= 0 && out.at(j).isLetter(); --j)
+                ++wordLen;
+            if (wordLen >= 3 || out.at(i) != QLatin1Char('.')) {
+                out = out.left(i + 1);
+                break;
+            }
+        }
+    }
+
+    // Avoid repeating text that already immediately follows the cursor.
+    if (!suffix.isEmpty() && !out.isEmpty()) {
+        const int maxOverlap = qMin(qMin(suffix.size(), out.size()), 60);
+        for (int len = maxOverlap; len >= 2; --len) {
+            if (out.right(len) == suffix.left(len)) {
+                out.chop(len);
+                break;
+            }
+        }
+    }
+
+    // Trim trailing whitespace-only tails.
+    while (!out.isEmpty() && out.back().isSpace())
+        out.chop(1);
+
+    if (out.size() > maxSuggestionChars) {
+        out = out.left(maxSuggestionChars);
+        const int lastSpace = out.lastIndexOf(QLatin1Char(' '));
+        if (lastSpace > 20)
+            out = out.left(lastSpace);
+    }
+
+    if (out.trimmed().isEmpty())
+        return {};
+    return out;
+}
+
+QString AiCompleter::extractNextWordChunk(const QString &suggestion) {
+    if (suggestion.isEmpty())
+        return {};
+
+    int i = 0;
+    const int n = suggestion.size();
+
+    // 1. Consume leading spaces.
+    while (i < n && suggestion.at(i).isSpace())
+        ++i;
+
+    if (i >= n)
+        return suggestion;
+
+    // 2. Consume a word (letters/digits/apostrophes/hyphens inside words) or non-space token.
+    if (isWordChar(suggestion.at(i))) {
+        while (i < n && (isWordChar(suggestion.at(i))
+                         || ((suggestion.at(i) == QLatin1Char('\'') || suggestion.at(i) == QLatin1Char('-'))
+                             && i + 1 < n && isWordChar(suggestion.at(i + 1))))) {
+            ++i;
+        }
+        // Attach trailing punctuation glued directly to the word (e.g. "world," or "fast.").
+        while (i < n && !suggestion.at(i).isSpace() && !isWordChar(suggestion.at(i)))
+            ++i;
+    } else {
+        // Starts with punctuation/symbol — consume until space or next word start.
+        while (i < n && !suggestion.at(i).isSpace() && !isWordChar(suggestion.at(i)))
+            ++i;
+    }
+
+    return suggestion.left(i);
+}
+
+QVariantMap AiCompleter::splitInlinePreview(const QString &text, const QFont &font,
+                                            qreal firstLineMaxWidth) const {
+    if (text.isEmpty() || firstLineMaxWidth <= 0) {
+        return {
+            {QStringLiteral("firstLine"), text},
+            {QStringLiteral("rest"), QString()},
+        };
+    }
+
+    const QFontMetricsF metrics(font);
+    if (metrics.horizontalAdvance(text) <= firstLineMaxWidth) {
+        return {
+            {QStringLiteral("firstLine"), text},
+            {QStringLiteral("rest"), QString()},
+        };
+    }
+
+    // Find the largest prefix fitting in firstLineMaxWidth, preferring a space boundary.
+    int fit = 0;
+    for (int i = 1; i <= text.size(); ++i) {
+        if (metrics.horizontalAdvance(text.left(i)) > firstLineMaxWidth)
+            break;
+        fit = i;
+    }
+
+    if (fit == 0) {
+        return {
+            {QStringLiteral("firstLine"), QString()},
+            {QStringLiteral("rest"), text},
+        };
+    }
+
+    int splitAt = fit;
+    const int lastSpace = text.left(fit).lastIndexOf(QLatin1Char(' '));
+    if (lastSpace > 0)
+        splitAt = lastSpace + 1;
+
+    return {
+        {QStringLiteral("firstLine"), text.left(splitAt)},
+        {QStringLiteral("rest"), text.mid(splitAt)},
+    };
+}
+
+void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey) {
+    abortModelsRequest();
+
+    const QString normalized = normalizeBaseUrl(baseUrl);
+    if (normalized.isEmpty()) {
+        m_fetchError = QStringLiteral("Enter a Base URL first.");
+        m_fetchStatus.clear();
+        emit fetchStatusChanged();
+        return;
+    }
+
+    const QUrl url(normalized + QStringLiteral("/models"));
+    if (!url.isValid() || (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))) {
+        m_fetchError = QStringLiteral("Base URL must start with http:// or https://");
+        m_fetchStatus.clear();
+        emit fetchStatusChanged();
+        return;
+    }
+
+    QNetworkRequest req(url);
+    req.setTransferTimeout(modelsTimeoutMs);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("omawrite/ai"));
+    req.setRawHeader("Accept", "application/json");
+    const QString trimmedKey = apiKey.trimmed();
+    if (!trimmedKey.isEmpty())
+        req.setRawHeader("Authorization", QByteArray("Bearer ") + trimmedKey.toUtf8());
+
+    m_fetchingModels = true;
+    m_fetchError.clear();
+    m_fetchStatus = QStringLiteral("Fetching models...");
+    emit fetchingModelsChanged();
+    emit fetchStatusChanged();
+
+    QNetworkReply *reply = m_network.get(req);
+    m_modelsReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const bool isCurrent = (m_modelsReply == reply);
+        if (isCurrent)
+            m_modelsReply = nullptr;
+
+        const QByteArray body = reply->readAll();
+        const auto netErr = reply->error();
+        const QString errStr = reply->errorString();
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+
+        if (!isCurrent)
+            return;
+
+        m_fetchingModels = false;
+        emit fetchingModelsChanged();
+
+        if (netErr != QNetworkReply::NoError) {
+            const QString fallback = httpStatus > 0
+                ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
+                : errStr;
+            m_fetchError = extractApiErrorMessage(body, fallback);
+            m_fetchStatus.clear();
+            emit fetchStatusChanged();
+            return;
+        }
+
+        QString parseErr;
+        const QStringList models = parseModelsResponse(body, &parseErr);
+        if (!parseErr.isEmpty()) {
+            m_fetchError = parseErr;
+            m_fetchStatus.clear();
+            emit fetchStatusChanged();
+            return;
+        }
+
+        m_availableModels = models;
+        m_fetchError.clear();
+        m_fetchStatus = QStringLiteral("Loaded %1 models").arg(models.size());
+        emit availableModelsChanged();
+        emit fetchStatusChanged();
+    });
+}
+
+bool AiCompleter::canTriggerAt(const QString &text, int cursorPosition, bool hasSelection) const {
+    if (!active() || hasSelection)
+        return false;
+    if (cursorPosition < 0 || cursorPosition > text.size())
+        return false;
+
+    // Require a small amount of context before the cursor.
+    int nonSpace = 0;
+    for (int i = 0; i < cursorPosition; ++i) {
+        if (!text.at(i).isSpace()) {
+            if (++nonSpace >= minNonWhitespacePrefixChars)
+                break;
+        }
+    }
+    if (nonSpace < minNonWhitespacePrefixChars)
+        return false;
+
+    // Don't suggest when editing in the middle of an existing word.
+    if (cursorPosition < text.size() && isWordChar(text.at(cursorPosition)))
+        return false;
+
+    return true;
+}
+
+void AiCompleter::onDocumentEdited(const QString &text, int cursorPosition,
+                                   bool hasSelection, bool hasFocus) {
+    if (m_consumingAcceptedChunk) {
+        m_consumingAcceptedChunk = false;
+        m_lastDocumentText = text;
+        m_lastCursorPosition = cursorPosition;
+        if (!m_suggestion.isEmpty())
+            return;
+        // Finished consuming the last chunk — schedule next completion smoothly.
+        if (hasFocus && canTriggerAt(text, cursorPosition, hasSelection)) {
+            m_pendingText = text;
+            m_pendingCursor = cursorPosition;
+            m_debounceTimer.start();
+        }
+        return;
+    }
+
+    // Fast path: if the user typed characters that match the start of the active
+    // ghost suggestion, consume that prefix immediately with zero flicker and no API call.
+    if (!m_suggestion.isEmpty() && !hasSelection
+            && m_suggestionAnchor == m_lastCursorPosition
+            && cursorPosition > m_lastCursorPosition
+            && text.size() - m_lastDocumentText.size() == cursorPosition - m_lastCursorPosition) {
+        const int delta = cursorPosition - m_lastCursorPosition;
+        const bool beforeMatches = text.left(m_lastCursorPosition)
+            == m_lastDocumentText.left(m_lastCursorPosition);
+        const bool afterMatches = text.mid(cursorPosition)
+            == m_lastDocumentText.mid(m_lastCursorPosition);
+        if (beforeMatches && afterMatches) {
+            const QString inserted = text.mid(m_lastCursorPosition, delta);
+            if (m_suggestion.startsWith(inserted)) {
+                m_lastDocumentText = text;
+                m_lastCursorPosition = cursorPosition;
+                const QString remaining = m_suggestion.mid(delta);
+                if (!remaining.isEmpty()) {
+                    setSuggestion(remaining, cursorPosition);
+                    return;
+                }
+                // User typed the entire suggestion manually — clear and schedule next.
+                clearSuggestion();
+                if (hasFocus && canTriggerAt(text, cursorPosition, hasSelection)) {
+                    m_pendingText = text;
+                    m_pendingCursor = cursorPosition;
+                    m_debounceTimer.start();
+                }
+                return;
+            }
+        }
+    }
+
+    m_lastDocumentText = text;
+    m_lastCursorPosition = cursorPosition;
+
+    abortCompletionRequest();
+    clearSuggestion();
+
+    if (m_suppressNextEditTrigger) {
+        m_suppressNextEditTrigger = false;
+        return;
+    }
+
+    if (!hasFocus || !canTriggerAt(text, cursorPosition, hasSelection)) {
+        m_debounceTimer.stop();
+        return;
+    }
+
+    m_pendingText = text;
+    m_pendingCursor = cursorPosition;
+    m_debounceTimer.start();
+}
+
+void AiCompleter::onCursorMoved(const QString &text, int cursorPosition, bool hasSelection) {
+    if (m_consumingAcceptedChunk)
+        return;
+
+    if (text != m_lastDocumentText) {
+        // QQuickTextEdit emits cursorPositionChanged before textChanged during typing.
+        // Preserve active suggestions/pending state so onDocumentEdited can run its
+        // zero-flicker type-ahead match.
+        if (!m_suggestion.isEmpty() || m_debounceTimer.isActive() || m_loading)
+            return;
+        m_lastDocumentText = text;
+        m_lastCursorPosition = cursorPosition;
+        return;
+    }
+
+    m_lastCursorPosition = cursorPosition;
+
+    if (hasSelection || cursorPosition != m_suggestionAnchor) {
+        m_debounceTimer.stop();
+        abortCompletionRequest();
+        clearSuggestion();
+    }
+}
+
+void AiCompleter::triggerNow(const QString &text, int cursorPosition, bool hasSelection) {
+    m_debounceTimer.stop();
+    abortCompletionRequest();
+    clearSuggestion();
+    m_lastDocumentText = text;
+    m_lastCursorPosition = cursorPosition;
+
+    if (!canTriggerAt(text, cursorPosition, hasSelection))
+        return;
+
+    m_pendingText = text;
+    m_pendingCursor = cursorPosition;
+    sendPendingCompletion();
+}
+
+void AiCompleter::dismiss() {
+    m_debounceTimer.stop();
+    abortCompletionRequest();
+    clearSuggestion();
+}
+
+QString AiCompleter::takeFullSuggestion() {
+    if (m_suggestion.isEmpty())
+        return {};
+
+    const QString text = m_suggestion;
+    m_debounceTimer.stop();
+    abortCompletionRequest();
+    m_consumingAcceptedChunk = true;
+    clearSuggestion();
+    return text;
+}
+
+QString AiCompleter::takeNextWord() {
+    if (m_suggestion.isEmpty())
+        return {};
+
+    const QString chunk = extractNextWordChunk(m_suggestion);
+    if (chunk.isEmpty())
+        return {};
+
+    m_debounceTimer.stop();
+    abortCompletionRequest();
+    m_consumingAcceptedChunk = true;
+
+    const QString remaining = m_suggestion.mid(chunk.size());
+    if (remaining.isEmpty())
+        clearSuggestion();
+    else
+        setSuggestion(remaining, m_suggestionAnchor + chunk.size());
+
+    return chunk;
+}
+
+void AiCompleter::sendPendingCompletion() {
+    if (!canTriggerAt(m_pendingText, m_pendingCursor, false))
+        return;
+
+    abortCompletionRequest();
+
+    const QString normalized = normalizeBaseUrl(m_baseUrl);
+    const QUrl url(normalized + QStringLiteral("/chat/completions"));
+    if (!url.isValid())
+        return;
+
+    const QString prefix = m_pendingText.left(m_pendingCursor);
+    const QString suffix = m_pendingText.mid(m_pendingCursor);
+    const int anchor = m_pendingCursor;
+    const quint64 generation = ++m_requestGeneration;
+
+    QJsonArray messages;
+    messages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("system")},
+        {QStringLiteral("content"), systemPrompt()},
+    });
+    messages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), buildUserPrompt(prefix, suffix)},
+    });
+
+    QJsonObject payload{
+        {QStringLiteral("model"), m_model},
+        {QStringLiteral("messages"), messages},
+        {QStringLiteral("max_tokens"), 64},
+        {QStringLiteral("temperature"), 0.2},
+        {QStringLiteral("stream"), false},
+        {QStringLiteral("stop"), QJsonArray{QStringLiteral("\n\n")}},
+    };
+
+    QNetworkRequest req(url);
+    req.setTransferTimeout(completionTimeoutMs);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("omawrite/ai"));
+    req.setRawHeader("Accept", "application/json");
+    if (!m_apiKey.isEmpty())
+        req.setRawHeader("Authorization", QByteArray("Bearer ") + m_apiKey.toUtf8());
+
+    setLoading(true);
+    QNetworkReply *reply = m_network.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_completionReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, generation, anchor, prefix, suffix]() {
+        const bool isCurrent = (m_completionReply == reply && generation == m_requestGeneration);
+        if (m_completionReply == reply)
+            m_completionReply = nullptr;
+
+        const QByteArray body = reply->readAll();
+        const auto netErr = reply->error();
+        const QString errStr = reply->errorString();
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+
+        if (!isCurrent)
+            return;
+
+        setLoading(false);
+
+        if (netErr == QNetworkReply::OperationCanceledError)
+            return;
+
+        if (netErr != QNetworkReply::NoError) {
+            const QString fallback = httpStatus > 0
+                ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
+                : errStr;
+            setLastError(extractApiErrorMessage(body, fallback));
+            return;
+        }
+
+        // Verify caret hasn't moved since this request was dispatched.
+        if (m_lastCursorPosition != anchor || m_lastDocumentText.left(anchor) != prefix)
+            return;
+
+        QString parseErr;
+        const QString rawText = extractCompletionText(body, &parseErr);
+        if (!parseErr.isEmpty()) {
+            setLastError(parseErr);
+            return;
+        }
+
+        setLastError(QString());
+        const QString cleaned = sanitizeSuggestion(rawText, prefix, suffix);
+        if (!cleaned.isEmpty())
+            setSuggestion(cleaned, anchor);
+    });
+}
+
+void AiCompleter::setSuggestion(const QString &text, int anchor) {
+    if (m_suggestion == text && m_suggestionAnchor == anchor)
+        return;
+    m_suggestion = text;
+    m_suggestionAnchor = anchor;
+    emit suggestionChanged();
+}
+
+void AiCompleter::clearSuggestion() {
+    if (m_suggestion.isEmpty() && m_suggestionAnchor == -1)
+        return;
+    m_suggestion.clear();
+    m_suggestionAnchor = -1;
+    emit suggestionChanged();
+}
+
+void AiCompleter::setLoading(bool loading) {
+    if (m_loading == loading)
+        return;
+    m_loading = loading;
+    emit loadingChanged();
+}
+
+void AiCompleter::setLastError(const QString &error) {
+    if (m_lastError == error)
+        return;
+    m_lastError = error;
+    emit lastErrorChanged();
+}
+
+void AiCompleter::abortCompletionRequest() {
+    ++m_requestGeneration;
+    if (m_completionReply) {
+        QNetworkReply *reply = m_completionReply;
+        m_completionReply = nullptr;
+        reply->abort();
+    }
+    setLoading(false);
+}
+
+void AiCompleter::abortModelsRequest() {
+    if (m_modelsReply) {
+        QNetworkReply *reply = m_modelsReply;
+        m_modelsReply = nullptr;
+        reply->abort();
+    }
+    if (m_fetchingModels) {
+        m_fetchingModels = false;
+        emit fetchingModelsChanged();
+    }
+}

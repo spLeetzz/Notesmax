@@ -233,6 +233,11 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+,"
+        onActivated: aiSettingsDialog.open()
+    }
+
+    Shortcut {
         // Ctrl++ is a different shortcut to Qt, not a shifted Ctrl+=, and it is
         // the only one a layout that puts + on its own key can reach.
         sequences: ["Ctrl+=", "Ctrl++"]
@@ -326,6 +331,7 @@ ApplicationWindow {
 
         // Inserting the file leaves the caret at its end; start at the top.
         function onFileOpened() {
+            backend.ai.dismiss();
             editor.cursorPosition = 0;
             editorFlick.scrollTo(0);
             if (win.searchOpen) {
@@ -432,6 +438,23 @@ ApplicationWindow {
         activeButtonLabelColor: backend.themeAccentForeground
         containerWidth: win.width
         containerHeight: win.height
+    }
+
+    AiSettingsDialog {
+        id: aiSettingsDialog
+        ai: backend.ai
+        darkMode: win.darkMode
+        pageColor: win.pageColor
+        panelColor: win.panelColor
+        textScale: win.textScale
+        textColor: win.textColor
+        strongTextColor: win.textColor
+        mutedColor: win.mutedColor
+        activeButtonColor: backend.themeAccent
+        activeButtonLabelColor: backend.themeAccentForeground
+        containerWidth: win.width
+        containerHeight: win.height
+        onClosed: editor.forceActiveFocus()
     }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -699,8 +722,76 @@ ApplicationWindow {
                     color: win.textColor
                 }
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
-                onCursorPositionChanged: backend.setCaretPosition(cursorPosition)
+                onCursorPositionChanged: {
+                    backend.setCaretPosition(cursorPosition);
+                    backend.ai.onCursorMoved(rawText(), cursorPosition,
+                                             selectionStart !== selectionEnd);
+                }
+                onSelectedTextChanged: {
+                    if (selectedText.length > 0)
+                        backend.ai.dismiss();
+                }
+                onActiveFocusChanged: {
+                    if (!activeFocus)
+                        backend.ai.dismiss();
+                }
                 onFontChanged: backend.documentFontChanged()
+
+                function acceptAiFull() {
+                    var chunk = backend.ai.takeFullSuggestion();
+                    if (chunk.length === 0)
+                        return false;
+                    EditorMutations.replaceRange(editor, cursorPosition, cursorPosition, chunk);
+                    return true;
+                }
+
+                function acceptAiNextWord() {
+                    var chunk = backend.ai.takeNextWord();
+                    if (chunk.length === 0)
+                        return false;
+                    EditorMutations.replaceRange(editor, cursorPosition, cursorPosition, chunk);
+                    return true;
+                }
+
+                property real aiFlickStartX: -1
+                property real aiFlickStartY: -1
+                property real aiFlickLastX: -1
+                property double aiFlickStartMs: 0
+                property double aiFlickCooldownUntil: 0
+
+                function resetAiMouseFlick() {
+                    aiFlickStartX = -1;
+                    aiFlickStartY = -1;
+                    aiFlickLastX = -1;
+                    aiFlickStartMs = 0;
+                }
+
+                function trackAiMouseFlick(x, y) {
+                    if (!aiGhostLayer.activeGhost || !backend.ai.mouseFlickAccept) {
+                        resetAiMouseFlick();
+                        return;
+                    }
+                    var now = Date.now();
+                    if (now < aiFlickCooldownUntil) {
+                        resetAiMouseFlick();
+                        return;
+                    }
+                    if (aiFlickStartX < 0 || x < aiFlickLastX - 4 || (now - aiFlickStartMs) > 450) {
+                        aiFlickStartX = x;
+                        aiFlickStartY = y;
+                        aiFlickLastX = x;
+                        aiFlickStartMs = now;
+                        return;
+                    }
+                    aiFlickLastX = x;
+                    var dx = x - aiFlickStartX;
+                    var dy = Math.abs(y - aiFlickStartY);
+                    if (dx >= 80 && dx > dy * 2.2) {
+                        aiFlickCooldownUntil = now + 350;
+                        resetAiMouseFlick();
+                        acceptAiFull();
+                    }
+                }
 
                 // The document's own characters, where `text` turns non-breaking
                 // spaces into spaces; read this for text that is written back.
@@ -973,6 +1064,37 @@ ApplicationWindow {
 
                 Keys.priority: Keys.BeforeItem
                 Keys.onPressed: function(event) {
+                    var pureCtrl = (event.modifiers & Qt.ControlModifier)
+                        && !(event.modifiers & (Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier));
+                    var noMod = event.modifiers === Qt.NoModifier;
+
+                    if (noMod && event.key === Qt.Key_Tab && backend.ai.hasSuggestion) {
+                        if (acceptAiFull()) {
+                            event.accepted = true;
+                            return;
+                        }
+                    } else if (noMod && event.key === Qt.Key_Right
+                               && backend.ai.hasSuggestion && aiGhostLayer.atLineEnd) {
+                        if (acceptAiFull()) {
+                            event.accepted = true;
+                            return;
+                        }
+                    } else if (pureCtrl && event.key === Qt.Key_Right && backend.ai.hasSuggestion) {
+                        if (acceptAiNextWord()) {
+                            event.accepted = true;
+                            return;
+                        }
+                    } else if (noMod && event.key === Qt.Key_Escape && backend.ai.hasSuggestion) {
+                        backend.ai.dismiss();
+                        event.accepted = true;
+                        return;
+                    } else if (pureCtrl && event.key === Qt.Key_Space) {
+                        backend.ai.triggerNow(rawText(), cursorPosition,
+                                              selectionStart !== selectionEnd);
+                        event.accepted = true;
+                        return;
+                    }
+
                     var pasteKey = (event.key === Qt.Key_V)
                         && (event.modifiers & Qt.ControlModifier)
                         && !(event.modifiers & (Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier));
@@ -1024,8 +1146,169 @@ ApplicationWindow {
                     if (win.searchUpdating)
                         return;
                     var contentChanged = backend.editorTextChanged();
+                    if (contentChanged && !win.searchReplacing) {
+                        backend.ai.onDocumentEdited(rawText(), cursorPosition,
+                                                    selectionStart !== selectionEnd,
+                                                    activeFocus);
+                    }
                     if (win.searchOpen && contentChanged && !win.searchReplacing)
                         win.updateSearch(false);
+                }
+
+                Item {
+                    id: aiGhostLayer
+                    objectName: "aiGhostLayer"
+                    anchors.fill: parent
+                    z: 2
+                    readonly property bool activeGhost: backend.ai.hasSuggestion
+                        && editor.activeFocus
+                        && editor.selectionStart === editor.selectionEnd
+                        && editor.cursorPosition === backend.ai.suggestionAnchor
+                    readonly property string currentDoc: activeGhost ? editor.text : ""
+                    readonly property int lineEndIdx: activeGhost
+                        ? currentDoc.indexOf("\n", editor.cursorPosition)
+                        : -1
+                    readonly property string trailingOnLine: activeGhost
+                        ? (lineEndIdx < 0
+                            ? currentDoc.slice(editor.cursorPosition)
+                            : currentDoc.slice(editor.cursorPosition, lineEndIdx))
+                        : ""
+                    readonly property bool atLineEnd: trailingOnLine.trim().length === 0
+                    readonly property bool hasEmptySpaceBelow: activeGhost
+                        && (lineEndIdx < 0
+                            || currentDoc.slice(lineEndIdx).indexOf("\n\n") === 0
+                            || currentDoc.slice(lineEndIdx + 1).trim().length === 0)
+                    readonly property var inlineSplit: activeGhost && atLineEnd
+                        ? backend.ai.splitInlinePreview(
+                            backend.ai.suggestion,
+                            editor.font,
+                            Math.max(0, editor.width - editor.cursorRectangle.x))
+                        : ({ firstLine: "", rest: "" })
+                    visible: activeGhost
+                    onActiveGhostChanged: editor.resetAiMouseFlick()
+
+                    Text {
+                        id: aiGhostFirstLine
+                        objectName: "aiGhostText"
+                        visible: aiGhostLayer.activeGhost && aiGhostLayer.atLineEnd
+                            && aiGhostLayer.inlineSplit.firstLine.length > 0
+                        x: editor.cursorRectangle.x
+                        y: editor.cursorRectangle.y
+                        text: aiGhostLayer.inlineSplit.firstLine
+                        textFormat: Text.PlainText
+                        color: win.mutedColor
+                        opacity: 0.62
+                        font: editor.font
+                        renderType: editor.renderType
+
+                        MouseArea {
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onPositionChanged: (mouse) => {
+                                var p = mapToItem(editor, mouse.x, mouse.y);
+                                editor.trackAiMouseFlick(p.x, p.y);
+                            }
+                            onClicked: {
+                                editor.acceptAiFull();
+                                editor.forceActiveFocus();
+                            }
+                        }
+                    }
+
+                    Text {
+                        id: aiGhostRestLines
+                        objectName: "aiGhostRest"
+                        visible: aiGhostLayer.activeGhost && aiGhostLayer.atLineEnd
+                            && aiGhostLayer.hasEmptySpaceBelow
+                            && aiGhostLayer.inlineSplit.rest.length > 0
+                        x: 0
+                        y: editor.cursorRectangle.y + editor.cursorRectangle.height
+                        width: editor.width
+                        text: aiGhostLayer.inlineSplit.rest
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        lineHeight: 1.4
+                        lineHeightMode: Text.ProportionalHeight
+                        color: win.mutedColor
+                        opacity: 0.62
+                        font: editor.font
+                        renderType: editor.renderType
+
+                        MouseArea {
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onPositionChanged: (mouse) => {
+                                var p = mapToItem(editor, mouse.x, mouse.y);
+                                editor.trackAiMouseFlick(p.x, p.y);
+                            }
+                            onClicked: {
+                                editor.acceptAiFull();
+                                editor.forceActiveFocus();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        id: aiGhostPill
+                        objectName: "aiGhostPill"
+                        readonly property string pillText: !aiGhostLayer.atLineEnd
+                            ? backend.ai.suggestion
+                            : (!aiGhostLayer.hasEmptySpaceBelow
+                                ? aiGhostLayer.inlineSplit.rest
+                                : "")
+                        visible: aiGhostLayer.activeGhost && pillText.length > 0
+                        x: Math.max(0, Math.min(editor.cursorRectangle.x,
+                                                editor.width - width))
+                        y: editor.cursorRectangle.y + editor.cursorRectangle.height + 2
+                        width: Math.min(editor.width, pillRow.implicitWidth + 16)
+                        height: pillRow.implicitHeight + 8
+                        color: win.panelColor
+                        border.color: win.darkMode ? "#383838" : "#d0d0d0"
+                        border.width: 1
+                        radius: 4
+
+                        RowLayout {
+                            id: pillRow
+                            anchors.centerIn: parent
+                            width: Math.min(implicitWidth, editor.width - 16)
+                            spacing: 8
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: aiGhostPill.pillText
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: win.mutedColor
+                                font.family: editor.font.family
+                                font.pixelSize: Math.max(11, Math.round(editor.font.pixelSize * 0.82))
+                                renderType: editor.renderType
+                            }
+
+                            Text {
+                                text: "Tab / →"
+                                color: backend.themeAccent
+                                opacity: 0.85
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: win.scaledSize(10)
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onPositionChanged: (mouse) => {
+                                var p = mapToItem(editor, mouse.x, mouse.y);
+                                editor.trackAiMouseFlick(p.x, p.y);
+                            }
+                            onClicked: {
+                                editor.acceptAiFull();
+                                editor.forceActiveFocus();
+                            }
+                        }
+                    }
                 }
 
                 Text {
@@ -1072,8 +1355,12 @@ ApplicationWindow {
                         editor.linkHoverX = mouse.x;
                         editor.linkHoverY = mouse.y;
                         editor.hoveredLinkUrl = editor.linkUrlUnder(mouse.x, mouse.y);
+                        editor.trackAiMouseFlick(mouse.x, mouse.y);
                     }
-                    onExited: editor.hoveredLinkUrl = ""
+                    onExited: {
+                        editor.hoveredLinkUrl = "";
+                        editor.resetAiMouseFlick();
+                    }
                 }
 
                 ToolTip {
@@ -1145,6 +1432,35 @@ ApplicationWindow {
                 tooltipColor: win.panelColor
                 tooltipTextColor: win.textColor
                 onClicked: fontPicker.opened ? fontPicker.close() : fontPicker.open()
+            }
+
+            FooterIconButton {
+                id: aiButton
+                objectName: "aiButton"
+                property real pulseOpacity: 0.85
+                iconName: "ai"
+                size: win.scaledSize(16)
+                iconColor: backend.ai.active ? backend.themeAccent : win.mutedColor
+                opacity: backend.ai.loading ? pulseOpacity : (backend.ai.active ? 0.85 : 0.55)
+                tooltip: {
+                    if (aiSettingsDialog.opened)
+                        return "";
+                    if (backend.ai.lastError.length > 0)
+                        return qsTr("AI error: %1").arg(backend.ai.lastError);
+                    if (backend.ai.active)
+                        return qsTr("AI: %1 (Ctrl+,)").arg(backend.ai.model);
+                    return qsTr("AI Autocomplete (Ctrl+,)");
+                }
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
+                onClicked: aiSettingsDialog.open()
+
+                SequentialAnimation on pulseOpacity {
+                    running: backend.ai.loading
+                    loops: Animation.Infinite
+                    NumberAnimation { from: 0.45; to: 1.0; duration: 450; easing.type: Easing.InOutSine }
+                    NumberAnimation { from: 1.0; to: 0.45; duration: 450; easing.type: Easing.InOutSine }
+                }
             }
 
             Label {

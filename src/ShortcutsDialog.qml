@@ -38,6 +38,10 @@ Dialog {
         { key: "Ctrl+-", desc: qsTr("Decrease Text Size") },
         { key: "Ctrl+0", desc: qsTr("Reset Text Size") },
         { key: "Ctrl+scroll", desc: qsTr("Change Text Size") },
+        { key: "Tab / Right", desc: qsTr("Accept AI Suggestion") },
+        { key: "Ctrl+Right", desc: qsTr("Accept Next AI Word") },
+        { key: "Ctrl+Space", desc: qsTr("Trigger AI Suggestion") },
+        { key: "Ctrl+,", desc: qsTr("AI Autocomplete Settings") },
         { key: "Ctrl+? / Ctrl+/ / F1", desc: qsTr("Shortcuts") }
     ]
 
