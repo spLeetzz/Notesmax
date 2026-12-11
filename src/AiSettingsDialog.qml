@@ -59,8 +59,8 @@ Dialog {
     modal: true
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-    implicitWidth: Math.round(620 * textScale)
-    implicitHeight: Math.round(640 * textScale)
+    implicitWidth: Math.round(640 * textScale)
+    implicitHeight: Math.round(680 * textScale)
     width: Math.max(0, Math.min(implicitWidth, containerWidth - 32))
     height: Math.max(0, Math.min(implicitHeight, containerHeight - 32))
     x: Math.round((containerWidth - width) / 2)
@@ -103,6 +103,7 @@ Dialog {
     }
 
     header: Item {
+        objectName: "aiDialogHeader"
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
         implicitHeight: headerRow.implicitHeight + 28
@@ -195,15 +196,17 @@ Dialog {
     }
 
     contentItem: ColumnLayout {
+        objectName: "aiDialogContent"
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
-        anchors.fill: parent
+        clip: true
         spacing: 0
 
         ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.margins: 24
+            Layout.leftMargin: 24
+            Layout.rightMargin: 24
             Layout.topMargin: 16
             Layout.bottomMargin: 14
             spacing: 12
@@ -633,9 +636,10 @@ Dialog {
     }
 
     footer: Item {
+        objectName: "aiDialogFooter"
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
-        implicitHeight: footerButtons.implicitHeight + 24
+        implicitHeight: footerButtons.implicitHeight + 28
 
         Rectangle {
             anchors.left: parent.left

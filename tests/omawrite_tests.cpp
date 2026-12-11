@@ -4787,6 +4787,50 @@ private slots:
                  QStringLiteral(" quick."));
     }
 
+    void aiSettingsDialogLaysOutWithoutOverlap() {
+        Backend backend;
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->resize(1024, 768);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *dialog = window->findChild<QObject *>(QStringLiteral("aiSettingsDialog"));
+        QVERIFY(dialog);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+
+        auto *header = dialog->property("header").value<QQuickItem *>();
+        auto *content = dialog->property("contentItem").value<QQuickItem *>();
+        auto *footer = dialog->property("footer").value<QQuickItem *>();
+        QVERIFY(header && content && footer);
+
+        const QRectF headerRect = header->mapRectToScene(header->boundingRect());
+        const QRectF contentRect = content->mapRectToScene(content->boundingRect());
+        const QRectF footerRect = footer->mapRectToScene(footer->boundingRect());
+
+        QVERIFY2(headerRect.height() >= 40,
+                 qPrintable(QStringLiteral("header height=%1").arg(headerRect.height())));
+        QVERIFY2(footerRect.height() >= 40,
+                 qPrintable(QStringLiteral("footer height=%1").arg(footerRect.height())));
+        QVERIFY2(headerRect.bottom() <= contentRect.top() + 0.5,
+                 qPrintable(QStringLiteral("header bottom=%1 overlaps content top=%2")
+                                .arg(headerRect.bottom()).arg(contentRect.top())));
+        QVERIFY2(contentRect.bottom() <= footerRect.top() + 0.5,
+                 qPrintable(QStringLiteral("content bottom=%1 overlaps footer top=%2")
+                                .arg(contentRect.bottom()).arg(footerRect.top())));
+        QVERIFY2(contentRect.height() >= 300,
+                 qPrintable(QStringLiteral("content height=%1").arg(contentRect.height())));
+    }
+
 private:
     // The character formats the highlighter gives a single line of text.
     static QList<QTextCharFormat> highlightedFormats(const QString &text, int caret = -1) {
