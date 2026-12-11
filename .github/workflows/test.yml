@@ -25,7 +25,7 @@ jobs:
 
       - name: Install the package's dependencies
         run: |
-          pacman -S --noconfirm --needed base-devel cmake dbus hicolor-icon-theme qt6-base qt6-declarative xdg-desktop-portal
+          pacman -S --noconfirm --needed base-devel cmake dbus hicolor-icon-theme qt6-base qt6-declarative ttf-dejavu xdg-desktop-portal
 
       - name: Set up a user and a locale like a desktop's
         # Root can read any file, so tests about unreadable ones need an ordinary user, with a second group for tests that change a file's group; and the container generates no locale.
