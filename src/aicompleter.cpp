@@ -862,8 +862,6 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     const QString suffix = m_pendingText.mid(m_pendingCursor);
     const int anchor = m_pendingCursor;
     const quint64 generation = ++m_requestGeneration;
-    const QString cacheKey = normalized + QLatin1Char('|') + m_model;
-    const int reasoningLevel = m_reasoningFallback.value(cacheKey, 0);
 
     QJsonArray messages;
     messages.append(QJsonObject{
@@ -878,13 +876,8 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     QJsonObject payload{
         {QStringLiteral("model"), m_model},
         {QStringLiteral("messages"), messages},
-        {QStringLiteral("max_tokens"), 1024},
         {QStringLiteral("stream"), false},
     };
-    if (reasoningLevel == 0)
-        payload.insert(QStringLiteral("reasoning_effort"), QStringLiteral("minimal"));
-    else if (reasoningLevel == 1)
-        payload.insert(QStringLiteral("reasoning_effort"), QStringLiteral("low"));
 
     QNetworkRequest req(url);
     req.setTransferTimeout(completionTimeoutMs);
@@ -899,7 +892,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     m_completionReply = reply;
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, generation, anchor, prefix, suffix, cacheKey, reasoningLevel, allowRetry]() {
+            [this, reply, generation, anchor, prefix, suffix, allowRetry]() {
         const bool isCurrent = (m_completionReply == reply && generation == m_requestGeneration);
         if (m_completionReply == reply)
             m_completionReply = nullptr;
@@ -922,29 +915,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
             const QString fallback = httpStatus > 0
                 ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
                 : errStr;
-            const QString apiErr = extractApiErrorMessage(body, fallback);
-
-            // Auto-downgrade reasoning_effort for models/providers that reject it.
-            if (allowRetry && httpStatus == 400 && reasoningLevel < 2) {
-                const QString lower = (apiErr + QLatin1Char(' ') + QString::fromUtf8(body)).toLower();
-                const bool reasoningRejected = lower.contains(QStringLiteral("reasoning_effort"))
-                    || lower.contains(QStringLiteral("reasoning"))
-                    || lower.contains(QStringLiteral("unsupported"))
-                    || lower.contains(QStringLiteral("unknown"))
-                    || lower.contains(QStringLiteral("unexpected"))
-                    || lower.contains(QStringLiteral("extra_forbidden"))
-                    || lower.contains(QStringLiteral("unrecognized"));
-                if (reasoningRejected) {
-                    const int nextLevel = (reasoningLevel == 0
-                        && lower.contains(QStringLiteral("minimal"))
-                        && lower.contains(QStringLiteral("low"))) ? 1 : 2;
-                    m_reasoningFallback.insert(cacheKey, nextLevel);
-                    sendPendingCompletion(false);
-                    return;
-                }
-            }
-
-            setLastError(apiErr);
+            setLastError(extractApiErrorMessage(body, fallback));
             return;
         }
 

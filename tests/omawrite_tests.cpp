@@ -4644,8 +4644,10 @@ private slots:
                 ++completionRequests;
                 const QJsonObject reqObj = QJsonDocument::fromJson(body).object();
                 seenModel = reqObj.value(QStringLiteral("model")).toString();
-                if (reqObj.contains(QStringLiteral("temperature")))
-                    seenModel = QStringLiteral("UNEXPECTED_TEMPERATURE");
+                if (reqObj.contains(QStringLiteral("temperature"))
+                        || reqObj.contains(QStringLiteral("max_tokens"))
+                        || reqObj.contains(QStringLiteral("reasoning_effort")))
+                    seenModel = QStringLiteral("UNEXPECTED_PARAM");
 
                 const QJsonObject respObj{
                     {QStringLiteral("choices"), QJsonArray{

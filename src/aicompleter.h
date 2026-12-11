@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QFont>
-#include <QHash>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QPointer>
@@ -136,5 +135,4 @@ private:
     quint64 m_requestGeneration = 0;
     bool m_suppressNextEditTrigger = false;
     bool m_consumingAcceptedChunk = false;
-    QHash<QString, int> m_reasoningFallback;
 };

@@ -8,11 +8,8 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.ConcurrentHashMap
 
 class AiClient(private val prefs: PrefsStore) {
-    // 0 = minimal, 1 = low, 2 = omit reasoning_effort
-    private val reasoningFallback = ConcurrentHashMap<String, Int>()
 
     suspend fun fetchModels(baseUrl: String, apiKey: String): Result<List<String>> =
         withContext(Dispatchers.IO) {
@@ -66,8 +63,6 @@ class AiClient(private val prefs: PrefsStore) {
         val base = prefs.aiBaseUrl.trim().trimEnd('/')
         val model = prefs.aiModel.trim()
         val key = prefs.aiApiKey.trim()
-        val cacheKey = "$base|$model"
-        val level = reasoningFallback[cacheKey] ?: 0
 
         val messages = JSONArray().apply {
             put(JSONObject().apply {
@@ -89,21 +84,18 @@ class AiClient(private val prefs: PrefsStore) {
         val payload = JSONObject().apply {
             put("model", model)
             put("messages", messages)
-            put("max_tokens", 1024)
             put("stream", false)
-            if (level == 0) put("reasoning_effort", "minimal")
-            else if (level == 1) put("reasoning_effort", "low")
         }
 
         return try {
             val conn = (URL("$base/chat/completions").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8_000
-                readTimeout = 14_000
+                readTimeout = 20_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "omawrite-android/ai")
+                setRequestProperty("User-Agent", "notesex-android/ai")
                 if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
             }
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
@@ -112,14 +104,6 @@ class AiClient(private val prefs: PrefsStore) {
             val body = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } } ?: ""
             conn.disconnect()
 
-            if (code == 400 && allowRetry && level < 2) {
-                val lower = body.lowercase()
-                if (lower.contains("reasoning") || lower.contains("unsupported") || lower.contains("unknown") || lower.contains("unexpected")) {
-                    val next = if (level == 0 && lower.contains("minimal") && lower.contains("low")) 1 else 2
-                    reasoningFallback[cacheKey] = next
-                    return requestSuggestion(prefix, suffix, allowRetry = false)
-                }
-            }
             if (code !in 200..299) return ""
 
             val root = JSONObject(body)
@@ -132,7 +116,11 @@ class AiClient(private val prefs: PrefsStore) {
                 !first.isNull("text") -> first.optString("text", "")
                 else -> ""
             }
-            sanitizeSuggestion(raw, prefix, suffix)
+            val cleaned = sanitizeSuggestion(raw, prefix, suffix)
+            if (cleaned.isEmpty() && allowRetry && raw.isBlank()) {
+                return requestSuggestion(prefix, suffix, allowRetry = false)
+            }
+            cleaned
         } catch (_: Exception) {
             ""
         }
