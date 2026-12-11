@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QFont>
+#include <QHash>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QPointer>
@@ -99,7 +100,7 @@ private:
     void setLastError(const QString &error);
     void abortCompletionRequest();
     void abortModelsRequest();
-    void sendPendingCompletion();
+    void sendPendingCompletion(bool allowRetry = true);
     bool canTriggerAt(const QString &text, int cursorPosition, bool hasSelection) const;
 
     QNetworkAccessManager m_network;
@@ -129,4 +130,5 @@ private:
     quint64 m_requestGeneration = 0;
     bool m_suppressNextEditTrigger = false;
     bool m_consumingAcceptedChunk = false;
+    QHash<QString, int> m_reasoningFallback;
 };

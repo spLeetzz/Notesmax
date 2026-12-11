@@ -33,16 +33,10 @@ const QString defaultBaseUrl = QStringLiteral("https://api.openai.com/v1");
 
 QString systemPrompt() {
     return QStringLiteral(
-        "You are an inline ghost-text autocomplete engine inside a distraction-free Markdown writing editor.\n"
-        "Continue the writer's text seamlessly from the exact <CURSOR> position.\n"
-        "Rules:\n"
-        "- Return ONLY the exact text to insert at <CURSOR> — no quotes, no markdown fences, no commentary, no labels.\n"
-        "- Never repeat any text that already appears immediately before <CURSOR> or immediately after <CURSOR>.\n"
-        "- Match the writer's language, voice, capitalization, and spacing. Include a leading space ONLY when needed to separate from the preceding word.\n"
-        "- Normally suggest only the next 1 to 4 words.\n"
-        "- ONLY when you are very confident in the continuation (an obvious phrase, idiomatic completion, or clear finish to the current thought), complete the rest of the current sentence.\n"
-        "- Never output more than one sentence and never start a new paragraph.\n"
-        "- If no natural continuation exists, return an empty string.");
+        "You are a fast inline autocomplete engine in a Markdown writing editor.\n"
+        "Output ONLY the exact continuation text to insert directly at <CURSOR> — no quotes, no markdown fences, no commentary, and never repeat text already before or after <CURSOR>.\n"
+        "Normally suggest the next 1 to 4 natural words. Only when the continuation is very clear or idiomatic, finish the rest of the current sentence.\n"
+        "Match the writer's language, voice, and spacing (include a leading space only when needed). Stay on one line.");
 }
 
 QString buildUserPrompt(const QString &prefix, const QString &suffix) {
@@ -109,7 +103,7 @@ AiCompleter::AiCompleter(QObject *parent)
     , m_baseUrl(defaultBaseUrl) {
     m_debounceTimer.setSingleShot(true);
     m_debounceTimer.setInterval(defaultDebounceMs);
-    connect(&m_debounceTimer, &QTimer::timeout, this, &AiCompleter::sendPendingCompletion);
+    connect(&m_debounceTimer, &QTimer::timeout, this, [this]() { sendPendingCompletion(true); });
 
     loadSettings();
 }
@@ -304,24 +298,27 @@ QString AiCompleter::extractCompletionText(const QByteArray &body, QString *erro
         return {};
 
     const QJsonObject first = choices.first().toObject();
+    QString extracted;
     if (first.value(QStringLiteral("message")).isObject()) {
         const QJsonValue content = first.value(QStringLiteral("message")).toObject()
             .value(QStringLiteral("content"));
-        if (content.isString())
-            return content.toString();
-        if (content.isArray()) {
-            QString joined;
+        if (content.isString()) {
+            extracted = content.toString();
+        } else if (content.isArray()) {
             for (const QJsonValue &part : content.toArray()) {
                 if (part.isObject() && part.toObject().value(QStringLiteral("text")).isString())
-                    joined += part.toObject().value(QStringLiteral("text")).toString();
+                    extracted += part.toObject().value(QStringLiteral("text")).toString();
             }
-            return joined;
         }
+    } else if (first.value(QStringLiteral("text")).isString()) {
+        extracted = first.value(QStringLiteral("text")).toString();
     }
-    if (first.value(QStringLiteral("text")).isString())
-        return first.value(QStringLiteral("text")).toString();
 
-    return {};
+    if (extracted.isEmpty() && first.value(QStringLiteral("finish_reason")).toString() == QStringLiteral("length")) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Model used all tokens before outputting text.");
+    }
+    return extracted;
 }
 
 QString AiCompleter::sanitizeSuggestion(const QString &raw, const QString &prefix,
@@ -758,7 +755,7 @@ QString AiCompleter::takeNextWord() {
     return chunk;
 }
 
-void AiCompleter::sendPendingCompletion() {
+void AiCompleter::sendPendingCompletion(bool allowRetry) {
     if (!canTriggerAt(m_pendingText, m_pendingCursor, false))
         return;
 
@@ -773,6 +770,8 @@ void AiCompleter::sendPendingCompletion() {
     const QString suffix = m_pendingText.mid(m_pendingCursor);
     const int anchor = m_pendingCursor;
     const quint64 generation = ++m_requestGeneration;
+    const QString cacheKey = normalized + QLatin1Char('|') + m_model;
+    const int reasoningLevel = m_reasoningFallback.value(cacheKey, 0);
 
     QJsonArray messages;
     messages.append(QJsonObject{
@@ -787,10 +786,14 @@ void AiCompleter::sendPendingCompletion() {
     QJsonObject payload{
         {QStringLiteral("model"), m_model},
         {QStringLiteral("messages"), messages},
-        {QStringLiteral("max_tokens"), 64},
+        {QStringLiteral("max_tokens"), 512},
         {QStringLiteral("stream"), false},
         {QStringLiteral("stop"), QJsonArray{QStringLiteral("\n\n")}},
     };
+    if (reasoningLevel == 0)
+        payload.insert(QStringLiteral("reasoning_effort"), QStringLiteral("minimal"));
+    else if (reasoningLevel == 1)
+        payload.insert(QStringLiteral("reasoning_effort"), QStringLiteral("low"));
 
     QNetworkRequest req(url);
     req.setTransferTimeout(completionTimeoutMs);
@@ -805,7 +808,7 @@ void AiCompleter::sendPendingCompletion() {
     m_completionReply = reply;
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, generation, anchor, prefix, suffix]() {
+            [this, reply, generation, anchor, prefix, suffix, cacheKey, reasoningLevel, allowRetry]() {
         const bool isCurrent = (m_completionReply == reply && generation == m_requestGeneration);
         if (m_completionReply == reply)
             m_completionReply = nullptr;
@@ -828,7 +831,29 @@ void AiCompleter::sendPendingCompletion() {
             const QString fallback = httpStatus > 0
                 ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
                 : errStr;
-            setLastError(extractApiErrorMessage(body, fallback));
+            const QString apiErr = extractApiErrorMessage(body, fallback);
+
+            // Auto-downgrade reasoning_effort for models/providers that reject it.
+            if (allowRetry && httpStatus == 400 && reasoningLevel < 2) {
+                const QString lower = (apiErr + QLatin1Char(' ') + QString::fromUtf8(body)).toLower();
+                const bool reasoningRejected = lower.contains(QStringLiteral("reasoning_effort"))
+                    || lower.contains(QStringLiteral("reasoning"))
+                    || lower.contains(QStringLiteral("unsupported"))
+                    || lower.contains(QStringLiteral("unknown"))
+                    || lower.contains(QStringLiteral("unexpected"))
+                    || lower.contains(QStringLiteral("extra_forbidden"))
+                    || lower.contains(QStringLiteral("unrecognized"));
+                if (reasoningRejected) {
+                    const int nextLevel = (reasoningLevel == 0
+                        && lower.contains(QStringLiteral("minimal"))
+                        && lower.contains(QStringLiteral("low"))) ? 1 : 2;
+                    m_reasoningFallback.insert(cacheKey, nextLevel);
+                    sendPendingCompletion(false);
+                    return;
+                }
+            }
+
+            setLastError(apiErr);
             return;
         }
 
