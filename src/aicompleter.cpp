@@ -788,7 +788,6 @@ void AiCompleter::sendPendingCompletion() {
         {QStringLiteral("model"), m_model},
         {QStringLiteral("messages"), messages},
         {QStringLiteral("max_tokens"), 64},
-        {QStringLiteral("temperature"), 0.2},
         {QStringLiteral("stream"), false},
         {QStringLiteral("stop"), QJsonArray{QStringLiteral("\n\n")}},
     };
