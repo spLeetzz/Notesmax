@@ -760,7 +760,7 @@ void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey, boo
 
     QNetworkRequest req(url);
     req.setTransferTimeout(modelsTimeoutMs);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("omawrite/ai"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("notesmax/ai"));
     req.setRawHeader("Accept", "application/json");
     const QString trimmedKey = apiKey.trimmed();
     if (!trimmedKey.isEmpty())
@@ -1038,7 +1038,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     QNetworkRequest req(url);
     req.setTransferTimeout(completionTimeoutMs);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("omawrite/ai"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("notesmax/ai"));
     req.setRawHeader("Accept", "application/json");
     if (!m_apiKey.isEmpty())
         req.setRawHeader("Authorization", QByteArray("Bearer ") + m_apiKey.toUtf8());

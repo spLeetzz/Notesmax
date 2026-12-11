@@ -449,7 +449,7 @@ private slots:
 
     void answersHelpBeforeOpeningAWindow() {
         const QString usage = Cli::usage();
-        QVERIFY(usage.contains(QStringLiteral("omawrite [FILE]")));
+        QVERIFY(usage.contains(QStringLiteral("notesmax [FILE]")));
         QVERIFY(usage.contains(QStringLiteral("-h, --help")));
 
         const auto answer = [](const QStringList &arguments) {
@@ -2474,12 +2474,12 @@ private slots:
         QVERIFY(daemon.waitForReadyRead(5000));
         const QString address = QString::fromUtf8(daemon.readLine()).trimmed();
         QDBusConnection serviceBus =
-            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-service"));
+            QDBusConnection::connectToBus(address, QStringLiteral("notesmax-portal-service"));
         QDBusConnection clientBus =
-            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-client"));
+            QDBusConnection::connectToBus(address, QStringLiteral("notesmax-portal-client"));
         const auto cleanup = qScopeGuard([&] {
-            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-client"));
-            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-service"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("notesmax-portal-client"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("notesmax-portal-service"));
             daemon.kill();
             daemon.waitForFinished();
         });

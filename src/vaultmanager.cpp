@@ -20,13 +20,21 @@ namespace {
 constexpr int localSyncTimeoutMs = 4000;
 
 QString defaultVaultDirectory() {
-    const QString env = qEnvironmentVariable("OMAWRITE_VAULT_DIR").trimmed();
+    QString env = qEnvironmentVariable("NOTESMAX_VAULT_DIR").trimmed();
+    if (env.isEmpty())
+        env = qEnvironmentVariable("OMAWRITE_VAULT_DIR").trimmed();
     if (!env.isEmpty())
         return QDir::cleanPath(env);
     QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     if (docs.isEmpty())
         docs = QDir::homePath();
-    return QDir(docs).filePath(QStringLiteral("Omawrite"));
+    const QString current = QDir(docs).filePath(QStringLiteral("Notesmax"));
+    const QString legacy = QDir(docs).filePath(QStringLiteral("Omawrite"));
+    if (!QDir(current).exists() && QDir(legacy).exists()) {
+        // One-time carry-over from the old Omawrite vault name.
+        return QDir(docs).rename(QStringLiteral("Omawrite"), QStringLiteral("Notesmax")) ? current : legacy;
+    }
+    return current;
 }
 
 } // namespace
@@ -34,7 +42,9 @@ QString defaultVaultDirectory() {
 VaultManager::VaultManager(QObject *parent)
     : QObject(parent)
     , m_vaultDir(defaultVaultDirectory()) {
-    const QString envPort = qEnvironmentVariable("OMAWRITE_SYNC_PORT").trimmed();
+    QString envPort = qEnvironmentVariable("NOTESMAX_SYNC_PORT").trimmed();
+    if (envPort.isEmpty())
+        envPort = qEnvironmentVariable("OMAWRITE_SYNC_PORT").trimmed();
     bool ok = false;
     const int parsedPort = envPort.toInt(&ok);
     if (ok && parsedPort > 0 && parsedPort < 65536)

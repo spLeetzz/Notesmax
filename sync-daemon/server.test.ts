@@ -9,8 +9,8 @@ let daemon: ReturnType<typeof createSyncDaemon> | null = null;
 let baseUrl = "";
 
 beforeEach(() => {
-  workDir = mkdtempSync(join(tmpdir(), "omawrite-sync-test-"));
-  const confPath = join(workDir, "omawrite.conf");
+  workDir = mkdtempSync(join(tmpdir(), "notesmax-sync-test-"));
+  const confPath = join(workDir, "notesmax.conf");
   writeFileSync(
     confPath,
     "[ai]\nenabled=true\nbaseUrl=https://api.subq.ai/v1\napiKey=sk-test-secret\nmodel=subq-savant-1.4\n",
@@ -20,7 +20,7 @@ beforeEach(() => {
     vaultDir: join(workDir, "vault"),
     port: 0,
     host: "127.0.0.1",
-    omawriteConfPath: confPath,
+    notesmaxConfPath: confPath,
     enableSystemClipboard: false,
   });
   baseUrl = `http://127.0.0.1:${daemon.server.port}`;
@@ -32,7 +32,7 @@ afterEach(() => {
   if (workDir) rmSync(workDir, { recursive: true, force: true });
 });
 
-describe("omawrite sync daemon", () => {
+describe("notesmax sync daemon", () => {
   test("pairs via single-use QR token, syncs collections/pages/conflicts/deletions, and shares AI config", async () => {
     // 1. Desktop generates QR pairing payload
     const qrRes = await fetch(`${baseUrl}/local/pair-qr`, { method: "POST" });

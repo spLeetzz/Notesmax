@@ -20,7 +20,7 @@ export interface ClipboardItem {
 
 /**
  * Narrow pluggable seam for desktop clipboard backends.
- * Swap providers via OMAWRITE_CLIPBOARD_PROVIDER=auto|cliphist|wayland|memory
+ * Swap providers via NOTESMAX_CLIPBOARD_PROVIDER=auto|cliphist|wayland|memory
  * or implement this interface for any custom clipboard manager.
  */
 export interface ClipboardProvider {
@@ -263,7 +263,12 @@ export class CliphistClipboardProvider implements ClipboardProvider {
 }
 
 export function createClipboardProvider(mode?: string): ClipboardProvider {
-  const chosen = (mode || process.env.OMAWRITE_CLIPBOARD_PROVIDER || "auto").toLowerCase();
+  const chosen = (
+    mode ||
+    process.env.NOTESMAX_CLIPBOARD_PROVIDER ||
+    process.env.OMAWRITE_CLIPBOARD_PROVIDER ||
+    "auto"
+  ).toLowerCase();
   if (chosen === "memory") return new MemoryClipboardProvider();
   if (chosen === "wayland") return new WaylandClipboardProvider();
   if (chosen === "cliphist") return new CliphistClipboardProvider();

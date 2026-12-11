@@ -177,7 +177,7 @@ Dialog {
 
                     Label {
                         Layout.fillWidth: true
-                        text: qsTr("Scan from Omawrite Android, or enter a server address and 6-character code below (valid 5 min).")
+                        text: qsTr("Scan from Notesmax Android, or enter a server address and 6-character code below (valid 5 min).")
                         color: root.textColor
                         wrapMode: Text.Wrap
                         font.family: "IBM Plex Mono"

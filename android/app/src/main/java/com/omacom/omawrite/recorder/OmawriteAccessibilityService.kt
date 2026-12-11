@@ -48,6 +48,7 @@ import kotlin.math.abs
  *      - Swipe LEFT         -> undo last accepted AI suggestion (or dismiss)
  *      - Tap amber Restore  -> put deleted text right back
  *      - Tap Vault (⏱)      -> browse & 1-tap insert any past draft or deleted text
+ *      - Tap AI On/AI Off   -> toggle AI suggestions right on the pill
  */
 class OmawriteAccessibilityService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -343,6 +344,30 @@ class OmawriteAccessibilityService : AccessibilityService() {
                         }
                     }
                 )
+            )
+        }
+
+        // 2b. Near AI on/off toggle (only when a provider is set up)
+        if (prefs.isAiConfigurable) {
+            val on = prefs.aiEnabled
+            row.addView(
+                makeSimpleChip(
+                    text = if (on) "AI On" else "AI Off",
+                    bgHex = if (on) "#183047" else "#1C1C1C",
+                    borderHex = if (on) "#428BCA" else "#353535",
+                    textHex = if (on) "#EAF4FF" else "#8E9095",
+                ) {
+                    prefs.aiEnabled = !on
+                    if (!prefs.aiEnabled) {
+                        aiJob?.cancel()
+                        currentAiSuggestion = ""
+                        loadingAi = false
+                        refreshPillUi()
+                    } else {
+                        refreshPillUi()
+                        scheduleAiSuggestion(activeFieldText, immediate = false)
+                    }
+                }
             )
         }
 

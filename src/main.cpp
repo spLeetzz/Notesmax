@@ -8,7 +8,11 @@
 #include <QQuickStyle>
 #include <QUrl>
 #include <QWindow>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QSettings>
+#include <QStandardPaths>
 
 #include "backend.h"
 #include "cli.h"
@@ -22,16 +26,27 @@ int main(int argc, char *argv[]) {
         return *exitCode;
 
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("omawrite"));
-    app.setDesktopFileName(QStringLiteral("omawrite"));
-    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("omawrite")));
+    app.setApplicationName(QStringLiteral("notesmax"));
+    app.setDesktopFileName(QStringLiteral("notesmax"));
+    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("notesmax")));
 
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Regular.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Italic.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Bold.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-BoldItalic.ttf"));
-    app.setOrganizationName(QStringLiteral("Omacom"));
-    app.setOrganizationDomain(QStringLiteral("omacom.io"));
+    app.setOrganizationName(QStringLiteral("Notesmax"));
+
+    // One-time carry-over of settings from the old Omawrite identity, so the
+    // API key, model, theme, and editor preferences survive the rename.
+    {
+        const QString newConfig = QSettings().fileName();
+        const QString oldConfig = QDir(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation))
+                                      .filePath(QStringLiteral("Omacom/omawrite.conf"));
+        if (newConfig != oldConfig && !QFile::exists(newConfig) && QFile::exists(oldConfig)) {
+            QDir().mkpath(QFileInfo(newConfig).absolutePath());
+            QFile::copy(oldConfig, newConfig);
+        }
+    }
 
     QQuickStyle::setStyle(QStringLiteral("Material"));
 
@@ -92,7 +107,7 @@ int main(int argc, char *argv[]) {
 
     engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
-        qCritical() << "Could not load the Omawrite interface; resource available:"
+        qCritical() << "Could not load the Notesmax interface; resource available:"
                     << QFile::exists(QStringLiteral(":/Main.qml"));
         return -1;
     }

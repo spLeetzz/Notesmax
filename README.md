@@ -19,7 +19,7 @@ A fast, distraction-free Markdown writing suite for **Linux Desktop (Qt 6)** and
   - **OpenAI-compatible providers**: SubQ (`https://api.subq.ai/v1`), OpenAI, OpenRouter, Groq, Cerebras, Together, Fireworks, DeepSeek, xAI, Mistral, Gemini, Ollama, LM Studio, or any custom base URL.
   - **Smart `/models` capability discovery**: Fetches `/models` on demand (**Force Refresh**) and refreshes periodically in the background; automatically discovers each model's supported reasoning efforts and sends the **lowest allowed** level (or omits `reasoning_effort` entirely when none is advertised). Never sends `temperature`, `max_tokens`, or `stop`.
   - **ASD-STE100 style**: Compact Simplified Technical English system prompt, zero em dashes (`—`) or en dashes (`–`), automatic leading-space spacing fix, and a live **Context Window slider (`50–4000` tokens, default `400`)**.
-- **Collections & Pages Sidebar** (`Ctrl+\`): Plain Markdown files stored cleanly under `~/Documents/Omawrite/<Collection>/<Page>.md`.
+- **Collections & Pages Sidebar** (`Ctrl+\`): Plain Markdown files stored cleanly under `~/Documents/Notesmax/<Collection>/<Page>.md`.
 - **Phone Sync & QR Pairing** (`Ctrl+Shift+Y`): Scannable QR code + 6-character manual LAN pairing code + optional encrypted AI key sharing + device revocation.
 
 ### 2. Famous Themes & Swirl Buck Backdrop (Desktop + Android)
@@ -39,13 +39,13 @@ Switch themes instantly with the footer **Theme button** (`◐` / `Ctrl+Shift+T`
 | **Obsidian Minimal** | | |
 
 ### 3. 24/7 Local Sync & Clipboard Daemon (`sync-daemon/`)
-- Lightweight zero-dependency **Bun** HTTP server running locally on port `47821` (auto-starts on boot via `systemd --user` `omawrite-sync.service`).
+- Lightweight zero-dependency **Bun** HTTP server running locally on port `47821` (auto-starts on boot via `systemd --user` `notesmax-sync.service`).
 - **Offline-first sync with Git-like conflicts**: Edit offline on PC and phone; if both devices edit the same page before reconnecting, the server returns HTTP `409 Conflict` and Android lets you **Keep Phone**, **Keep Desktop**, or **Edit Merged** (`<<<<<<< Phone / ======= / >>>>>>> Desktop`).
 - **Pluggable Bidirectional Clipboard Sync (Text + Images)**: Implemented behind a clean `ClipboardProvider` interface (`auto | cliphist | wayland | memory`). On Hyprland/Wayland with `cliphist`, items copied on your phone land directly in your Wayland clipboard **and** `Super + V` clipboard history — including screenshots and images.
 
 ### 4. Native Android App (`android/`)
 Built completely on GitHub Actions (zero Java/Android SDK required on your workstation):
-- **Monochrome Obsidian / Omawrite Compose UI** with all 16 dark & light themes and the Swirl Buck backdrop.
+- **Monochrome Obsidian / Notesmax Compose UI** with all 16 dark & light themes and the Swirl Buck backdrop.
 - **Collections, Pages, Offline SQLite Cache & Git-Like Conflict Resolver**.
 - **QR Code & Manual LAN Pairing** (CameraX + ZXing core, no Google Play Services required).
 - **In-app AI Autocomplete Bar**: Swipe → to accept, Swipe ← to undo or dismiss.
@@ -100,7 +100,7 @@ Requirements: `qt6-base`, `qt6-declarative`, `xdg-desktop-portal`, `cmake`, `mak
 ```sh
 ./bin/test
 ./bin/build
-./build/omawrite
+./build/notesmax
 ```
 
 ### Local Sync & Clipboard Daemon (Bun)

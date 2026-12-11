@@ -253,6 +253,8 @@ fun OmawriteApp() {
                         page = openPage,
                         aiClient = aiClient,
                         aiEnabled = prefs.isAiConfigured,
+                        aiConfigured = prefs.isAiConfigurable,
+                        onToggleAi = { prefs.aiEnabled = !prefs.aiEnabled },
                         onSave = { newContent ->
                             db.saveLocalEdit(openPage.collection, openPage.name, newContent)
                             reloadNotes()
@@ -660,6 +662,8 @@ private fun PageEditorScreen(
     page: NotePage,
     aiClient: AiClient,
     aiEnabled: Boolean,
+    aiConfigured: Boolean,
+    onToggleAi: () -> Unit,
     onSave: (String) -> Unit,
     onResolveAndSync: (String) -> Unit,
     onDelete: () -> Unit,
@@ -672,11 +676,14 @@ private fun PageEditorScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var aiJob by remember { mutableStateOf<Job?>(null) }
+    // Near on/off switch state, mirrored to prefs via onToggleAi.
+    var aiOn by remember(page.path) { mutableStateOf(aiEnabled) }
+    LaunchedEffect(aiEnabled) { aiOn = aiEnabled }
 
     fun scheduleAi(text: String) {
         aiJob?.cancel()
         suggestion = ""
-        if (!aiEnabled || text.count { !it.isWhitespace() } < 3) return
+        if (!aiOn || text.count { !it.isWhitespace() } < 3) return
         aiJob = scope.launch {
             delay(360L)
             loadingAi = true
@@ -803,7 +810,7 @@ private fun PageEditorScreen(
         }
 
         // Inline AI suggestion bar above keyboard (Swipe → accept, Swipe ← undo/dismiss)
-        if (aiEnabled) {
+        if (aiConfigured) {
             HorizontalDivider(color = BorderSubtle)
             var dragTotal by remember { mutableStateOf(0f) }
             Row(
@@ -829,6 +836,7 @@ private fun PageEditorScreen(
             ) {
                 Text(
                     text = when {
+                        !aiOn -> "✦ AI is off"
                         suggestion.isNotBlank() -> "✦ $suggestion  →"
                         loadingAi -> "✦ thinking..."
                         lastBeforeAiAccept != null -> "← Swipe left to undo  ·  Tap to suggest"
@@ -853,6 +861,25 @@ private fun PageEditorScreen(
                     ) {
                         Text("Accept", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                     }
+                }
+                TextButton(
+                    onClick = {
+                        aiOn = !aiOn
+                        onToggleAi()
+                        if (!aiOn) {
+                            aiJob?.cancel()
+                            suggestion = ""
+                            loadingAi = false
+                        }
+                    }
+                ) {
+                    Text(
+                        text = if (aiOn) "AI On" else "AI Off",
+                        color = if (aiOn) Accent else TextMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             }
         }

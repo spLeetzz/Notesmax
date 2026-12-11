@@ -26,6 +26,8 @@ export interface SyncServerOptions {
   vaultDir?: string;
   port?: number;
   host?: string;
+  notesmaxConfPath?: string;
+  /** @deprecated old name, still accepted as an alias for notesmaxConfPath. */
   omawriteConfPath?: string;
   enableSystemClipboard?: boolean;
   clipboardProvider?: ClipboardProvider;
@@ -41,7 +43,8 @@ interface SyncSettings {
   shareAiOnPair: boolean;
 }
 
-const SYNC_META_DIR = ".omawrite-sync";
+const SYNC_META_DIR = ".notesmax-sync";
+const LEGACY_SYNC_META_DIR = ".omawrite-sync";
 const DEFAULT_PORT = 47821;
 const PAIR_TTL_MS = 5 * 60 * 1000;
 
@@ -107,7 +110,7 @@ function discoverUrls(port: number): string[] {
   return [...new Set([...lan, ...tailscale])];
 }
 
-function readOmawriteAiConfig(confPath: string): {
+function readNotesmaxAiConfig(confPath: string): {
   enabled: boolean;
   baseUrl: string;
   apiKey: string;
@@ -170,17 +173,38 @@ function generateQrPngBase64(text: string): string | null {
 }
 
 export function createSyncDaemon(options: SyncServerOptions = {}) {
+  const docsDir = join(homedir(), "Documents");
+  const defaultVaultDir = existsSync(join(docsDir, "Notesmax"))
+    ? join(docsDir, "Notesmax")
+    : existsSync(join(docsDir, "Omawrite"))
+      ? join(docsDir, "Omawrite")
+      : join(docsDir, "Notesmax");
   const vaultDir = resolve(
-    options.vaultDir || process.env.OMAWRITE_VAULT_DIR || join(homedir(), "Documents", "Omawrite"),
+    options.vaultDir ||
+      process.env.NOTESMAX_VAULT_DIR ||
+      process.env.OMAWRITE_VAULT_DIR ||
+      defaultVaultDir,
   );
   const metaDir = join(vaultDir, SYNC_META_DIR);
   const devicesFile = join(metaDir, "devices.json");
   const tombstonesFile = join(metaDir, "tombstones.json");
   const settingsFile = join(metaDir, "settings.json");
-  const omawriteConfPath =
-    options.omawriteConfPath || join(homedir(), ".config", "Omacom", "omawrite.conf");
+  const notesmaxConfCandidates = [
+    join(homedir(), ".config", "Notesmax", "notesmax.conf"),
+    join(homedir(), ".config", "Omacom", "omawrite.conf"),
+  ];
+  const notesmaxConfPath =
+    options.notesmaxConfPath ||
+    options.omawriteConfPath ||
+    notesmaxConfCandidates.find((p) => existsSync(p)) ||
+    notesmaxConfCandidates[0];
 
   mkdirSync(vaultDir, { recursive: true });
+  // One-time carry-over of paired devices/settings from the old meta dir name.
+  const legacyMetaDir = join(vaultDir, LEGACY_SYNC_META_DIR);
+  if (!existsSync(metaDir) && existsSync(legacyMetaDir)) {
+    renameSync(legacyMetaDir, metaDir);
+  }
   mkdirSync(metaDir, { recursive: true });
 
   // Ensure a clean default Inbox collection exists on first run.
@@ -192,7 +216,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     mkdirSync(inboxDir, { recursive: true });
     writeFileSync(
       join(inboxDir, "Welcome.md"),
-      "# Welcome to Omawrite\n\nYour notes live as plain Markdown files inside collections.\n",
+      "# Welcome to Notesmax\n\nYour notes live as plain Markdown files inside collections.\n",
       "utf8",
     );
   }
@@ -298,14 +322,14 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   }
 
   const server = Bun.serve({
-    hostname: options.host || process.env.OMAWRITE_SYNC_HOST || "0.0.0.0",
-    port: options.port ?? Number(process.env.OMAWRITE_SYNC_PORT || DEFAULT_PORT),
+    hostname: options.host || process.env.NOTESMAX_SYNC_HOST || process.env.OMAWRITE_SYNC_HOST || "0.0.0.0",
+    port: options.port ?? Number(process.env.NOTESMAX_SYNC_PORT || process.env.OMAWRITE_SYNC_PORT || DEFAULT_PORT),
     async fetch(req, srv) {
       const url = new URL(req.url);
       const pathname = url.pathname;
       const clientIp = srv.requestIP(req)?.address;
 
-      // Local-only admin endpoints for Desktop Omawrite
+      // Local-only admin endpoints for Desktop Notesmax
       if (pathname.startsWith("/local/")) {
         if (!isLocalAddress(clientIp)) {
           return json({ error: "Local access only" }, 403);
@@ -409,7 +433,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         devices.push(device);
         persistDevices();
 
-        const aiConfig = settings.shareAiOnPair ? readOmawriteAiConfig(omawriteConfPath) : null;
+        const aiConfig = settings.shareAiOnPair ? readNotesmaxAiConfig(notesmaxConfPath) : null;
         return json({
           deviceId,
           deviceToken,
@@ -437,7 +461,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           if (!settings.shareAiOnPair) {
             return json({ shared: false, aiConfig: null });
           }
-          return json({ shared: true, aiConfig: readOmawriteAiConfig(omawriteConfPath) });
+          return json({ shared: true, aiConfig: readNotesmaxAiConfig(notesmaxConfPath) });
         }
 
         if (req.method === "GET" && pathname === "/api/clipboard") {
@@ -593,7 +617,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         return json({ error: "Not found" }, 404);
       }
 
-      return json({ service: "omawrite-sync", ok: true });
+      return json({ service: "notesmax-sync", ok: true });
     },
   });
 
@@ -610,7 +634,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
 if (import.meta.main) {
   const daemon = createSyncDaemon();
   console.log(
-    `[omawrite-sync] listening on http://0.0.0.0:${daemon.server.port} (vault: ${daemon.vaultDir})`,
+    `[notesmax-sync] listening on http://0.0.0.0:${daemon.server.port} (vault: ${daemon.vaultDir})`,
   );
-  console.log(`[omawrite-sync] reachable URLs: ${discoverUrls(daemon.server.port).join(", ") || "localhost only"}`);
+  console.log(`[notesmax-sync] reachable URLs: ${discoverUrls(daemon.server.port).join(", ") || "localhost only"}`);
 }

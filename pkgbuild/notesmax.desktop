@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Write
+Name=Notesmax
 GenericName=Markdown Writer
 GenericName[ar]=محرر Markdown
 GenericName[bg]=Редактор за Markdown
@@ -101,10 +101,10 @@ Comment[uz]=Juda oddiy Markdown yozish ilovasi
 Comment[vi]=Ứng dụng viết Markdown cực kỳ đơn giản
 Comment[zh_CN]=极其简单的 Markdown 写作应用
 Comment[zh_TW]=極簡的 Markdown 寫作應用程式
-Exec=omawrite %f
-Icon=omawrite
+Exec=notesmax %f
+Icon=notesmax
 Terminal=false
 Categories=Office;WordProcessor;TextEditor;
 MimeType=text/markdown;text/x-markdown;text/plain;
 Keywords=markdown;write;notes;text;editor;
-StartupWMClass=omawrite
+StartupWMClass=notesmax

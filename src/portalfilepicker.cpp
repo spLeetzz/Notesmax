@@ -75,7 +75,7 @@ QDBusMessage portalCall(const QString &path, const QString &interface, const QSt
 }
 
 QString portalToken() {
-    return QStringLiteral("omawrite_%1").arg(QRandomGenerator::global()->generate());
+    return QStringLiteral("notesmax_%1").arg(QRandomGenerator::global()->generate());
 }
 
 QString existingFolderOrHome(const QString &folder) {

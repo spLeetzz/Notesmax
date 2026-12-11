@@ -100,9 +100,13 @@ class PrefsStore(context: Context) {
     val isPaired: Boolean
         get() = deviceToken.isNotBlank() && serverUrls.isNotEmpty()
 
-    val isAiConfigured: Boolean
-        get() = aiEnabled && aiBaseUrl.isNotBlank() && aiModel.isNotBlank() &&
+    /** Provider is fully set up, regardless of the on/off switch. */
+    val isAiConfigurable: Boolean
+        get() = aiBaseUrl.isNotBlank() && aiModel.isNotBlank() &&
             (aiApiKey.isNotBlank() || aiBaseUrl.contains("localhost") || aiBaseUrl.contains("127.0.0.1"))
+
+    val isAiConfigured: Boolean
+        get() = aiEnabled && isAiConfigurable
 
     fun clearPairing() {
         prefs.edit()
