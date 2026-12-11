@@ -16,6 +16,12 @@ Dialog {
     property int containerWidth: 1280
     property int containerHeight: 820
     readonly property var shortcuts: [
+        { key: "Tab / Right", desc: qsTr("Accept AI Suggestion") },
+        { key: "Ctrl+Right", desc: qsTr("Accept Next AI Word") },
+        { key: "Mouse → / Click", desc: qsTr("Accept AI Suggestion") },
+        { key: "Esc", desc: qsTr("Dismiss AI Suggestion") },
+        { key: "Ctrl+Space", desc: qsTr("Trigger AI Suggestion") },
+        { key: "Ctrl+,", desc: qsTr("AI Autocomplete Settings") },
         { key: "Ctrl+S", desc: qsTr("Save") },
         { key: "Ctrl+Shift+S", desc: qsTr("Save As") },
         { key: "Ctrl+O", desc: qsTr("Open") },
@@ -38,10 +44,6 @@ Dialog {
         { key: "Ctrl+-", desc: qsTr("Decrease Text Size") },
         { key: "Ctrl+0", desc: qsTr("Reset Text Size") },
         { key: "Ctrl+scroll", desc: qsTr("Change Text Size") },
-        { key: "Tab / Right", desc: qsTr("Accept AI Suggestion") },
-        { key: "Ctrl+Right", desc: qsTr("Accept Next AI Word") },
-        { key: "Ctrl+Space", desc: qsTr("Trigger AI Suggestion") },
-        { key: "Ctrl+,", desc: qsTr("AI Autocomplete Settings") },
         { key: "Ctrl+? / Ctrl+/ / F1", desc: qsTr("Shortcuts") }
     ]
 

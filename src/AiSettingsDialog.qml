@@ -26,6 +26,8 @@ Dialog {
     property string draftModel: ""
     property bool showApiKey: false
 
+    signal controlsRequested()
+
     readonly property var filteredModels: {
         var models = ai ? ai.availableModels : [];
         var query = modelFilterField.text.trim().toLocaleLowerCase();
@@ -647,6 +649,21 @@ Dialog {
             anchors.top: parent.top
             height: 1
             color: root.darkMode ? "#2a2a2a" : "#e2e2e2"
+        }
+
+        SquareDialogButton {
+            id: controlsButton
+            objectName: "aiControlsButton"
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: 24
+            text: qsTr("Controls")
+            darkMode: root.darkMode
+            textScale: root.textScale
+            activeColor: root.activeButtonColor
+            activeLabelColor: root.activeButtonLabelColor
+            labelColor: root.mutedColor
+            onClicked: root.controlsRequested()
         }
 
         RowLayout {

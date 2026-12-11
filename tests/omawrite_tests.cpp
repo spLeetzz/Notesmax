@@ -4829,6 +4829,21 @@ private slots:
                                 .arg(contentRect.bottom()).arg(footerRect.top())));
         QVERIFY2(contentRect.height() >= 300,
                  qPrintable(QStringLiteral("content height=%1").arg(contentRect.height())));
+
+        // Controls button inside the AI dialog switches to the shortcuts/controls guide.
+        auto *controlsButton = dialog->findChild<QQuickItem *>(QStringLiteral("aiControlsButton"));
+        auto *shortcutsDialog = window->findChild<QObject *>(QStringLiteral("shortcutsDialog"));
+        QVERIFY(controlsButton && shortcutsDialog);
+        QVERIFY(QMetaObject::invokeMethod(controlsButton, "clicked"));
+        QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(shortcutsDialog, "close"));
+        QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
+
+        // Footer '?' button also opens the controls/shortcuts guide directly.
+        auto *helpButton = window->findChild<QQuickItem *>(QStringLiteral("helpButton"));
+        QVERIFY(helpButton);
+        QVERIFY(QMetaObject::invokeMethod(helpButton, "clicked"));
+        QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
     }
 
 private:

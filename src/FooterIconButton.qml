@@ -86,6 +86,13 @@ Item {
                 context.quadraticCurveTo(8, 8, 2, 8);
                 context.quadraticCurveTo(8, 8, 8, 2);
                 context.closePath();
+            } else if (control.iconName === "help") {
+                context.arc(8, 8, 6, 0, Math.PI * 2);
+                context.moveTo(6.3, 6.2);
+                context.bezierCurveTo(6.3, 4.7, 9.8, 4.7, 9.8, 6.4);
+                context.bezierCurveTo(9.8, 7.6, 8, 7.7, 8, 9.2);
+                context.moveTo(8, 11.4);
+                context.lineTo(8, 11.5);
             } else {
                 context.moveTo(2.5, 13);
                 context.lineTo(2.5, 3.5);

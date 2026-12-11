@@ -454,7 +454,14 @@ ApplicationWindow {
         activeButtonLabelColor: backend.themeAccentForeground
         containerWidth: win.width
         containerHeight: win.height
-        onClosed: editor.forceActiveFocus()
+        onControlsRequested: {
+            aiSettingsDialog.close();
+            shortcutsDialog.open();
+        }
+        onClosed: {
+            if (!shortcutsDialog.opened)
+                editor.forceActiveFocus();
+        }
     }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -1461,6 +1468,19 @@ ApplicationWindow {
                     NumberAnimation { from: 0.45; to: 1.0; duration: 450; easing.type: Easing.InOutSine }
                     NumberAnimation { from: 1.0; to: 0.45; duration: 450; easing.type: Easing.InOutSine }
                 }
+            }
+
+            FooterIconButton {
+                id: helpButton
+                objectName: "helpButton"
+                iconName: "help"
+                size: win.scaledSize(16)
+                iconColor: win.mutedColor
+                opacity: 0.55
+                tooltip: shortcutsDialog.opened ? "" : qsTr("Controls & Shortcuts (F1)")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
+                onClicked: shortcutsDialog.open()
             }
 
             Label {
