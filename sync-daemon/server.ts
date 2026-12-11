@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { hostname, homedir, networkInterfaces } from "node:os";
 import { basename, dirname, join, normalize, relative, resolve, sep } from "node:path";
+import { ClipboardBridge } from "./clipboard";
 
 export interface PairedDevice {
   id: string;
@@ -26,6 +27,7 @@ export interface SyncServerOptions {
   port?: number;
   host?: string;
   omawriteConfPath?: string;
+  enableSystemClipboard?: boolean;
 }
 
 interface PendingPair {
@@ -214,6 +216,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   let tombstones: Record<string, number> = loadJson<Record<string, number>>(tombstonesFile, {});
   let settings: SyncSettings = loadJson<SyncSettings>(settingsFile, { shareAiOnPair: true });
   let pendingPair: PendingPair | null = null;
+  const clipboard = new ClipboardBridge(options.enableSystemClipboard ?? true);
 
   function persistDevices() {
     saveJson(devicesFile, devices, true);
@@ -432,6 +435,41 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           return json({ shared: true, aiConfig: readOmawriteAiConfig(omawriteConfPath) });
         }
 
+        if (req.method === "GET" && pathname === "/api/clipboard") {
+          const item = clipboard.getLatest();
+          const sinceSha = url.searchParams.get("sinceSha") || "";
+          if (!item || (sinceSha && item.sha256 === sinceSha)) {
+            return json({ changed: false, item: null });
+          }
+          return json({ changed: true, item });
+        }
+
+        if (req.method === "PUT" && pathname === "/api/clipboard") {
+          const body = (await req.json().catch(() => null)) as
+            | {
+                kind?: "text" | "image";
+                mime?: string;
+                text?: string;
+                dataBase64?: string;
+              }
+            | null;
+          if (!body || (body.kind !== "text" && body.kind !== "image")) {
+            return json({ error: "Invalid clipboard payload" }, 400);
+          }
+          try {
+            const saved = clipboard.applyRemote({
+              kind: body.kind,
+              mime: body.mime,
+              text: body.text,
+              dataBase64: body.dataBase64,
+              sourceDevice: dev.name,
+            });
+            return json({ ok: true, sha256: saved.sha256, updatedAtMs: saved.updatedAtMs });
+          } catch (e) {
+            return json({ error: (e as Error).message || "Clipboard update failed" }, 400);
+          }
+        }
+
         if (req.method === "GET" && pathname === "/api/vault") {
           return json({
             collections: listCollections(),
@@ -557,7 +595,10 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   return {
     server,
     vaultDir,
-    stop: () => server.stop(true),
+    stop: () => {
+      clipboard.stop();
+      server.stop(true);
+    },
   };
 }
 

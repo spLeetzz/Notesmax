@@ -627,7 +627,7 @@ Dialog {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Tab / Right: accept  ·  Ctrl+Right: next word  ·  Mouse →: accept  ·  Esc: dismiss")
+                text: qsTr("Tab / Right / Mouse →: accept  ·  Mouse ←: undo / dismiss  ·  Ctrl+Right: next word")
                 color: root.mutedColor
                 opacity: 0.8
                 wrapMode: Text.Wrap

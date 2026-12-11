@@ -806,11 +806,49 @@ ApplicationWindow {
                 }
                 onFontChanged: backend.documentFontChanged()
 
+                property int lastAiAcceptStart: -1
+                property int lastAiAcceptEnd: -1
+                property string lastAiAcceptText: ""
+                property double lastAiAcceptMs: 0
+
+                function canUndoLastAiAccept() {
+                    if (lastAiAcceptStart < 0 || lastAiAcceptEnd <= lastAiAcceptStart)
+                        return false;
+                    if ((Date.now() - lastAiAcceptMs) > 8000)
+                        return false;
+                    if (cursorPosition !== lastAiAcceptEnd || selectionStart !== selectionEnd)
+                        return false;
+                    return rawText().slice(lastAiAcceptStart, lastAiAcceptEnd) === lastAiAcceptText;
+                }
+
+                function clearLastAiAccept() {
+                    lastAiAcceptStart = -1;
+                    lastAiAcceptEnd = -1;
+                    lastAiAcceptText = "";
+                    lastAiAcceptMs = 0;
+                }
+
+                function undoLastAiAccept() {
+                    if (!canUndoLastAiAccept())
+                        return false;
+                    var s = lastAiAcceptStart;
+                    var e = lastAiAcceptEnd;
+                    clearLastAiAccept();
+                    backend.ai.dismiss();
+                    EditorMutations.replaceRange(editor, s, e, "");
+                    return true;
+                }
+
                 function acceptAiFull() {
                     var chunk = backend.ai.takeFullSuggestion();
                     if (chunk.length === 0)
                         return false;
-                    EditorMutations.replaceRange(editor, cursorPosition, cursorPosition, chunk);
+                    var startPos = cursorPosition;
+                    EditorMutations.replaceRange(editor, startPos, startPos, chunk);
+                    lastAiAcceptStart = startPos;
+                    lastAiAcceptEnd = startPos + chunk.length;
+                    lastAiAcceptText = chunk;
+                    lastAiAcceptMs = Date.now();
                     backend.ai.finishAccept(rawText(), cursorPosition,
                                             selectionStart !== selectionEnd, activeFocus);
                     return true;
@@ -820,7 +858,12 @@ ApplicationWindow {
                     var chunk = backend.ai.takeNextWord();
                     if (chunk.length === 0)
                         return false;
-                    EditorMutations.replaceRange(editor, cursorPosition, cursorPosition, chunk);
+                    var startPos = cursorPosition;
+                    EditorMutations.replaceRange(editor, startPos, startPos, chunk);
+                    lastAiAcceptStart = startPos;
+                    lastAiAcceptEnd = startPos + chunk.length;
+                    lastAiAcceptText = chunk;
+                    lastAiAcceptMs = Date.now();
                     backend.ai.finishAccept(rawText(), cursorPosition,
                                             selectionStart !== selectionEnd, activeFocus);
                     return true;
@@ -829,6 +872,7 @@ ApplicationWindow {
                 property real aiFlickStartX: -1
                 property real aiFlickStartY: -1
                 property real aiFlickLastX: -1
+                property int aiFlickDir: 0
                 property double aiFlickStartMs: 0
                 property double aiFlickCooldownUntil: 0
 
@@ -836,11 +880,14 @@ ApplicationWindow {
                     aiFlickStartX = -1;
                     aiFlickStartY = -1;
                     aiFlickLastX = -1;
+                    aiFlickDir = 0;
                     aiFlickStartMs = 0;
                 }
 
                 function trackAiMouseFlick(x, y) {
-                    if (!aiGhostLayer.activeGhost || !backend.ai.mouseFlickAccept) {
+                    var canAccept = aiGhostLayer.activeGhost;
+                    var canUndo = canUndoLastAiAccept();
+                    if (!backend.ai.mouseFlickAccept || (!canAccept && !canUndo)) {
                         resetAiMouseFlick();
                         return;
                     }
@@ -849,20 +896,41 @@ ApplicationWindow {
                         resetAiMouseFlick();
                         return;
                     }
-                    if (aiFlickStartX < 0 || x < aiFlickLastX - 4 || (now - aiFlickStartMs) > 450) {
+                    if (aiFlickStartX < 0 || (now - aiFlickStartMs) > 450) {
                         aiFlickStartX = x;
                         aiFlickStartY = y;
                         aiFlickLastX = x;
+                        aiFlickDir = 0;
+                        aiFlickStartMs = now;
+                        return;
+                    }
+                    var stepDx = x - aiFlickLastX;
+                    if (aiFlickDir === 0) {
+                        if (stepDx > 2) aiFlickDir = 1;
+                        else if (stepDx < -2) aiFlickDir = -1;
+                    } else if ((aiFlickDir === 1 && stepDx < -4) || (aiFlickDir === -1 && stepDx > 4)) {
+                        aiFlickStartX = x;
+                        aiFlickStartY = y;
+                        aiFlickLastX = x;
+                        aiFlickDir = stepDx > 0 ? 1 : -1;
                         aiFlickStartMs = now;
                         return;
                     }
                     aiFlickLastX = x;
                     var dx = x - aiFlickStartX;
                     var dy = Math.abs(y - aiFlickStartY);
-                    if (dx >= 80 && dx > dy * 2.2) {
+                    if (dx >= 80 && dx > dy * 2.2 && canAccept) {
                         aiFlickCooldownUntil = now + 350;
                         resetAiMouseFlick();
                         acceptAiFull();
+                    } else if (dx <= -80 && (-dx) > dy * 2.2) {
+                        aiFlickCooldownUntil = now + 450;
+                        resetAiMouseFlick();
+                        if (canAccept) {
+                            backend.ai.dismiss();
+                        } else if (canUndo) {
+                            undoLastAiAccept();
+                        }
                     }
                 }
 

@@ -5,11 +5,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
-import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -66,6 +67,7 @@ import com.omacom.omawrite.data.OmawriteDb
 import com.omacom.omawrite.data.PrefsStore
 import com.omacom.omawrite.data.SyncEngine
 import com.omacom.omawrite.data.TypedVaultEntry
+import com.omacom.omawrite.sync.BackgroundSyncService
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -131,7 +133,11 @@ fun OmawriteApp() {
 
     LaunchedEffect(Unit) {
         reloadNotes()
-        if (prefs.isPaired) triggerSync(silent = true)
+        if (prefs.isPaired) {
+            BackgroundSyncService.ensureRunning(context)
+            BackgroundSyncService.pushClipboardNow(context)
+            triggerSync(silent = true)
+        }
     }
 
     if (scanningQr) {
@@ -143,6 +149,7 @@ fun OmawriteApp() {
                     val res = syncEngine.pairWithQrPayload(payload)
                     res.onSuccess { msg ->
                         syncStatusText = msg
+                        BackgroundSyncService.ensureRunning(context)
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         triggerSync(silent = true)
                     }.onFailure { err ->
@@ -323,6 +330,7 @@ fun OmawriteApp() {
                             val res = syncEngine.pairManually(url, code)
                             res.onSuccess { msg ->
                                 syncStatusText = msg
+                                BackgroundSyncService.ensureRunning(context)
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 triggerSync(silent = true)
                             }.onFailure { err ->
@@ -597,6 +605,7 @@ private fun PageEditorScreen(
 ) {
     var content by remember(page.path) { mutableStateOf(page.content) }
     var suggestion by remember(page.path) { mutableStateOf("") }
+    var lastBeforeAiAccept by remember(page.path) { mutableStateOf<String?>(null) }
     var loadingAi by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -614,6 +623,29 @@ private fun PageEditorScreen(
             if (text == content && s.isNotBlank()) {
                 suggestion = s
             }
+        }
+    }
+
+    fun acceptSuggestion() {
+        if (suggestion.isBlank()) return
+        lastBeforeAiAccept = content
+        val next = content + suggestion
+        content = next
+        suggestion = ""
+        onSave(next)
+        scheduleAi(next)
+    }
+
+    fun undoOrDismissSuggestion() {
+        val prev = lastBeforeAiAccept
+        if (prev != null) {
+            lastBeforeAiAccept = null
+            suggestion = ""
+            aiJob?.cancel()
+            content = prev
+            onSave(prev)
+        } else if (suggestion.isNotBlank()) {
+            suggestion = ""
         }
     }
 
@@ -709,21 +741,36 @@ private fun PageEditorScreen(
             )
         }
 
-        // Inline AI suggestion bar above keyboard
+        // Inline AI suggestion bar above keyboard (Swipe → accept, Swipe ← undo/dismiss)
         if (aiEnabled) {
             HorizontalDivider(color = BorderSubtle)
+            var dragTotal by remember { mutableStateOf(0f) }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(BgPanel)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .pointerInput(suggestion, lastBeforeAiAccept) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { dragTotal = 0f },
+                            onHorizontalDrag = { _, dragAmount -> dragTotal += dragAmount },
+                            onDragEnd = {
+                                when {
+                                    dragTotal > 65f -> acceptSuggestion()
+                                    dragTotal < -65f -> undoOrDismissSuggestion()
+                                }
+                                dragTotal = 0f
+                            }
+                        )
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = when {
-                        suggestion.isNotBlank() -> "✦ $suggestion"
+                        suggestion.isNotBlank() -> "✦ $suggestion  →"
                         loadingAi -> "✦ thinking..."
+                        lastBeforeAiAccept != null -> "← Swipe left to undo  ·  Tap to suggest"
                         else -> "✦ Tap to suggest"
                     },
                     color = if (suggestion.isNotBlank()) Color(0xFFD6EAFF) else TextMuted,
@@ -734,26 +781,13 @@ private fun PageEditorScreen(
                     modifier = Modifier
                         .weight(1f)
                         .clickable {
-                            if (suggestion.isNotBlank()) {
-                                val next = content + suggestion
-                                content = next
-                                suggestion = ""
-                                onSave(next)
-                                scheduleAi(next)
-                            } else {
-                                scheduleAi(content)
-                            }
+                            if (suggestion.isNotBlank()) acceptSuggestion()
+                            else scheduleAi(content)
                         }
                 )
                 if (suggestion.isNotBlank()) {
                     Button(
-                        onClick = {
-                            val next = content + suggestion
-                            content = next
-                            suggestion = ""
-                            onSave(next)
-                            scheduleAi(next)
-                        },
+                        onClick = { acceptSuggestion() },
                         colors = ButtonDefaults.buttonColors(containerColor = Accent)
                     ) {
                         Text("Accept", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
@@ -1163,36 +1197,43 @@ private fun SyncAndSettingsScreen(
             }
         }
 
-        // Section 2: Native Keyboard & Meaningful Text Vault Setup
-        SectionCard("KEYBOARD & ON-DEVICE TEXT VAULT") {
+        // Section 2: Gboard-Friendly Floating AI Pill, Text Vault & Background Clipboard Sync
+        SectionCard("GBOARD FLOATING AI + TEXT VAULT + CLIPBOARD") {
+            var pillOn by remember { mutableStateOf(prefs.floatingPillEnabled) }
+            var clipOn by remember { mutableStateOf(prefs.clipboardSyncEnabled) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Floating AI & Restore Pill", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Switch(checked = pillOn, onCheckedChange = { pillOn = it; prefs.floatingPillEnabled = it })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Clipboard Sync (Text + Images)", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Switch(checked = clipOn, onCheckedChange = { clipOn = it; prefs.clipboardSyncEnabled = it })
+            }
             Text(
-                text = "Enable Omawrite Keyboard for inline AI suggestions + 1-tap Restore Deleted pills, or enable Text Vault Watcher to record typed/deleted text even while using Gboard.",
+                text = "Keep using Gboard! Enable Omawrite in Accessibility once for:\n• Swipe → / Tap pill to accept AI\n• Swipe ← pill to undo AI / dismiss\n• 1-tap Restore whenever you delete text\n• Drag ⋮ grip to position right above Gboard",
                 color = TextMuted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        context.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text("1. Enable Keyboard", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
-                OutlinedButton(
-                    onClick = {
-                        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                        imm.showInputMethodPicker()
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text("2. Switch Keyboard", color = Accent, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
-            }
-            OutlinedButton(
+            Button(
                 onClick = {
                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 },
+                colors = ButtonDefaults.buttonColors(containerColor = Accent),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Optional: Enable Vault Watcher (Works with Gboard)", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                Text("Enable Omawrite AI & Vault (Accessibility)", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+            }
+            if (prefs.isPaired) {
+                OutlinedButton(
+                    onClick = {
+                        BackgroundSyncService.pushClipboardNow(context)
+                        Toast.makeText(context, "Sending phone clipboard to PC...", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Push Phone Clipboard to PC Now", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                }
             }
         }
 

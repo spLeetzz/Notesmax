@@ -19,7 +19,7 @@ Dialog {
         { key: "Tab / Right", desc: qsTr("Accept AI Suggestion") },
         { key: "Ctrl+Right", desc: qsTr("Accept Next AI Word") },
         { key: "Mouse → / Click", desc: qsTr("Accept AI Suggestion") },
-        { key: "Esc", desc: qsTr("Dismiss AI Suggestion") },
+        { key: "Mouse ← / Esc", desc: qsTr("Undo / Dismiss AI Suggestion") },
         { key: "Ctrl+Space", desc: qsTr("Trigger AI Suggestion") },
         { key: "Ctrl+,", desc: qsTr("AI Autocomplete Settings") },
         { key: "Ctrl+\\", desc: qsTr("Collections Sidebar") },

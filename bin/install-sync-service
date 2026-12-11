@@ -9,8 +9,8 @@ UNIT_FILE="$UNIT_DIR/omawrite-sync.service"
 mkdir -p "$UNIT_DIR"
 cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=Omawrite Local Vault Sync Daemon
-After=network-online.target
+Description=Omawrite Local Vault & Clipboard Sync Daemon
+After=network-online.target graphical-session.target
 
 [Service]
 Type=simple
@@ -18,11 +18,13 @@ ExecStart=$BUN_BIN run $ROOT_DIR/sync-daemon/server.ts
 Restart=on-failure
 RestartSec=2
 Environment=PATH=$HOME/.bun/bin:/usr/local/bin:/usr/bin
+Environment=XDG_RUNTIME_DIR=/run/user/%U
 
 [Install]
-WantedBy=default.target
+WantedBy=default.target graphical-session.target
 EOF
 
 systemctl --user daemon-reload
 systemctl --user enable --now omawrite-sync.service
+systemctl --user restart omawrite-sync.service
 systemctl --user status omawrite-sync.service --no-pager | head -n 15

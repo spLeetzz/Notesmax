@@ -4744,25 +4744,38 @@ private slots:
                  QStringLiteral("The quick brown fox jumps over the lazy dog. All day long."));
         QCOMPARE(backend.ai()->hasSuggestion(), false);
 
-        // Moving mouse to the right across the editor accepts the suggestion; moving left does not.
+        // Moving mouse right accepts the suggestion; moving mouse left undoes it or dismisses!
         completionReply = QStringLiteral(" Every single time.");
         QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
         QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" Every single time."));
         const QPointF editorOrigin = editor->mapToScene(QPointF(0, 0));
         const int y = qRound(editorOrigin.y() + 24);
         const int x0 = qRound(editorOrigin.x() + 140);
-        // Move left: should not accept.
+        // Move left while suggestion is visible -> dismisses without inserting.
         QTest::mouseMove(window, QPoint(x0, y));
         QTest::mouseMove(window, QPoint(x0 - 50, y));
         QTest::mouseMove(window, QPoint(x0 - 110, y));
-        QCOMPARE(backend.ai()->suggestion(), QStringLiteral(" Every single time."));
-        // Move right: should accept.
-        QTest::mouseMove(window, QPoint(x0 - 110, y));
-        QTest::mouseMove(window, QPoint(x0 - 60, y));
-        QTest::mouseMove(window, QPoint(x0 - 10, y));
+        QTRY_COMPARE(backend.ai()->hasSuggestion(), false);
+        QCOMPARE(backend.documentText(),
+                 QStringLiteral("The quick brown fox jumps over the lazy dog. All day long."));
+        // Wait out cooldown, trigger again, move right -> accepts!
+        QTest::qWait(480);
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" Every single time."));
+        completionReply = QString();
+        QTest::mouseMove(window, QPoint(x0 - 100, y));
+        QTest::mouseMove(window, QPoint(x0 - 40, y));
+        QTest::mouseMove(window, QPoint(x0 + 30, y));
         QTRY_COMPARE(backend.documentText(),
                      QStringLiteral("The quick brown fox jumps over the lazy dog. All day long. Every single time."));
         QCOMPARE(backend.ai()->hasSuggestion(), false);
+        // Wait out accept cooldown, then move left -> undoes the accepted AI suggestion!
+        QTest::qWait(420);
+        QTest::mouseMove(window, QPoint(x0 + 20, y));
+        QTest::mouseMove(window, QPoint(x0 - 40, y));
+        QTest::mouseMove(window, QPoint(x0 - 100, y));
+        QTRY_COMPARE(backend.documentText(),
+                     QStringLiteral("The quick brown fox jumps over the lazy dog. All day long."));
 
         backend.ai()->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }

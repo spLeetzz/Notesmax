@@ -52,6 +52,22 @@ class PrefsStore(context: Context) {
         get() = prefs.getString("ai_model", "") ?: ""
         set(value) = prefs.edit().putString("ai_model", value.trim()).apply()
 
+    var floatingPillEnabled: Boolean
+        get() = prefs.getBoolean("floating_pill_enabled", true)
+        set(value) = prefs.edit().putBoolean("floating_pill_enabled", value).apply()
+
+    var clipboardSyncEnabled: Boolean
+        get() = prefs.getBoolean("clipboard_sync_enabled", true)
+        set(value) = prefs.edit().putBoolean("clipboard_sync_enabled", value).apply()
+
+    var pillYOffsetPx: Int
+        get() = prefs.getInt("pill_y_offset_px", -1)
+        set(value) = prefs.edit().putInt("pill_y_offset_px", value).apply()
+
+    var lastClipboardSha: String
+        get() = prefs.getString("last_clipboard_sha", "") ?: ""
+        set(value) = prefs.edit().putString("last_clipboard_sha", value).apply()
+
     val isPaired: Boolean
         get() = deviceToken.isNotBlank() && serverUrls.isNotEmpty()
 

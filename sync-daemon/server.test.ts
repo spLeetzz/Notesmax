@@ -21,6 +21,7 @@ beforeEach(() => {
     port: 0,
     host: "127.0.0.1",
     omawriteConfPath: confPath,
+    enableSystemClipboard: false,
   });
   baseUrl = `http://127.0.0.1:${daemon.server.port}`;
 });
@@ -156,6 +157,40 @@ describe("omawrite sync daemon", () => {
     expect(vault.collections).toContain("Inbox");
     expect(vault.collections).toContain("Ideas");
     expect(vault.tombstones["Ideas/first.md"]).toBeGreaterThan(0);
+
+    // 8b. Bidirectional clipboard sync supports both text and binary images (with sinceSha no-op)
+    const putClipText = await fetch(`${baseUrl}/api/clipboard`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({ kind: "text", text: "copied from phone" }),
+    });
+    expect(putClipText.status).toBe(200);
+    const clipTextMeta = (await putClipText.json()) as { sha256: string };
+
+    const clipUnchanged = await fetch(
+      `${baseUrl}/api/clipboard?sinceSha=${clipTextMeta.sha256}`,
+      { headers: authHeaders },
+    );
+    expect(((await clipUnchanged.json()) as { changed: boolean }).changed).toBe(false);
+
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const putClipImg = await fetch(`${baseUrl}/api/clipboard`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({ kind: "image", mime: "image/png", dataBase64: tinyPngBase64 }),
+    });
+    expect(putClipImg.status).toBe(200);
+
+    const getClipImg = await fetch(`${baseUrl}/api/clipboard`, { headers: authHeaders });
+    const imgResp = (await getClipImg.json()) as {
+      changed: boolean;
+      item: { kind: string; mime: string; dataBase64: string };
+    };
+    expect(imgResp.changed).toBe(true);
+    expect(imgResp.item.kind).toBe("image");
+    expect(imgResp.item.mime).toBe("image/png");
+    expect(imgResp.item.dataBase64).toBe(tinyPngBase64);
 
     // 9. Revoking the device immediately invalidates its token
     const revRes = await fetch(`${baseUrl}/local/devices/${paired.deviceId}`, {
