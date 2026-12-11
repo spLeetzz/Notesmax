@@ -4946,6 +4946,41 @@ private slots:
         backend.ai()->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }
 
+    void builtInThemesAndSwirlBuckBackdropPersist() {
+        QSettings().remove(QStringLiteral("appearance/theme"));
+        QSettings().remove(QStringLiteral("appearance/wallpaper"));
+
+        QTemporaryDir cleanHome;
+        QVERIFY(cleanHome.isValid());
+        const QByteArray oldHome = qgetenv("HOME");
+        qputenv("HOME", cleanHome.path().toUtf8());
+        auto restoreHome = qScopeGuard([&]() { qputenv("HOME", oldHome); });
+
+        Backend backend;
+        QVERIFY(backend.availableThemes().size() >= 15);
+        QCOMPARE(backend.themeId(), QStringLiteral("swirl-buck"));
+        QCOMPARE(backend.darkMode(), true);
+        QCOMPARE(backend.themeWallpaper(), true);
+        QCOMPARE(backend.themeBackground(), QStringLiteral("#141216"));
+
+        backend.setThemeId(QStringLiteral("flexoki-light"));
+        QCOMPARE(backend.themeId(), QStringLiteral("flexoki-light"));
+        QCOMPARE(backend.darkMode(), false);
+        QCOMPARE(backend.themeBackground(), QStringLiteral("#fffcf0"));
+        QCOMPARE(backend.themeWallpaper(), false);
+
+        backend.setThemeWallpaper(true);
+        QCOMPARE(backend.themeWallpaper(), true);
+
+        Backend reloaded;
+        QCOMPARE(reloaded.themeId(), QStringLiteral("flexoki-light"));
+        QCOMPARE(reloaded.darkMode(), false);
+        QCOMPARE(reloaded.themeWallpaper(), true);
+
+        QSettings().remove(QStringLiteral("appearance/theme"));
+        QSettings().remove(QStringLiteral("appearance/wallpaper"));
+    }
+
 private:
     // The character formats the highlighter gives a single line of text.
     static QList<QTextCharFormat> highlightedFormats(const QString &text, int caret = -1) {

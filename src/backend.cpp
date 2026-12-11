@@ -57,6 +57,49 @@ constexpr qreal textZoomSteps[] = {0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.
 constexpr int textZoomStepCount = int(std::size(textZoomSteps));
 
 const QString editorFontSetting = QStringLiteral("editor/font");
+const QString themeIdSetting = QStringLiteral("appearance/theme");
+const QString themeWallpaperSetting = QStringLiteral("appearance/wallpaper");
+
+struct ThemePreset {
+    const char *id;
+    const char *name;
+    const char *category;
+    bool dark;
+    const char *background;
+    const char *foreground;
+    const char *accent;
+    const char *panel;
+    const char *selection;
+    const char *selectionForeground;
+    bool defaultWallpaper;
+};
+
+static const ThemePreset kThemePresets[] = {
+    {"swirl-buck", "Swirl Buck", "dark", true, "#141216", "#e6e2e4", "#5d85ba", "#1f1b22", "#2f3d56", "#f2eff2", true},
+    {"tokyo-night", "Tokyo Night", "dark", true, "#1a1b26", "#c0caf5", "#7aa2f7", "#24283b", "#364a82", "#c0caf5", true},
+    {"ristretto", "Ristretto", "dark", true, "#2c2525", "#e6d9db", "#f38d70", "#383030", "#524242", "#f1e5e7", false},
+    {"matte-black", "Matte Black", "dark", true, "#121212", "#d4d4d4", "#e68e0d", "#1c1c1c", "#424242", "#ffffff", false},
+    {"catppuccin", "Catppuccin Mocha", "dark", true, "#1e1e2e", "#cdd6f4", "#89b4fa", "#29293e", "#45475a", "#cdd6f4", false},
+    {"everforest", "Everforest", "dark", true, "#2d353b", "#d3c6aa", "#a7c080", "#374145", "#4f5b58", "#e6dec8", false},
+    {"gruvbox", "Gruvbox Dark", "dark", true, "#282828", "#d4be98", "#7daea3", "#343230", "#504945", "#ebdbb2", false},
+    {"nord", "Nord", "dark", true, "#2e3440", "#d8dee9", "#81a1c1", "#3b4252", "#4c566a", "#eceff4", false},
+    {"kanagawa", "Kanagawa", "dark", true, "#1f1f28", "#dcd7ba", "#7e9cd8", "#2a2a37", "#2d4f67", "#dcd7ba", false},
+    {"obsidian", "Obsidian Minimal", "dark", true, "#16161a", "#dcddde", "#a78bfa", "#212128", "#3b3556", "#f4f4f6", false},
+    {"flexoki-light", "Flexoki Paper", "light", false, "#fffcf0", "#100f0f", "#205ea6", "#f2f0e5", "#cecdc3", "#100f0f", false},
+    {"rose-pine-dawn", "Rosé Pine Dawn", "light", false, "#faf4ed", "#575279", "#56949f", "#f2e9e1", "#dfdad9", "#575279", false},
+    {"catppuccin-latte", "Catppuccin Latte", "light", false, "#eff1f5", "#4c4f69", "#1e66f5", "#e4e7ee", "#ccd0da", "#4c4f69", false},
+    {"ia-writer-light", "iA Writer Light", "light", false, "#f7f7f7", "#1a1a1a", "#0088ee", "#ececec", "#cbe5ff", "#1a1a1a", false},
+    {"sepia-paper", "Sepia Paper", "light", false, "#f4ecd8", "#3b3228", "#268bd2", "#eae0c6", "#dfd1b0", "#3b3228", false},
+    {"system", "System Auto", "auto", true, "#101010", "#eeeeee", "#5584aa", "#1e1e1e", "#186a9a", "#eeeeee", false},
+};
+
+static const ThemePreset *findThemePreset(const QString &id) {
+    for (const auto &preset : kThemePresets) {
+        if (id == QLatin1String(preset.id))
+            return &preset;
+    }
+    return nullptr;
+}
 
 // Noto ships a separate family per script, which buries every other font in
 // the picker. Offer only the core Latin families; the rest still serve as
@@ -291,6 +334,44 @@ QString Backend::fileName() const {
 void Backend::setDarkMode(bool darkMode) {
     m_systemDarkMode = darkMode;
     loadOmarchyTheme();
+}
+
+void Backend::setThemeId(const QString &themeId) {
+    const ThemePreset *preset = findThemePreset(themeId);
+    const QString normalized = preset ? QString::fromLatin1(preset->id) : QStringLiteral("system");
+    QSettings settings;
+    settings.setValue(themeIdSetting, normalized);
+    const bool nextWallpaper = preset ? preset->defaultWallpaper : false;
+    settings.setValue(themeWallpaperSetting, nextWallpaper);
+    m_themeId = normalized;
+    m_themeWallpaper = nextWallpaper;
+    loadOmarchyTheme();
+}
+
+void Backend::setThemeWallpaper(bool enabled) {
+    if (m_themeWallpaper == enabled)
+        return;
+    m_themeWallpaper = enabled;
+    QSettings().setValue(themeWallpaperSetting, enabled);
+    emit themeColorsChanged();
+}
+
+QVariantList Backend::availableThemes() const {
+    QVariantList list;
+    for (const auto &preset : kThemePresets) {
+        QVariantMap item;
+        item.insert(QStringLiteral("id"), QString::fromLatin1(preset.id));
+        item.insert(QStringLiteral("name"), QString::fromUtf8(preset.name));
+        item.insert(QStringLiteral("category"), QString::fromLatin1(preset.category));
+        item.insert(QStringLiteral("dark"), preset.dark);
+        item.insert(QStringLiteral("background"), QString::fromLatin1(preset.background));
+        item.insert(QStringLiteral("foreground"), QString::fromLatin1(preset.foreground));
+        item.insert(QStringLiteral("accent"), QString::fromLatin1(preset.accent));
+        item.insert(QStringLiteral("panel"), QString::fromLatin1(preset.panel));
+        item.insert(QStringLiteral("defaultWallpaper"), preset.defaultWallpaper);
+        list.append(item);
+    }
+    return list;
 }
 
 void Backend::setDesktopTextScale(qreal textScale) {
@@ -1208,6 +1289,57 @@ QString Backend::tomlValue(const QString &text) {
 void Backend::loadOmarchyTheme() {
     const QString colorsPath = QDir::homePath()
         + QStringLiteral("/.local/state/omarchy/current/theme/colors.toml");
+    const bool hasOmarchyColors = QFileInfo::exists(colorsPath);
+
+    QSettings settings;
+    const QString savedTheme = settings.value(themeIdSetting).toString().trimmed();
+    const QString effectiveThemeId = (!savedTheme.isEmpty() && findThemePreset(savedTheme))
+        ? savedTheme
+        : (hasOmarchyColors ? QStringLiteral("system") : QStringLiteral("swirl-buck"));
+
+    const bool wasDark = m_darkMode;
+    const QString previousThemeId = m_themeId;
+    const bool previousWallpaper = m_themeWallpaper;
+    const QStringList previousColors{m_themeBackground, m_themeForeground, m_themeAccent,
+                                     m_themeSelection, m_themeSelectionForeground,
+                                     m_themePanelBackground};
+
+    m_themeId = effectiveThemeId;
+
+    const ThemePreset *preset = findThemePreset(effectiveThemeId);
+    if (preset && effectiveThemeId != QStringLiteral("system")) {
+        if (settings.contains(themeWallpaperSetting))
+            m_themeWallpaper = settings.value(themeWallpaperSetting).toBool();
+        else
+            m_themeWallpaper = preset->defaultWallpaper;
+
+        m_darkMode = preset->dark;
+        m_themeBackground = QString::fromLatin1(preset->background);
+        m_themeForeground = QString::fromLatin1(preset->foreground);
+        m_themeAccent = QString::fromLatin1(preset->accent);
+        m_themePanelBackground = QString::fromLatin1(preset->panel);
+        m_themeSelection = QString::fromLatin1(preset->selection);
+        m_themeSelectionForeground = QString::fromLatin1(preset->selectionForeground);
+
+        if (m_highlighter) {
+            m_highlighter->setTheme(m_darkMode, m_themeBackground, m_themeForeground,
+                                    m_themeAccent, m_themePanelBackground);
+        }
+
+        if (m_darkMode != wasDark)
+            emit darkModeChanged();
+        const QStringList colors{m_themeBackground, m_themeForeground, m_themeAccent,
+                                 m_themeSelection, m_themeSelectionForeground,
+                                 m_themePanelBackground};
+        if (colors != previousColors || m_themeId != previousThemeId || m_themeWallpaper != previousWallpaper)
+            emit themeColorsChanged();
+        return;
+    }
+
+    m_themeWallpaper = settings.contains(themeWallpaperSetting)
+        ? settings.value(themeWallpaperSetting).toBool()
+        : false;
+
     QString themeMode;
     QString background;
     QString foreground;
@@ -1252,11 +1384,6 @@ void Backend::loadOmarchyTheme() {
                 lighterBackground = value;
         }
     }
-
-    const bool wasDark = m_darkMode;
-    const QStringList previousColors{m_themeBackground, m_themeForeground, m_themeAccent,
-                                     m_themeSelection, m_themeSelectionForeground,
-                                     m_themePanelBackground};
 
     bool themeIsDark = m_systemDarkMode;
     if (themeMode == QStringLiteral("dark")) {
@@ -1316,7 +1443,7 @@ void Backend::loadOmarchyTheme() {
     const QStringList colors{m_themeBackground, m_themeForeground, m_themeAccent,
                              m_themeSelection, m_themeSelectionForeground,
                              m_themePanelBackground};
-    if (colors != previousColors)
+    if (colors != previousColors || m_themeId != previousThemeId || m_themeWallpaper != previousWallpaper)
         emit themeColorsChanged();
 }
 

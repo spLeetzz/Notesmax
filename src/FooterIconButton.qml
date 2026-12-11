@@ -101,6 +101,16 @@ Item {
                 context.rect(4.5, 2, 7, 12);
                 context.moveTo(7.2, 11.5);
                 context.lineTo(8.8, 11.5);
+            } else if (control.iconName === "theme") {
+                context.arc(8, 8, 5.8, 0, Math.PI * 2);
+                context.moveTo(8, 2.2);
+                context.lineTo(8, 13.8);
+                context.moveTo(8, 5.2);
+                context.lineTo(12.2, 5.2);
+                context.moveTo(8, 8);
+                context.lineTo(13.6, 8);
+                context.moveTo(8, 10.8);
+                context.lineTo(12.2, 10.8);
             } else {
                 context.moveTo(2.5, 13);
                 context.lineTo(2.5, 3.5);

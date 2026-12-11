@@ -300,6 +300,12 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+Shift+T"
+        context: Qt.WindowShortcut
+        onActivated: themePicker.opened ? themePicker.close() : themePicker.open()
+    }
+
+    Shortcut {
         sequences: ["Meta+F", "F11"]
         onActivated: toggleFullScreen()
     }
@@ -507,6 +513,37 @@ ApplicationWindow {
         anchors.fill: parent
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
+
+        Item {
+            id: backdropLayer
+            objectName: "themeBackdrop"
+            anchors.fill: parent
+            clip: true
+            visible: backend.themeWallpaper
+            z: 0
+
+            Image {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(parent.width * 1.38, parent.height * 2.357)
+                height: Math.max(parent.height, width / 2.357)
+                x: -Math.min(width - parent.width, width * 0.22)
+                source: "assets/swirl-buck.jpg"
+                fillMode: Image.PreserveAspectCrop
+                smooth: true
+                asynchronous: true
+                opacity: win.darkMode ? 0.18 : 0.12
+            }
+
+            Rectangle {
+                anchors.fill: parent
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.12) }
+                    GradientStop { position: 0.55; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.34) }
+                    GradientStop { position: 1.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.58) }
+                }
+            }
+        }
 
         VaultSidebar {
             id: vaultSidebar
@@ -1596,6 +1633,19 @@ ApplicationWindow {
             }
 
             FooterIconButton {
+                id: themeButton
+                objectName: "themeButton"
+                iconName: "theme"
+                size: win.scaledSize(16)
+                iconColor: themePicker.opened ? backend.themeAccent : win.mutedColor
+                opacity: themePicker.opened ? 0.9 : 0.55
+                tooltip: themePicker.opened ? "" : qsTr("Themes (Ctrl+Shift+T)")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
+                onClicked: themePicker.opened ? themePicker.close() : themePicker.open()
+            }
+
+            FooterIconButton {
                 id: aiButton
                 objectName: "aiButton"
                 property real pulseOpacity: 0.85
@@ -1725,6 +1775,27 @@ ApplicationWindow {
             mutedColor: win.mutedColor
             highlightColor: backend.themeAccent
             onFontChosen: function(family) { backend.editorFont = family; }
+            onClosed: editor.forceActiveFocus()
+        }
+
+        ThemePicker {
+            id: themePicker
+            objectName: "themePicker"
+            parent: themeButton
+            x: Qt.application.layoutDirection === Qt.RightToLeft ? themeButton.width - width + 8 : -8
+            y: -height - 10
+            width: win.scaledSize(310)
+            maximumHeight: Math.min(win.scaledSize(480), win.height - 80)
+            themes: backend.availableThemes
+            currentThemeId: backend.themeId
+            wallpaperEnabled: backend.themeWallpaper
+            textScale: win.textScale
+            panelColor: win.panelColor
+            textColor: win.textColor
+            mutedColor: win.mutedColor
+            highlightColor: backend.themeAccent
+            onThemeChosen: function(themeId) { backend.themeId = themeId; }
+            onWallpaperToggled: function(enabled) { backend.themeWallpaper = enabled; }
             onClosed: editor.forceActiveFocus()
         }
 

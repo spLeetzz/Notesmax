@@ -89,6 +89,14 @@ class PrefsStore(context: Context) {
         get() = prefs.getString("last_clipboard_sha", "") ?: ""
         set(value) = prefs.edit().putString("last_clipboard_sha", value).apply()
 
+    var themeId: String
+        get() = prefs.getString("appearance_theme_id", "swirl-buck") ?: "swirl-buck"
+        set(value) = prefs.edit().putString("appearance_theme_id", value.trim()).apply()
+
+    var themeWallpaper: Boolean
+        get() = prefs.getBoolean("appearance_theme_wallpaper", true)
+        set(value) = prefs.edit().putBoolean("appearance_theme_wallpaper", value).apply()
+
     val isPaired: Boolean
         get() = deviceToken.isNotBlank() && serverUrls.isNotEmpty()
 

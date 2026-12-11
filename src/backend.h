@@ -37,6 +37,9 @@ class Backend : public QObject {
     Q_PROPERTY(QString themeSelection READ themeSelection NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeSelectionForeground READ themeSelectionForeground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themePanelBackground READ themePanelBackground NOTIFY themeColorsChanged)
+    Q_PROPERTY(QString themeId READ themeId WRITE setThemeId NOTIFY themeColorsChanged)
+    Q_PROPERTY(bool themeWallpaper READ themeWallpaper WRITE setThemeWallpaper NOTIFY themeColorsChanged)
+    Q_PROPERTY(QVariantList availableThemes READ availableThemes CONSTANT)
     Q_PROPERTY(QString editorFont READ editorFont WRITE setEditorFont NOTIFY editorFontChanged)
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
     Q_PROPERTY(AiCompleter *ai READ ai CONSTANT)
@@ -66,6 +69,11 @@ public:
     QString themeSelection() const { return m_themeSelection; }
     QString themePanelBackground() const { return m_themePanelBackground; }
     QString themeSelectionForeground() const { return m_themeSelectionForeground; }
+    QString themeId() const { return m_themeId; }
+    void setThemeId(const QString &themeId);
+    bool themeWallpaper() const { return m_themeWallpaper; }
+    void setThemeWallpaper(bool enabled);
+    QVariantList availableThemes() const;
     QString editorFont() const { return m_editorFont; }
     void setEditorFont(const QString &family);
     QStringList availableFonts() const;
@@ -213,6 +221,8 @@ private:
     QString m_themeSelection;
     QString m_themePanelBackground;
     QString m_themeSelectionForeground;
+    QString m_themeId;
+    bool m_themeWallpaper = false;
     QString m_editorFont;
     QFileSystemWatcher m_themeWatcher;
     QTimer m_themeReloadTimer;

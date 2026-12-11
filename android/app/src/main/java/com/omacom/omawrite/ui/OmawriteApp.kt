@@ -31,6 +31,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
@@ -41,7 +42,10 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -76,13 +80,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BgPage = Color(0xFF101010)
-private val BgPanel = Color(0xFF171717)
-private val BgInput = Color(0xFF121212)
-private val BorderSubtle = Color(0xFF2B2B2B)
-private val TextMain = Color(0xFFE6E6E6)
-private val TextMuted = Color(0xFF8E9095)
-private val Accent = Color(0xFF428BCA)
+private val BgPage: Color @Composable get() = LocalNotesTheme.current.page
+private val BgPanel: Color @Composable get() = LocalNotesTheme.current.panel
+private val BgInput: Color @Composable get() = LocalNotesTheme.current.input
+private val BorderSubtle: Color @Composable get() = LocalNotesTheme.current.border
+private val TextMain: Color @Composable get() = LocalNotesTheme.current.text
+private val TextMuted: Color @Composable get() = LocalNotesTheme.current.muted
+private val Accent: Color @Composable get() = LocalNotesTheme.current.accent
 private val Amber = Color(0xFFD99B26)
 private val Danger = Color(0xFFE57373)
 
@@ -112,6 +116,23 @@ fun OmawriteApp() {
     var syncStatusText by remember { mutableStateOf(if (prefs.isPaired) "Paired with ${prefs.desktopHost}" else "Offline mode") }
     var syncing by remember { mutableStateOf(false) }
     var vaultTick by remember { mutableIntStateOf(0) }
+    var themeId by remember { mutableStateOf(prefs.themeId) }
+    var themeWallpaper by remember { mutableStateOf(prefs.themeWallpaper) }
+    var showThemeDialog by remember { mutableStateOf(false) }
+    val activeTheme = resolveNotesTheme(themeId)
+
+    fun selectTheme(id: String) {
+        val preset = NotesThemePresets.firstOrNull { it.id == id } ?: NotesThemePresets.first()
+        themeId = preset.id
+        themeWallpaper = preset.defaultWallpaper
+        prefs.themeId = preset.id
+        prefs.themeWallpaper = preset.defaultWallpaper
+    }
+
+    fun toggleWallpaper(enabled: Boolean) {
+        themeWallpaper = enabled
+        prefs.themeWallpaper = enabled
+    }
 
     fun reloadNotes() {
         collections = db.listCollections()
@@ -141,194 +162,38 @@ fun OmawriteApp() {
         }
     }
 
-    if (scanningQr) {
-        QrScannerScreen(
-            onScanned = { payload ->
-                scanningQr = false
-                scope.launch {
-                    syncStatusText = "Pairing..."
-                    val res = syncEngine.pairWithQrPayload(payload)
-                    res.onSuccess { msg ->
-                        syncStatusText = msg
-                        BackgroundSyncService.ensureRunning(context)
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                        triggerSync(silent = true)
-                    }.onFailure { err ->
-                        syncStatusText = err.message ?: "Pairing failed"
-                        Toast.makeText(context, syncStatusText, Toast.LENGTH_LONG).show()
-                    }
-                }
-            },
-            onCancel = { scanningQr = false }
+    val colorScheme = if (activeTheme.dark) {
+        darkColorScheme(
+            background = activeTheme.page,
+            surface = activeTheme.panel,
+            primary = activeTheme.accent,
+            onPrimary = Color.White,
+            onBackground = activeTheme.text,
+            onSurface = activeTheme.text,
+            outline = activeTheme.border,
         )
-        return
+    } else {
+        lightColorScheme(
+            background = activeTheme.page,
+            surface = activeTheme.panel,
+            primary = activeTheme.accent,
+            onPrimary = Color.White,
+            onBackground = activeTheme.text,
+            onSurface = activeTheme.text,
+            outline = activeTheme.border,
+        )
     }
 
-    // Conflict resolution modal/screen
-    val conflictPage = resolvingConflictPath?.let { db.getPage(it) }?.takeIf { it.hasConflict }
-    if (conflictPage != null) {
-        ConflictResolverScreen(
-            page = conflictPage,
-            onKeepPhone = {
-                scope.launch {
-                    val rep = syncEngine.resolveConflict(conflictPage.path, conflictPage.content)
-                    syncStatusText = rep.message
-                    resolvingConflictPath = null
-                    reloadNotes()
-                }
-            },
-            onKeepDesktop = {
-                scope.launch {
-                    val rep = syncEngine.resolveConflict(
-                        conflictPage.path,
-                        conflictPage.conflictRemoteContent ?: conflictPage.content
-                    )
-                    syncStatusText = rep.message
-                    resolvingConflictPath = null
-                    reloadNotes()
-                }
-            },
-            onEditMerged = { mergedText ->
-                db.upsertPage(
-                    conflictPage.copy(
-                        content = mergedText,
-                        title = OmawriteDb.extractTitle(conflictPage.name, mergedText),
-                        updatedAtMs = System.currentTimeMillis(),
-                        dirty = true,
-                    )
-                )
-                resolvingConflictPath = null
-                activePagePath = conflictPage.path
-                reloadNotes()
-            },
-            onBack = { resolvingConflictPath = null }
-        )
-        return
-    }
-
-    // Active full-screen page editor
-    val openPage = activePagePath?.let { db.getPage(it) }
-    if (openPage != null) {
-        PageEditorScreen(
-            page = openPage,
-            aiClient = aiClient,
-            aiEnabled = prefs.isAiConfigured,
-            onSave = { newContent ->
-                db.saveLocalEdit(openPage.collection, openPage.name, newContent)
-                reloadNotes()
-            },
-            onResolveAndSync = { resolvedContent ->
-                scope.launch {
-                    val rep = syncEngine.resolveConflict(openPage.path, resolvedContent)
-                    syncStatusText = rep.message
-                    reloadNotes()
-                    Toast.makeText(context, rep.message, Toast.LENGTH_SHORT).show()
-                }
-            },
-            onDelete = {
-                db.markPageDeleted(openPage.path)
-                activePagePath = null
-                reloadNotes()
-                triggerSync(silent = true)
-            },
-            onBack = {
-                activePagePath = null
-                reloadNotes()
-                triggerSync(silent = true)
-            }
-        )
-        return
-    }
-
-    Scaffold(
-        containerColor = BgPage,
-        bottomBar = {
-            NavigationBar(containerColor = BgPanel) {
-                MainTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = activeTab == tab,
-                        onClick = {
-                            activeTab = tab
-                            if (tab == MainTab.VAULT) vaultTick++
-                            if (tab == MainTab.NOTES) reloadNotes()
-                        },
-                        icon = {
-                            Text(
-                                text = when (tab) {
-                                    MainTab.NOTES -> "▤"
-                                    MainTab.VAULT -> "⏱"
-                                    MainTab.SYNC -> "⇄"
-                                },
-                                fontSize = 18.sp,
-                                color = if (activeTab == tab) Accent else TextMuted,
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = tab.label,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = if (activeTab == tab) TextMain else TextMuted,
-                            )
-                        }
-                    )
-                }
-            }
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .background(BgPage)
-        ) {
-            when (activeTab) {
-                MainTab.NOTES -> NotesListScreen(
-                    collections = collections,
-                    pages = pages,
-                    selectedCollection = selectedCollection,
-                    syncStatus = syncStatusText,
-                    syncing = syncing,
-                    isPaired = prefs.isPaired,
-                    onSelectCollection = { selectedCollection = it },
-                    onCreateCollection = { name ->
-                        db.ensureCollection(name)
-                        selectedCollection = OmawriteDb.sanitizeSegment(name)
-                        reloadNotes()
-                        triggerSync(silent = true)
-                    },
-                    onCreatePage = { col, title ->
-                        val created = db.saveLocalEdit(col, title, "# $title\n\n")
-                        reloadNotes()
-                        activePagePath = created.path
-                    },
-                    onOpenPage = { p ->
-                        if (p.hasConflict) resolvingConflictPath = p.path
-                        else activePagePath = p.path
-                    },
-                    onSyncNow = { triggerSync(silent = false) }
-                )
-
-                MainTab.VAULT -> TypedVaultScreen(
-                    db = db,
-                    collections = collections,
-                    refreshTick = vaultTick,
-                    onSavedToPage = {
-                        reloadNotes()
-                        triggerSync(silent = true)
-                    }
-                )
-
-                MainTab.SYNC -> SyncAndSettingsScreen(
-                    prefs = prefs,
-                    aiClient = aiClient,
-                    syncStatus = syncStatusText,
-                    syncing = syncing,
-                    onScanQr = { scanningQr = true },
-                    onManualPair = { url, code ->
+    MaterialTheme(colorScheme = colorScheme) {
+        CompositionLocalProvider(LocalNotesTheme provides activeTheme) {
+            NotesmaxBackdropBox(theme = activeTheme, wallpaperEnabled = themeWallpaper) {
+            if (scanningQr) {
+                QrScannerScreen(
+                    onScanned = { payload ->
+                        scanningQr = false
                         scope.launch {
                             syncStatusText = "Pairing..."
-                            val res = syncEngine.pairManually(url, code)
+                            val res = syncEngine.pairWithQrPayload(payload)
                             res.onSuccess { msg ->
                                 syncStatusText = msg
                                 BackgroundSyncService.ensureRunning(context)
@@ -340,14 +205,206 @@ fun OmawriteApp() {
                             }
                         }
                     },
-                    onSyncNow = { triggerSync(silent = false) },
-                    onUnpair = {
-                        prefs.clearPairing()
-                        syncStatusText = "Unpaired"
+                    onCancel = { scanningQr = false }
+                )
+            } else {
+                // Conflict resolution modal/screen
+                val conflictPage = resolvingConflictPath?.let { db.getPage(it) }?.takeIf { it.hasConflict }
+                val openPage = if (conflictPage == null) activePagePath?.let { db.getPage(it) } else null
+                if (conflictPage != null) {
+                    ConflictResolverScreen(
+                        page = conflictPage,
+                        onKeepPhone = {
+                            scope.launch {
+                                val rep = syncEngine.resolveConflict(conflictPage.path, conflictPage.content)
+                                syncStatusText = rep.message
+                                resolvingConflictPath = null
+                                reloadNotes()
+                            }
+                        },
+                        onKeepDesktop = {
+                            scope.launch {
+                                val rep = syncEngine.resolveConflict(
+                                    conflictPage.path,
+                                    conflictPage.conflictRemoteContent ?: conflictPage.content
+                                )
+                                syncStatusText = rep.message
+                                resolvingConflictPath = null
+                                reloadNotes()
+                            }
+                        },
+                        onEditMerged = { mergedText ->
+                            db.upsertPage(
+                                conflictPage.copy(
+                                    content = mergedText,
+                                    title = OmawriteDb.extractTitle(conflictPage.name, mergedText),
+                                    updatedAtMs = System.currentTimeMillis(),
+                                    dirty = true,
+                                )
+                            )
+                            resolvingConflictPath = null
+                            activePagePath = conflictPage.path
+                            reloadNotes()
+                        },
+                        onBack = { resolvingConflictPath = null }
+                    )
+                } else if (openPage != null) {
+                    PageEditorScreen(
+                        page = openPage,
+                        aiClient = aiClient,
+                        aiEnabled = prefs.isAiConfigured,
+                        onSave = { newContent ->
+                            db.saveLocalEdit(openPage.collection, openPage.name, newContent)
+                            reloadNotes()
+                        },
+                        onResolveAndSync = { resolvedContent ->
+                            scope.launch {
+                                val rep = syncEngine.resolveConflict(openPage.path, resolvedContent)
+                                syncStatusText = rep.message
+                                reloadNotes()
+                                Toast.makeText(context, rep.message, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onDelete = {
+                            db.markPageDeleted(openPage.path)
+                            activePagePath = null
+                            reloadNotes()
+                            triggerSync(silent = true)
+                        },
+                        onBack = {
+                            activePagePath = null
+                            reloadNotes()
+                            triggerSync(silent = true)
+                        }
+                    )
+                } else {
+                    Scaffold(
+                        containerColor = Color.Transparent,
+                        bottomBar = {
+                            NavigationBar(containerColor = BgPanel.copy(alpha = 0.92f)) {
+                                MainTab.entries.forEach { tab ->
+                                    NavigationBarItem(
+                                        selected = activeTab == tab,
+                                        onClick = {
+                                            activeTab = tab
+                                            if (tab == MainTab.VAULT) vaultTick++
+                                            if (tab == MainTab.NOTES) reloadNotes()
+                                        },
+                                        icon = {
+                                            Text(
+                                                text = when (tab) {
+                                                    MainTab.NOTES -> "▤"
+                                                    MainTab.VAULT -> "⏱"
+                                                    MainTab.SYNC -> "⇄"
+                                                },
+                                                fontSize = 18.sp,
+                                                color = if (activeTab == tab) Accent else TextMuted,
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = tab.label,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                color = if (activeTab == tab) TextMain else TextMuted,
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        ) {
+                            when (activeTab) {
+                                MainTab.NOTES -> NotesListScreen(
+                                    collections = collections,
+                                    pages = pages,
+                                    selectedCollection = selectedCollection,
+                                    syncStatus = syncStatusText,
+                                    syncing = syncing,
+                                    isPaired = prefs.isPaired,
+                                    onSelectCollection = { selectedCollection = it },
+                                    onCreateCollection = { name ->
+                                        db.ensureCollection(name)
+                                        selectedCollection = OmawriteDb.sanitizeSegment(name)
+                                        reloadNotes()
+                                        triggerSync(silent = true)
+                                    },
+                                    onCreatePage = { col, title ->
+                                        val created = db.saveLocalEdit(col, title, "# $title\n\n")
+                                        reloadNotes()
+                                        activePagePath = created.path
+                                    },
+                                    onOpenPage = { p ->
+                                        if (p.hasConflict) resolvingConflictPath = p.path
+                                        else activePagePath = p.path
+                                    },
+                                    onSyncNow = { triggerSync(silent = false) },
+                                    onOpenThemes = { showThemeDialog = true },
+                                )
+
+                                MainTab.VAULT -> TypedVaultScreen(
+                                    db = db,
+                                    collections = collections,
+                                    refreshTick = vaultTick,
+                                    onSavedToPage = {
+                                        reloadNotes()
+                                        triggerSync(silent = true)
+                                    }
+                                )
+
+                                MainTab.SYNC -> SyncAndSettingsScreen(
+                                    prefs = prefs,
+                                    aiClient = aiClient,
+                                    syncStatus = syncStatusText,
+                                    syncing = syncing,
+                                    currentThemeId = themeId,
+                                    wallpaperEnabled = themeWallpaper,
+                                    onSelectTheme = { selectTheme(it) },
+                                    onToggleWallpaper = { toggleWallpaper(it) },
+                                    onScanQr = { scanningQr = true },
+                                    onManualPair = { url, code ->
+                                        scope.launch {
+                                            syncStatusText = "Pairing..."
+                                            val res = syncEngine.pairManually(url, code)
+                                            res.onSuccess { msg ->
+                                                syncStatusText = msg
+                                                BackgroundSyncService.ensureRunning(context)
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                triggerSync(silent = true)
+                                            }.onFailure { err ->
+                                                syncStatusText = err.message ?: "Pairing failed"
+                                                Toast.makeText(context, syncStatusText, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onSyncNow = { triggerSync(silent = false) },
+                                    onUnpair = {
+                                        prefs.clearPairing()
+                                        syncStatusText = "Unpaired"
+                                    }
+                                )
+                            }
+                        }
                     }
+                }
+            }
+
+            if (showThemeDialog) {
+                ThemePickerDialog(
+                    currentThemeId = themeId,
+                    wallpaperEnabled = themeWallpaper,
+                    onSelectTheme = { selectTheme(it) },
+                    onToggleWallpaper = { toggleWallpaper(it) },
+                    onDismiss = { showThemeDialog = false },
                 )
             }
         }
+    }
     }
 }
 
@@ -364,6 +421,7 @@ private fun NotesListScreen(
     onCreatePage: (String, String) -> Unit,
     onOpenPage: (NotePage) -> Unit,
     onSyncNow: () -> Unit,
+    onOpenThemes: () -> Unit,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var showNewColDialog by remember { mutableStateOf(false) }
@@ -383,7 +441,7 @@ private fun NotesListScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(BgPanel)
+                .background(BgPanel.copy(alpha = 0.88f))
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -403,6 +461,9 @@ private fun NotesListScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            TextButton(onClick = onOpenThemes) {
+                Text("◐", fontSize = 16.sp, color = Accent)
             }
             if (isPaired) {
                 OutlinedButton(onClick = onSyncNow, enabled = !syncing) {
@@ -460,7 +521,7 @@ private fun NotesListScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(if (page.hasConflict) Color(0xFF231C12) else BgPanel)
+                        .background(if (page.hasConflict) Amber.copy(alpha = 0.16f) else BgPanel.copy(alpha = 0.86f))
                         .border(1.dp, if (page.hasConflict) Amber else BorderSubtle)
                         .clickable { onOpenPage(page) }
                         .padding(14.dp)
@@ -653,13 +714,12 @@ private fun PageEditorScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgPage)
             .imePadding()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(BgPanel)
+                .background(BgPanel.copy(alpha = 0.88f))
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -990,7 +1050,7 @@ private fun TypedVaultScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(if (entry.isDeleted) Color(0xFF1F1912) else BgPanel)
+                            .background(if (entry.isDeleted) Amber.copy(alpha = 0.16f) else BgPanel.copy(alpha = 0.86f))
                             .border(1.dp, if (entry.isDeleted) Amber.copy(alpha = 0.55f) else BorderSubtle)
                             .padding(12.dp)
                     ) {
@@ -1119,6 +1179,10 @@ private fun SyncAndSettingsScreen(
     aiClient: AiClient,
     syncStatus: String,
     syncing: Boolean,
+    currentThemeId: String,
+    wallpaperEnabled: Boolean,
+    onSelectTheme: (String) -> Unit,
+    onToggleWallpaper: (Boolean) -> Unit,
     onScanQr: () -> Unit,
     onManualPair: (String, String) -> Unit,
     onSyncNow: () -> Unit,
@@ -1145,6 +1209,16 @@ private fun SyncAndSettingsScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Section 0: Appearance & Famous Writing Themes
+        SectionCard("APPEARANCE & THEMES") {
+            ThemeSelectorContent(
+                currentThemeId = currentThemeId,
+                wallpaperEnabled = wallpaperEnabled,
+                onSelectTheme = onSelectTheme,
+                onToggleWallpaper = onToggleWallpaper,
+            )
+        }
+
         // Section 1: Desktop Sync & QR / LAN Pairing
         SectionCard("DESKTOP SYNC (QR OR LAN)") {
             Text(syncStatus, color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
@@ -1342,11 +1416,142 @@ private fun SyncAndSettingsScreen(
 }
 
 @Composable
+private fun ThemeSelectorContent(
+    currentThemeId: String,
+    wallpaperEnabled: Boolean,
+    onSelectTheme: (String) -> Unit,
+    onToggleWallpaper: (Boolean) -> Unit,
+) {
+    var modeFilter by remember { mutableStateOf("all") }
+    val filtered = remember(modeFilter) {
+        NotesThemePresets.filter { preset ->
+            when (modeFilter) {
+                "dark" -> preset.category == "dark"
+                "light" -> preset.category == "light"
+                else -> true
+            }
+        }
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = "Swirl Buck Deer Backdrop",
+            color = TextMain,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f),
+        )
+        Switch(checked = wallpaperEnabled, onCheckedChange = onToggleWallpaper)
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        MonoChip("All", selected = modeFilter == "all") { modeFilter = "all" }
+        MonoChip("Dark", selected = modeFilter == "dark") { modeFilter = "dark" }
+        MonoChip("Light", selected = modeFilter == "light") { modeFilter = "light" }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        filtered.forEach { preset ->
+            val selected = preset.id == currentThemeId
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (selected) Accent.copy(alpha = 0.16f) else BgInput.copy(alpha = 0.85f))
+                    .border(1.dp, if (selected) Accent else BorderSubtle)
+                    .clickable { onSelectTheme(preset.id) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(26.dp)
+                        .height(18.dp)
+                        .background(preset.page)
+                        .border(1.dp, BorderSubtle)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(10.dp)
+                            .height(14.dp)
+                            .padding(end = 2.dp)
+                            .background(preset.accent)
+                    )
+                }
+                Text(
+                    text = preset.name,
+                    color = TextMain,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = (if (selected) "✓ " else "") + when (preset.category) {
+                        "light" -> "Light"
+                        "auto" -> "Auto"
+                        else -> "Dark"
+                    },
+                    color = if (selected) Accent else TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemePickerDialog(
+    currentThemeId: String,
+    wallpaperEnabled: Boolean,
+    onSelectTheme: (String) -> Unit,
+    onToggleWallpaper: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BgPanel,
+        title = {
+            Text(
+                text = "Themes & Backdrop",
+                color = TextMain,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                ThemeSelectorContent(
+                    currentThemeId = currentThemeId,
+                    wallpaperEnabled = wallpaperEnabled,
+                    onSelectTheme = onSelectTheme,
+                    onToggleWallpaper = onToggleWallpaper,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done", color = Accent, fontFamily = FontFamily.Monospace)
+            }
+        },
+    )
+}
+
+@Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(BgPanel)
+            .background(BgPanel.copy(alpha = 0.88f))
             .border(1.dp, BorderSubtle)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1366,13 +1571,14 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
 private fun MonoChip(
     label: String,
     selected: Boolean,
-    borderColor: Color = BorderSubtle,
+    borderColor: Color? = null,
     onClick: () -> Unit,
 ) {
+    val resolvedBorder = borderColor ?: BorderSubtle
     Box(
         modifier = Modifier
-            .background(if (selected) Accent else BgInput)
-            .border(1.dp, if (selected) Accent else borderColor)
+            .background(if (selected) Accent else BgInput.copy(alpha = 0.85f))
+            .border(1.dp, if (selected) Accent else resolvedBorder)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
