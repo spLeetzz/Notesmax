@@ -342,7 +342,12 @@ QString AiCompleter::sanitizeSuggestion(const QString &raw, const QString &prefi
     // Strip accidental <CURSOR> tag echo.
     out.remove(QStringLiteral("<CURSOR>"));
 
-    // Keep inline suggestions single-line: reject leading newline, truncate at first newline.
+    // Strip stray leading newlines when the cursor is already on a fresh line;
+    // otherwise reject leading newlines and truncate any multi-line tail at the first newline.
+    if (prefix.endsWith(QLatin1Char('\n'))) {
+        while (out.startsWith(QLatin1Char('\n')))
+            out.remove(0, 1);
+    }
     if (out.startsWith(QLatin1Char('\n')))
         return {};
     const int newlineIdx = out.indexOf(QLatin1Char('\n'));
@@ -786,9 +791,8 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     QJsonObject payload{
         {QStringLiteral("model"), m_model},
         {QStringLiteral("messages"), messages},
-        {QStringLiteral("max_tokens"), 512},
+        {QStringLiteral("max_tokens"), 1024},
         {QStringLiteral("stream"), false},
-        {QStringLiteral("stop"), QJsonArray{QStringLiteral("\n\n")}},
     };
     if (reasoningLevel == 0)
         payload.insert(QStringLiteral("reasoning_effort"), QStringLiteral("minimal"));

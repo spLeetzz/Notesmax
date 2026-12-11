@@ -738,10 +738,6 @@ ApplicationWindow {
                     if (selectedText.length > 0)
                         backend.ai.dismiss();
                 }
-                onActiveFocusChanged: {
-                    if (!activeFocus)
-                        backend.ai.dismiss();
-                }
                 onFontChanged: backend.documentFontChanged()
 
                 function acceptAiFull() {
@@ -1073,7 +1069,8 @@ ApplicationWindow {
                 Keys.onPressed: function(event) {
                     var pureCtrl = (event.modifiers & Qt.ControlModifier)
                         && !(event.modifiers & (Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier));
-                    var noMod = event.modifiers === Qt.NoModifier;
+                    var noMod = !(event.modifiers
+                        & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier));
 
                     if (noMod && event.key === Qt.Key_Tab && backend.ai.hasSuggestion) {
                         if (acceptAiFull()) {
@@ -1447,7 +1444,9 @@ ApplicationWindow {
                 property real pulseOpacity: 0.85
                 iconName: "ai"
                 size: win.scaledSize(16)
-                iconColor: backend.ai.active ? backend.themeAccent : win.mutedColor
+                iconColor: backend.ai.lastError.length > 0
+                    ? (win.darkMode ? "#e57373" : "#c62828")
+                    : (backend.ai.active ? backend.themeAccent : win.mutedColor)
                 opacity: backend.ai.loading ? pulseOpacity : (backend.ai.active ? 0.85 : 0.55)
                 tooltip: {
                     if (aiSettingsDialog.opened)
