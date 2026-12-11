@@ -138,6 +138,7 @@ QVariantList AiCompleter::baseUrlPresets() const {
     return QVariantList{
         preset(QStringLiteral("OpenAI"), QStringLiteral("https://api.openai.com/v1"), true),
         preset(QStringLiteral("OpenRouter"), QStringLiteral("https://openrouter.ai/api/v1"), true),
+        preset(QStringLiteral("SubQ"), QStringLiteral("https://api.subq.ai/v1"), true),
         preset(QStringLiteral("Groq"), QStringLiteral("https://api.groq.com/openai/v1"), true),
         preset(QStringLiteral("Cerebras"), QStringLiteral("https://api.cerebras.ai/v1"), true),
         preset(QStringLiteral("Together"), QStringLiteral("https://api.together.xyz/v1"), true),
