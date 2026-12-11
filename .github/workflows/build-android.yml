@@ -31,10 +31,34 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      # One stable signing key per repo, kept in the Actions cache (never in
+      # git). Without it every CI build gets a fresh debug key and Android
+      # refuses to install it over the previous build ("App not installed").
+      # If the cache is ever evicted the key regenerates and one uninstall /
+      # reinstall is needed again.
+      - name: Restore stable signing keystore
+        id: signing-key
+        uses: actions/cache@v4
+        with:
+          path: android/notesmax.keystore
+          key: notesmax-stable-signing-key-v1
+
+      - name: Generate stable signing keystore
+        if: steps.signing-key.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -keystore notesmax.keystore -storetype PKCS12 \
+            -storepass notesmax -alias notesmax -keypass notesmax \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Notesmax" -noprompt
+
       - name: Run Android unit tests
         run: gradle testDebugUnitTest
 
       - name: Build Android APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/android/notesmax.keystore
+          KEYSTORE_PASSWORD: notesmax
+          KEY_ALIAS: notesmax
+          KEY_PASSWORD: notesmax
         run: gradle assembleDebug assembleRelease
 
       - name: Upload Debug APK

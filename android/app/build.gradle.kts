@@ -16,10 +16,33 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        // Stable signing key supplied by CI via KEYSTORE_PATH (see
+        // .github/workflows/build-android.yml). Without it, fall back to the
+        // standard debug signing so local builds keep working.
+        create("stable") {
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank()) {
+                storeFile = file(keystorePath)
+                storeType = "pkcs12"
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (!System.getenv("KEYSTORE_PATH").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
+        }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(
+                if (System.getenv("KEYSTORE_PATH").isNullOrBlank()) "debug" else "stable"
+            )
         }
     }
 
