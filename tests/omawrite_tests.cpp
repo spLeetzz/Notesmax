@@ -4850,6 +4850,7 @@ private slots:
         QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
 
         // Re-open AI dialog, fill fields, click Save with a real mouse click, and verify it saves & closes.
+        backend.ai()->setEnabled(true);
         QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
         QTRY_VERIFY(dialog->property("opened").toBool());
         auto *baseUrlInput = dialog->findChild<QQuickItem *>(QStringLiteral("aiBaseUrlInput"));

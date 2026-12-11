@@ -613,20 +613,8 @@ bool AiCompleter::canTriggerAt(const QString &text, int cursorPosition, bool has
 
 void AiCompleter::onDocumentEdited(const QString &text, int cursorPosition,
                                    bool hasSelection, bool hasFocus) {
-    if (m_consumingAcceptedChunk) {
-        m_consumingAcceptedChunk = false;
-        m_lastDocumentText = text;
-        m_lastCursorPosition = cursorPosition;
-        if (!m_suggestion.isEmpty())
-            return;
-        // Finished consuming the last chunk — schedule next completion smoothly.
-        if (hasFocus && canTriggerAt(text, cursorPosition, hasSelection)) {
-            m_pendingText = text;
-            m_pendingCursor = cursorPosition;
-            m_debounceTimer.start();
-        }
+    if (m_consumingAcceptedChunk)
         return;
-    }
 
     // Fast path: if the user typed characters that match the start of the active
     // ghost suggestion, consume that prefix immediately with zero flicker and no API call.
@@ -758,6 +746,22 @@ QString AiCompleter::takeNextWord() {
         setSuggestion(remaining, m_suggestionAnchor + chunk.size());
 
     return chunk;
+}
+
+void AiCompleter::finishAccept(const QString &text, int cursorPosition,
+                               bool hasSelection, bool hasFocus) {
+    m_consumingAcceptedChunk = false;
+    m_lastDocumentText = text;
+    m_lastCursorPosition = cursorPosition;
+    if (!m_suggestion.isEmpty()) {
+        setSuggestion(m_suggestion, cursorPosition);
+        return;
+    }
+    if (hasFocus && canTriggerAt(text, cursorPosition, hasSelection)) {
+        m_pendingText = text;
+        m_pendingCursor = cursorPosition;
+        m_debounceTimer.start();
+    }
 }
 
 void AiCompleter::sendPendingCompletion(bool allowRetry) {

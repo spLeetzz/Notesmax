@@ -71,6 +71,8 @@ public:
     Q_INVOKABLE void dismiss();
     Q_INVOKABLE QString takeFullSuggestion();
     Q_INVOKABLE QString takeNextWord();
+    Q_INVOKABLE void finishAccept(const QString &text, int cursorPosition,
+                                  bool hasSelection, bool hasFocus);
     Q_INVOKABLE QVariantMap splitInlinePreview(const QString &text, const QFont &font,
                                                qreal firstLineMaxWidth) const;
 

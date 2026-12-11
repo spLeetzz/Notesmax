@@ -811,6 +811,8 @@ ApplicationWindow {
                     if (chunk.length === 0)
                         return false;
                     EditorMutations.replaceRange(editor, cursorPosition, cursorPosition, chunk);
+                    backend.ai.finishAccept(rawText(), cursorPosition,
+                                            selectionStart !== selectionEnd, activeFocus);
                     return true;
                 }
 
@@ -819,6 +821,8 @@ ApplicationWindow {
                     if (chunk.length === 0)
                         return false;
                     EditorMutations.replaceRange(editor, cursorPosition, cursorPosition, chunk);
+                    backend.ai.finishAccept(rawText(), cursorPosition,
+                                            selectionStart !== selectionEnd, activeFocus);
                     return true;
                 }
 
