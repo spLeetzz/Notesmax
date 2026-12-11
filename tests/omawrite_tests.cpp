@@ -4632,6 +4632,19 @@ private slots:
                 if (headerEnd < 0)
                     return;
                 const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[{"id":"fast-writer-model"}]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Connection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
                 int contentLength = 0;
                 for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
                     if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
@@ -4818,6 +4831,25 @@ private slots:
                      QStringLiteral("works — very fast"),
                      QStringLiteral("this "), QString()),
                  QStringLiteral("works, very fast"));
+
+        // /models reasoning effort discovery selects lowest allowed effort else none (empty).
+        QHash<QString, QString> efforts;
+        const QByteArray modelsJson = R"({
+            "data": [
+                {"id": "m-low", "reasoning_efforts": ["high", "medium", "low"]},
+                {"id": "m-min", "reasoning": {"supported_efforts": ["low", "minimal"]}},
+                {"id": "m-none", "supported_reasoning_efforts": ["none", "low"]},
+                {"id": "m-plain"}
+            ]
+        })";
+        QString parseErr;
+        const QStringList parsed = AiCompleter::parseModelsResponse(modelsJson, &parseErr, &efforts);
+        QCOMPARE(parseErr, QString());
+        QCOMPARE(parsed.size(), 4);
+        QCOMPARE(efforts.value(QStringLiteral("m-low")), QStringLiteral("low"));
+        QCOMPARE(efforts.value(QStringLiteral("m-min")), QStringLiteral("minimal"));
+        QCOMPARE(efforts.value(QStringLiteral("m-none")), QStringLiteral("none"));
+        QCOMPARE(efforts.contains(QStringLiteral("m-plain")), false);
     }
 
     void aiSettingsDialogLaysOutWithoutOverlap() {

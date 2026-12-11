@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QFont>
+#include <QHash>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QPointer>
@@ -22,6 +23,7 @@ class AiCompleter : public QObject {
     Q_PROPERTY(QString baseUrl READ baseUrl NOTIFY settingsChanged)
     Q_PROPERTY(QString apiKey READ apiKey NOTIFY settingsChanged)
     Q_PROPERTY(QString model READ model NOTIFY settingsChanged)
+    Q_PROPERTY(QString activeReasoningEffort READ activeReasoningEffort NOTIFY availableModelsChanged)
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
     Q_PROPERTY(bool fetchingModels READ fetchingModels NOTIFY fetchingModelsChanged)
     Q_PROPERTY(QString fetchError READ fetchError NOTIFY fetchStatusChanged)
@@ -48,6 +50,7 @@ public:
     QString baseUrl() const { return m_baseUrl; }
     QString apiKey() const { return m_apiKey; }
     QString model() const { return m_model; }
+    QString activeReasoningEffort() const;
     QStringList availableModels() const { return m_availableModels; }
     bool fetchingModels() const { return m_fetchingModels; }
     QString fetchError() const { return m_fetchError; }
@@ -63,7 +66,8 @@ public:
 
     Q_INVOKABLE void configure(bool enabled, const QString &baseUrl,
                                const QString &apiKey, const QString &model);
-    Q_INVOKABLE void fetchModels(const QString &baseUrl, const QString &apiKey);
+    Q_INVOKABLE void fetchModels(const QString &baseUrl, const QString &apiKey, bool force = true);
+    Q_INVOKABLE void refreshModelsIfStale();
     Q_INVOKABLE void onDocumentEdited(const QString &text, int cursorPosition,
                                       bool hasSelection, bool hasFocus);
     Q_INVOKABLE void onCursorMoved(const QString &text, int cursorPosition,
@@ -80,7 +84,9 @@ public:
 
     static QString normalizeBaseUrl(const QString &url);
     static bool isLocalBaseUrl(const QString &url);
-    static QStringList parseModelsResponse(const QByteArray &body, QString *errorOut = nullptr);
+    static QStringList parseModelsResponse(const QByteArray &body, QString *errorOut = nullptr,
+                                           QHash<QString, QString> *reasoningEffortsOut = nullptr);
+    static QString pickLowestReasoningEffort(const QStringList &efforts);
     static QString extractCompletionText(const QByteArray &body, QString *errorOut = nullptr);
     static QString sanitizeSuggestion(const QString &raw, const QString &prefix,
                                       const QString &suffix);
@@ -111,6 +117,7 @@ private:
     QPointer<QNetworkReply> m_completionReply;
     QPointer<QNetworkReply> m_modelsReply;
     QTimer m_debounceTimer;
+    QTimer m_modelsRefreshTimer;
 
     bool m_enabled = true;
     bool m_mouseFlickAccept = true;
@@ -119,6 +126,8 @@ private:
     QString m_apiKey;
     QString m_model;
     QStringList m_availableModels;
+    QHash<QString, QString> m_modelReasoningEfforts;
+    qint64 m_lastModelsFetchMs = 0;
     bool m_fetchingModels = false;
     QString m_fetchError;
     QString m_fetchStatus;

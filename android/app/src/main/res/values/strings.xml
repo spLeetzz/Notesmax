@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Notesex</string>
-    <string name="a11y_service_name">Notesex AI &amp; Text Vault</string>
+    <string name="app_name">Notesmax</string>
+    <string name="a11y_service_name">Notesmax AI &amp; Text Vault</string>
     <string name="a11y_service_description">Shows floating AI suggestions and 1-tap deleted text restore right over Gboard, and records meaningful typed drafts locally on-device (skips passwords).</string>
 </resources>

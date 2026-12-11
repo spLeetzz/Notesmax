@@ -1,5 +1,6 @@
 #include "aicompleter.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileDevice>
@@ -17,8 +18,9 @@
 namespace {
 
 constexpr int defaultDebounceMs = 200;
-constexpr int completionTimeoutMs = 15000;
+constexpr int completionTimeoutMs = 20000;
 constexpr int modelsTimeoutMs = 15000;
+constexpr int modelsRefreshIntervalMs = 30 * 60 * 1000;
 constexpr int defaultContextTokens = 400;
 constexpr int minContextTokens = 50;
 constexpr int maxContextTokens = 4000;
@@ -31,6 +33,7 @@ const QString contextTokensSetting = QStringLiteral("ai/contextTokens");
 const QString baseUrlSetting = QStringLiteral("ai/baseUrl");
 const QString apiKeySetting = QStringLiteral("ai/apiKey");
 const QString modelSetting = QStringLiteral("ai/model");
+const QString reasoningCacheSetting = QStringLiteral("ai/modelReasoningEfforts");
 const QString defaultBaseUrl = QStringLiteral("https://api.openai.com/v1");
 
 QString systemPrompt() {
@@ -111,7 +114,15 @@ AiCompleter::AiCompleter(QObject *parent)
     m_debounceTimer.setInterval(defaultDebounceMs);
     connect(&m_debounceTimer, &QTimer::timeout, this, [this]() { sendPendingCompletion(true); });
 
+    m_modelsRefreshTimer.setSingleShot(false);
+    m_modelsRefreshTimer.setInterval(modelsRefreshIntervalMs);
+    connect(&m_modelsRefreshTimer, &QTimer::timeout, this, &AiCompleter::refreshModelsIfStale);
+
     loadSettings();
+    if (configured()) {
+        m_modelsRefreshTimer.start();
+        QTimer::singleShot(1500, this, &AiCompleter::refreshModelsIfStale);
+    }
 }
 
 AiCompleter::~AiCompleter() {
@@ -183,21 +194,38 @@ void AiCompleter::setContextTokens(int tokens) {
     emit settingsChanged();
 }
 
+QString AiCompleter::activeReasoningEffort() const {
+    return m_modelReasoningEfforts.value(m_model.trimmed());
+}
+
 void AiCompleter::configure(bool enabled, const QString &baseUrl,
                             const QString &apiKey, const QString &model) {
     const QString normalizedUrl = normalizeBaseUrl(baseUrl);
     const QString cleanKey = apiKey.trimmed();
     const QString cleanModel = model.trimmed();
+    const bool endpointChanged = (m_baseUrl != (normalizedUrl.isEmpty() ? defaultBaseUrl : normalizedUrl));
 
     m_enabled = enabled;
     m_baseUrl = normalizedUrl.isEmpty() ? defaultBaseUrl : normalizedUrl;
     m_apiKey = cleanKey;
     m_model = cleanModel;
+    if (endpointChanged) {
+        m_lastModelsFetchMs = 0;
+    }
 
     saveSettings();
     dismiss();
     setLastError(QString());
+    if (configured()) {
+        if (!m_modelsRefreshTimer.isActive())
+            m_modelsRefreshTimer.start();
+        if (endpointChanged || m_lastModelsFetchMs == 0)
+            refreshModelsIfStale();
+    } else {
+        m_modelsRefreshTimer.stop();
+    }
     emit settingsChanged();
+    emit availableModelsChanged();
 }
 
 void AiCompleter::loadSettings() {
@@ -211,6 +239,14 @@ void AiCompleter::loadSettings() {
     m_baseUrl = savedUrl.isEmpty() ? defaultBaseUrl : savedUrl;
     m_apiKey = settings.value(apiKeySetting).toString().trimmed();
     m_model = settings.value(modelSetting).toString().trimmed();
+
+    m_modelReasoningEfforts.clear();
+    const QJsonObject effortObj = QJsonDocument::fromJson(
+        settings.value(reasoningCacheSetting).toString().toUtf8()).object();
+    for (auto it = effortObj.constBegin(); it != effortObj.constEnd(); ++it) {
+        if (it.value().isString() && !it.value().toString().isEmpty())
+            m_modelReasoningEfforts.insert(it.key(), it.value().toString());
+    }
 }
 
 void AiCompleter::saveSettings() {
@@ -221,6 +257,12 @@ void AiCompleter::saveSettings() {
     settings.setValue(baseUrlSetting, m_baseUrl);
     settings.setValue(apiKeySetting, m_apiKey);
     settings.setValue(modelSetting, m_model);
+
+    QJsonObject effortObj;
+    for (auto it = m_modelReasoningEfforts.constBegin(); it != m_modelReasoningEfforts.constEnd(); ++it)
+        effortObj.insert(it.key(), it.value());
+    settings.setValue(reasoningCacheSetting,
+                      QString::fromUtf8(QJsonDocument(effortObj).toJson(QJsonDocument::Compact)));
     settings.sync();
 
     // Protect stored API key on disk with owner-only read/write permissions.
@@ -247,7 +289,92 @@ bool AiCompleter::isLocalBaseUrl(const QString &url) {
         || host.endsWith(QStringLiteral(".local"));
 }
 
-QStringList AiCompleter::parseModelsResponse(const QByteArray &body, QString *errorOut) {
+QString AiCompleter::pickLowestReasoningEffort(const QStringList &efforts) {
+    static const QStringList preference = {
+        QStringLiteral("none"),
+        QStringLiteral("minimal"),
+        QStringLiteral("low"),
+        QStringLiteral("medium"),
+        QStringLiteral("high"),
+        QStringLiteral("xhigh"),
+    };
+    QSet<QString> normalized;
+    for (const QString &e : efforts) {
+        const QString clean = e.trimmed().toLower();
+        if (!clean.isEmpty())
+            normalized.insert(clean);
+    }
+    for (const QString &candidate : preference) {
+        if (normalized.contains(candidate))
+            return candidate;
+    }
+    return {};
+}
+
+static QString extractModelReasoningEffort(const QJsonObject &item) {
+    auto collectStrings = [](const QJsonArray &arr) {
+        QStringList out;
+        for (const QJsonValue &v : arr) {
+            if (v.isString())
+                out.append(v.toString());
+        }
+        return out;
+    };
+
+    // Check explicit lists of supported reasoning effort levels exposed by /models.
+    const QStringList directListKeys = {
+        QStringLiteral("reasoning_efforts"),
+        QStringLiteral("supported_reasoning_efforts"),
+        QStringLiteral("reasoning_effort_levels"),
+    };
+    for (const QString &key : directListKeys) {
+        if (item.value(key).isArray()) {
+            const QString lowest = AiCompleter::pickLowestReasoningEffort(
+                collectStrings(item.value(key).toArray()));
+            if (!lowest.isEmpty())
+                return lowest;
+        }
+    }
+
+    if (item.value(QStringLiteral("reasoning")).isObject()) {
+        const QJsonObject r = item.value(QStringLiteral("reasoning")).toObject();
+        for (const QString &key : {QStringLiteral("efforts"), QStringLiteral("supported_efforts"),
+                                   QStringLiteral("levels"), QStringLiteral("allowed")}) {
+            if (r.value(key).isArray()) {
+                const QString lowest = AiCompleter::pickLowestReasoningEffort(
+                    collectStrings(r.value(key).toArray()));
+                if (!lowest.isEmpty())
+                    return lowest;
+            }
+        }
+        if (r.value(QStringLiteral("default_effort")).isString()) {
+            const QString def = r.value(QStringLiteral("default_effort")).toString().trimmed().toLower();
+            if (!def.isEmpty())
+                return def;
+        }
+    }
+
+    if (item.value(QStringLiteral("capabilities")).isObject()) {
+        const QJsonObject cap = item.value(QStringLiteral("capabilities")).toObject();
+        for (const QString &key : directListKeys) {
+            if (cap.value(key).isArray()) {
+                const QString lowest = AiCompleter::pickLowestReasoningEffort(
+                    collectStrings(cap.value(key).toArray()));
+                if (!lowest.isEmpty())
+                    return lowest;
+            }
+        }
+    }
+
+    if (item.value(QStringLiteral("reasoning_effort")).isString()) {
+        return item.value(QStringLiteral("reasoning_effort")).toString().trimmed().toLower();
+    }
+
+    return {};
+}
+
+QStringList AiCompleter::parseModelsResponse(const QByteArray &body, QString *errorOut,
+                                             QHash<QString, QString> *reasoningEffortsOut) {
     QJsonParseError parseError{};
     const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
     if (parseError.error != QJsonParseError::NoError) {
@@ -276,6 +403,7 @@ QStringList AiCompleter::parseModelsResponse(const QByteArray &body, QString *er
     QStringList models;
     for (const QJsonValue &entry : array) {
         QString id;
+        QString effort;
         if (entry.isString()) {
             id = entry.toString().trimmed();
         } else if (entry.isObject()) {
@@ -283,11 +411,15 @@ QStringList AiCompleter::parseModelsResponse(const QByteArray &body, QString *er
             id = item.value(QStringLiteral("id")).toString().trimmed();
             if (id.isEmpty())
                 id = item.value(QStringLiteral("name")).toString().trimmed();
+            if (!id.isEmpty())
+                effort = extractModelReasoningEffort(item);
         }
         if (id.isEmpty() || seen.contains(id))
             continue;
         seen.insert(id);
         models.append(id);
+        if (reasoningEffortsOut && !effort.isEmpty())
+            reasoningEffortsOut->insert(id, effort);
     }
 
     models.sort(Qt::CaseInsensitive);
@@ -590,7 +722,24 @@ QVariantMap AiCompleter::splitInlinePreview(const QString &text, const QFont &fo
     };
 }
 
-void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey) {
+void AiCompleter::refreshModelsIfStale() {
+    if (!configured())
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastModelsFetchMs > 0 && (now - m_lastModelsFetchMs) < modelsRefreshIntervalMs)
+        return;
+    fetchModels(m_baseUrl, m_apiKey, false);
+}
+
+void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey, bool force) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!force && m_fetchingModels)
+        return;
+    if (!force && m_lastModelsFetchMs > 0 && (now - m_lastModelsFetchMs) < modelsRefreshIntervalMs
+            && normalizeBaseUrl(baseUrl) == m_baseUrl && !m_availableModels.isEmpty()) {
+        return;
+    }
+
     abortModelsRequest();
 
     const QString normalized = normalizeBaseUrl(baseUrl);
@@ -654,7 +803,8 @@ void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey) {
         }
 
         QString parseErr;
-        const QStringList models = parseModelsResponse(body, &parseErr);
+        QHash<QString, QString> discoveredEfforts;
+        const QStringList models = parseModelsResponse(body, &parseErr, &discoveredEfforts);
         if (!parseErr.isEmpty()) {
             m_fetchError = parseErr;
             m_fetchStatus.clear();
@@ -663,6 +813,9 @@ void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey) {
         }
 
         m_availableModels = models;
+        m_modelReasoningEfforts = discoveredEfforts;
+        m_lastModelsFetchMs = QDateTime::currentMSecsSinceEpoch();
+        saveSettings();
         m_fetchError.clear();
         m_fetchStatus = QStringLiteral("Loaded %1 models").arg(models.size());
         emit availableModelsChanged();
@@ -878,6 +1031,9 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
         {QStringLiteral("messages"), messages},
         {QStringLiteral("stream"), false},
     };
+    const QString effort = activeReasoningEffort();
+    if (!effort.isEmpty())
+        payload.insert(QStringLiteral("reasoning_effort"), effort);
 
     QNetworkRequest req(url);
     req.setTransferTimeout(completionTimeoutMs);

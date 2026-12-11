@@ -56,7 +56,7 @@ Dialog {
 
     function requestModels() {
         if (ai)
-            ai.fetchModels(baseUrlInput.text.trim(), apiKeyInput.text.trim());
+            ai.fetchModels(baseUrlInput.text.trim(), apiKeyInput.text.trim(), true);
     }
 
     title: qsTr("AI Autocomplete")

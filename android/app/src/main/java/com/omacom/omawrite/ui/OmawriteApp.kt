@@ -389,7 +389,7 @@ private fun NotesListScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Notesex",
+                    text = "Notesmax",
                     color = TextMain,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 17.sp,

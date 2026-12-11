@@ -10,8 +10,16 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 class AiClient(private val prefs: PrefsStore) {
+    private val refreshIntervalMs = 30 * 60 * 1000L
 
-    suspend fun fetchModels(baseUrl: String, apiKey: String): Result<List<String>> =
+    suspend fun refreshModelsIfStale() {
+        if (!prefs.isAiConfigured) return
+        val now = System.currentTimeMillis()
+        if (prefs.lastModelsFetchMs > 0L && (now - prefs.lastModelsFetchMs) < refreshIntervalMs) return
+        fetchModels(prefs.aiBaseUrl, prefs.aiApiKey, force = false)
+    }
+
+    suspend fun fetchModels(baseUrl: String, apiKey: String, force: Boolean = true): Result<List<String>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val base = baseUrl.trim().trimEnd('/')
@@ -23,7 +31,7 @@ class AiClient(private val prefs: PrefsStore) {
                     connectTimeout = 10_000
                     readTimeout = 12_000
                     setRequestProperty("Accept", "application/json")
-                    setRequestProperty("User-Agent", "omawrite-android/ai")
+                    setRequestProperty("User-Agent", "notesmax-android/ai")
                     if (apiKey.isNotBlank()) {
                         setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                     }
@@ -37,15 +45,25 @@ class AiClient(private val prefs: PrefsStore) {
                 val root = JSONObject(body)
                 val arr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
                 val seen = linkedSetOf<String>()
+                val reasoningMap = mutableMapOf<String, String>()
                 for (i in 0 until arr.length()) {
                     val item = arr.opt(i)
                     val id = when (item) {
                         is String -> item.trim()
-                        is JSONObject -> item.optString("id").ifBlank { item.optString("name") }.trim()
+                        is JSONObject -> {
+                            val mid = item.optString("id").ifBlank { item.optString("name") }.trim()
+                            if (mid.isNotBlank()) {
+                                val effort = extractLowestReasoningEffort(item)
+                                if (effort.isNotBlank()) reasoningMap[mid] = effort
+                            }
+                            mid
+                        }
                         else -> ""
                     }
                     if (id.isNotBlank()) seen += id
                 }
+                prefs.saveModelReasoningEfforts(reasoningMap)
+                prefs.lastModelsFetchMs = System.currentTimeMillis()
                 seen.sortedBy { it.lowercase() }
             }
         }
@@ -53,6 +71,7 @@ class AiClient(private val prefs: PrefsStore) {
     suspend fun suggest(prefix: String, suffix: String = ""): String = withContext(Dispatchers.IO) {
         if (!prefs.isAiConfigured) return@withContext ""
         if (prefix.count { !it.isWhitespace() } < 2) return@withContext ""
+        refreshModelsIfStale()
         val totalChars = prefs.aiContextTokens.coerceIn(50, 4000) * 4
         val maxPrefix = maxOf(120, (totalChars * 85) / 100)
         val maxSuffix = maxOf(40, totalChars - maxPrefix)
@@ -85,6 +104,8 @@ class AiClient(private val prefs: PrefsStore) {
             put("model", model)
             put("messages", messages)
             put("stream", false)
+            val effort = prefs.getModelReasoningEffort(model)
+            if (effort.isNotBlank()) put("reasoning_effort", effort)
         }
 
         return try {
@@ -134,6 +155,39 @@ class AiClient(private val prefs: PrefsStore) {
     }.getOrDefault(fallback)
 
     companion object {
+        private val REASONING_ORDER = listOf("none", "minimal", "low", "medium", "high", "xhigh")
+
+        fun pickLowestReasoningEffort(efforts: List<String>): String {
+            val set = efforts.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+            return REASONING_ORDER.firstOrNull { it in set } ?: ""
+        }
+
+        fun extractLowestReasoningEffort(item: JSONObject): String {
+            fun arrayStrings(arr: JSONArray?): List<String> {
+                if (arr == null) return emptyList()
+                return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            }
+            for (k in listOf("reasoning_efforts", "supported_reasoning_efforts", "reasoning_effort_levels")) {
+                val lowest = pickLowestReasoningEffort(arrayStrings(item.optJSONArray(k)))
+                if (lowest.isNotBlank()) return lowest
+            }
+            item.optJSONObject("reasoning")?.let { r ->
+                for (k in listOf("efforts", "supported_efforts", "levels", "allowed")) {
+                    val lowest = pickLowestReasoningEffort(arrayStrings(r.optJSONArray(k)))
+                    if (lowest.isNotBlank()) return lowest
+                }
+                val def = r.optString("default_effort").trim().lowercase()
+                if (def.isNotBlank()) return def
+            }
+            item.optJSONObject("capabilities")?.let { cap ->
+                for (k in listOf("reasoning_efforts", "supported_reasoning_efforts", "reasoning_effort_levels")) {
+                    val lowest = pickLowestReasoningEffort(arrayStrings(cap.optJSONArray(k)))
+                    if (lowest.isNotBlank()) return lowest
+                }
+            }
+            return item.optString("reasoning_effort").trim().lowercase()
+        }
+
         fun sanitizeSuggestion(raw: String, prefix: String, suffix: String): String {
             if (raw.isEmpty()) return ""
             var out = raw

@@ -56,6 +56,23 @@ class PrefsStore(context: Context) {
         get() = prefs.getInt("ai_context_tokens", 400).coerceIn(50, 4000)
         set(value) = prefs.edit().putInt("ai_context_tokens", value.coerceIn(50, 4000)).apply()
 
+    var lastModelsFetchMs: Long
+        get() = prefs.getLong("ai_last_models_fetch_ms", 0L)
+        set(value) = prefs.edit().putLong("ai_last_models_fetch_ms", value).apply()
+
+    fun getModelReasoningEffort(modelId: String): String {
+        val raw = prefs.getString("ai_model_reasoning_map", "{}") ?: "{}"
+        return runCatching {
+            org.json.JSONObject(raw).optString(modelId.trim(), "")
+        }.getOrDefault("")
+    }
+
+    fun saveModelReasoningEfforts(map: Map<String, String>) {
+        val obj = org.json.JSONObject()
+        map.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) obj.put(k, v) }
+        prefs.edit().putString("ai_model_reasoning_map", obj.toString()).apply()
+    }
+
     var floatingPillEnabled: Boolean
         get() = prefs.getBoolean("floating_pill_enabled", true)
         set(value) = prefs.edit().putBoolean("floating_pill_enabled", value).apply()

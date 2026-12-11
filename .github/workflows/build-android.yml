@@ -39,13 +39,13 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: notesex-android-debug-apk
+          name: notesmax-android-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: notesex-android-release-apk
+          name: notesmax-android-release-apk
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
