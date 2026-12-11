@@ -275,6 +275,35 @@ class OmawriteDb private constructor(context: Context) :
         return id
     }
 
+    /** Record-everything mode: every text burst is its own immutable entry. */
+    @Synchronized
+    fun insertTextSnapshot(
+        sessionKey: String,
+        appPackage: String,
+        appLabel: String,
+        screenTitle: String,
+        text: String,
+        timestampMs: Long,
+    ): Long {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return -1L
+
+        val cv = ContentValues().apply {
+            put("session_key", sessionKey)
+            put("app_package", appPackage)
+            put("app_label", appLabel)
+            put("screen_title", screenTitle)
+            put("text", trimmed)
+            put("kind", TypedVaultEntry.KIND_DRAFT)
+            put("pinned", 0)
+            put("created_at_ms", timestampMs)
+            put("updated_at_ms", timestampMs)
+        }
+        val id = writableDatabase.insert("typed_vault", null, cv)
+        pruneOldVaultEntries()
+        return id
+    }
+
     @Synchronized
     fun insertDeletedSnapshot(
         sessionKey: String,
@@ -285,14 +314,7 @@ class OmawriteDb private constructor(context: Context) :
         timestampMs: Long,
     ): Long {
         val trimmed = deletedText.trim()
-        if (trimmed.length < 4) return -1L
-
-        // Skip duplicate consecutive deleted entry for the same session/text
-        val lastSame = readableDatabase.rawQuery(
-            "SELECT text FROM typed_vault WHERE kind = ? ORDER BY updated_at_ms DESC LIMIT 1",
-            arrayOf(TypedVaultEntry.KIND_DELETED)
-        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        if (lastSame == trimmed) return -1L
+        if (trimmed.isEmpty()) return -1L
 
         val cv = ContentValues().apply {
             put("session_key", sessionKey)

@@ -81,6 +81,14 @@ class OmawriteAccessibilityService : AccessibilityService() {
     private var drawerDeletedOnly: Boolean = false
     private var aiJob: Job? = null
     private val hideOverlayRunnable = Runnable { setOverlayVisible(false) }
+    private val flushRunnable = Runnable {
+        if (::recorder.isInitialized) recorder.flush(System.currentTimeMillis())
+    }
+
+    private fun scheduleRecorderFlush() {
+        mainHandler.removeCallbacks(flushRunnable)
+        mainHandler.postDelayed(flushRunnable, 1400L)
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -91,7 +99,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
 
         recorder = MeaningfulTextRecorder(
             sink = object : VaultSink {
-                override fun onUpsertDraft(
+                override fun onTextSnapshot(
                     sessionKey: String,
                     appPackage: String,
                     appLabel: String,
@@ -99,7 +107,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     text: String,
                     timestampMs: Long,
                 ) {
-                    db.upsertSessionDraft(sessionKey, appPackage, appLabel, screenTitle, text, timestampMs)
+                    db.insertTextSnapshot(sessionKey, appPackage, appLabel, screenTitle, text, timestampMs)
                 }
 
                 override fun onDeletedSnapshot(
@@ -127,6 +135,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(flushRunnable)
         aiJob?.cancel()
         if (::recorder.isInitialized) recorder.flush(System.currentTimeMillis())
         removeOverlayView()
@@ -141,7 +150,16 @@ class OmawriteAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || !::recorder.isInitialized) return
         val pkg = event.packageName?.toString().orEmpty()
-        if (pkg.isBlank() || pkg == packageName) return
+        if (pkg.isBlank()) return
+        if (pkg == packageName) {
+            // Opening Notesmax itself: flush pending bursts/deletions so the
+            // Vault tab is up to date the moment the user looks at it.
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                mainHandler.removeCallbacks(flushRunnable)
+                recorder.flush(System.currentTimeMillis())
+            }
+            return
+        }
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
@@ -159,6 +177,8 @@ class OmawriteAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
                 val src = event.source ?: return
                 if (src.isEditable && !src.isPassword) {
+                    // Leaving the previous field: store its final text/deletions.
+                    recorder.flush(System.currentTimeMillis())
                     focusedNode = src
                     currentAppPkg = pkg
                     activeFieldText = readNodeText(src)
@@ -169,6 +189,30 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 } else if (!src.isEditable) {
                     // User tapped outside editable fields
                     mainHandler.postDelayed(hideOverlayRunnable, 1200L)
+                }
+            }
+
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                // Some apps fire only content-changed (no text-changed) when
+                // their text changes; sample the focused field so nothing is missed.
+                runCatching {
+                val node = focusedNode
+                if (node != null && node.isEditable && !node.isPassword) {
+                    val text = readNodeText(node)
+                    if (text != activeFieldText) {
+                        activeFieldText = text
+                        val label = resolveAppLabel(pkg)
+                        recorder.onFieldTextObserved(
+                            newAppPackage = pkg,
+                            newAppLabel = label,
+                            newScreenTitle = currentScreenTitle.ifBlank { label },
+                            currentText = text,
+                            nowMs = System.currentTimeMillis(),
+                            isPassword = false,
+                        )
+                        scheduleRecorderFlush()
+                    }
+                }
                 }
             }
 
@@ -196,6 +240,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     nowMs = System.currentTimeMillis(),
                     isPassword = false,
                 )
+                scheduleRecorderFlush()
 
                 // Clear undo record if user moved on and edited text differently
                 if (lastAcceptedAfterText != null && text != lastAcceptedAfterText) {

@@ -10,7 +10,7 @@ class MeaningfulTextRecorderTest {
     private fun makeRecorder(events: MutableList<Recorded>, recovered: MutableList<String>): MeaningfulTextRecorder {
         return MeaningfulTextRecorder(
             sink = object : VaultSink {
-                override fun onUpsertDraft(
+                override fun onTextSnapshot(
                     sessionKey: String,
                     appPackage: String,
                     appLabel: String,
@@ -18,7 +18,6 @@ class MeaningfulTextRecorderTest {
                     text: String,
                     timestampMs: Long,
                 ) {
-                    events.removeAll { it.kind == "DRAFT" && it.session == sessionKey }
                     events += Recorded("DRAFT", sessionKey, appLabel, text)
                 }
 
@@ -38,46 +37,77 @@ class MeaningfulTextRecorderTest {
     }
 
     @Test
-    fun coalescesTypingIntoSingleSessionDraftAndCapturesDeletedParagraph() {
+    fun recordsEveryTypingBurstSeparatelyAndCapturesDeletedPhrase() {
         val events = mutableListOf<Recorded>()
         val recovered = mutableListOf<String>()
         val rec = makeRecorder(events, recovered)
 
         rec.onContextChanged("com.whatsapp", "WhatsApp", "Chat", 1_000L)
-        rec.onKeyboardCommitted("Hey I wanted to tell you", 1_100L)
-        rec.onKeyboardCommitted("Hey I wanted to tell you something important", 1_400L)
+        rec.onKeyboardCommitted("Hey I wanted to tell you something important", 1_100L)
+        // Pause long enough: first burst is stored as its own entry.
+        rec.tick(2_500L)
 
         // User backspaces "something important" word by word
-        rec.onKeyboardDeleted("important", "Hey I wanted to tell you something ", 2_000L)
-        rec.onKeyboardDeleted("something ", "Hey I wanted to tell you ", 2_200L)
+        rec.onKeyboardDeleted("important", "Hey I wanted to tell you something ", 3_000L)
+        rec.onKeyboardDeleted("something ", "Hey I wanted to tell you ", 3_200L)
 
         // User starts typing something else -> deleted phrase is flushed cleanly
-        rec.onKeyboardCommitted("Hey I wanted to tell you never mind", 3_000L)
+        rec.onKeyboardCommitted("Hey I wanted to tell you never mind", 4_000L)
+        rec.flush(5_000L)
 
         val deleted = events.filter { it.kind == "DELETED" }
         assertEquals(1, deleted.size)
         assertEquals("something important", deleted.first().text)
         assertEquals(listOf("something important"), recovered)
 
-        val drafts = events.filter { it.kind == "DRAFT" }
-        assertEquals(1, drafts.size)
-        assertEquals("Hey I wanted to tell you never mind", drafts.first().text)
+        // Both bursts survive as separate entries; nothing is overwritten.
+        val drafts = events.filter { it.kind == "DRAFT" }.map { it.text }
+        assertEquals(
+            listOf(
+                "Hey I wanted to tell you something important",
+                "Hey I wanted to tell you never mind",
+            ),
+            drafts,
+        )
     }
 
     @Test
-    fun capturesBulkClearAndSplitsSessionsByTimeAndApp() {
+    fun recordsTinyTextsAndTinyDeletions() {
+        val events = mutableListOf<Recorded>()
+        val recovered = mutableListOf<String>()
+        val rec = makeRecorder(events, recovered)
+
+        rec.onFieldTextObserved("com.example.chat", "ChatApp", "Room", "hi", 1_000L)
+        rec.flush(2_000L)
+        rec.onFieldTextObserved("com.example.chat", "ChatApp", "Room", "hello", 3_000L)
+        rec.flush(4_000L)
+        // Single-character backspace is recorded too, in record-everything mode.
+        rec.onFieldTextObserved("com.example.chat", "ChatApp", "Room", "hell", 5_000L)
+        rec.flush(6_000L)
+
+        val drafts = events.filter { it.kind == "DRAFT" }.map { it.text }
+        assertEquals(listOf("hi", "hello", "hell"), drafts)
+        val deleted = events.filter { it.kind == "DELETED" }.map { it.text }
+        assertEquals(listOf("o"), deleted)
+    }
+
+    @Test
+    fun capturesBulkClearAndKeepsLaterTexts() {
         val events = mutableListOf<Recorded>()
         val recovered = mutableListOf<String>()
         val rec = makeRecorder(events, recovered)
 
         rec.onFieldTextObserved("com.twitter.android", "X", "Compose", "Drafting a hot take about keyboards", 1_000L)
+        rec.tick(2_500L)
         // User selects all and clears the box
-        rec.onFieldTextObserved("com.twitter.android", "X", "Compose", "", 2_000L)
+        rec.onFieldTextObserved("com.twitter.android", "X", "Compose", "", 3_000L)
 
         assertTrue(events.any { it.kind == "DELETED" && it.text == "Drafting a hot take about keyboards" })
+        assertTrue(events.any { it.kind == "DRAFT" && it.text == "Drafting a hot take about keyboards" })
 
-        // 5 minutes later -> starts a fresh session
+        // 5 minutes later -> the later text is recorded as well
         rec.onFieldTextObserved("com.twitter.android", "X", "Compose", "Fresh thought later", 400_000L)
+        rec.flush(401_000L)
         val drafts = events.filter { it.kind == "DRAFT" }
         assertEquals(2, drafts.size)
     }
