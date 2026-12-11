@@ -4844,6 +4844,40 @@ private slots:
         QVERIFY(helpButton);
         QVERIFY(QMetaObject::invokeMethod(helpButton, "clicked"));
         QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(shortcutsDialog, "close"));
+        QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
+
+        // Re-open AI dialog, fill fields, click Save with a real mouse click, and verify it saves & closes.
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto *baseUrlInput = dialog->findChild<QQuickItem *>(QStringLiteral("aiBaseUrlInput"));
+        auto *apiKeyInput = dialog->findChild<QQuickItem *>(QStringLiteral("aiApiKeyInput"));
+        auto *modelInput = dialog->findChild<QQuickItem *>(QStringLiteral("aiModelInput"));
+        auto *mouseToggle = dialog->findChild<QQuickItem *>(QStringLiteral("aiMouseFlickToggle"));
+        auto *saveButton = dialog->findChild<QQuickItem *>(QStringLiteral("aiSaveButton"));
+        QVERIFY(baseUrlInput && apiKeyInput && modelInput && mouseToggle && saveButton);
+
+        baseUrlInput->setProperty("text", QStringLiteral("https://openrouter.ai/api/v1"));
+        apiKeyInput->setProperty("text", QStringLiteral("sk-or-test-123"));
+        modelInput->setProperty("text", QStringLiteral("openai/gpt-4o-mini"));
+
+        const QPoint togglePt = mouseToggle->mapToScene(
+            QPointF(mouseToggle->width() / 2.0, mouseToggle->height() / 2.0)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, togglePt);
+
+        const QPoint savePt = saveButton->mapToScene(
+            QPointF(saveButton->width() / 2.0, saveButton->height() / 2.0)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, savePt);
+
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(backend.ai()->baseUrl(), QStringLiteral("https://openrouter.ai/api/v1"));
+        QCOMPARE(backend.ai()->apiKey(), QStringLiteral("sk-or-test-123"));
+        QCOMPARE(backend.ai()->model(), QStringLiteral("openai/gpt-4o-mini"));
+        QCOMPARE(backend.ai()->mouseFlickAccept(), false);
+        QCOMPARE(backend.ai()->active(), true);
+
+        backend.ai()->setMouseFlickAccept(true);
+        backend.ai()->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }
 
 private:

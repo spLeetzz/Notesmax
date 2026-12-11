@@ -45,7 +45,7 @@ Dialog {
     function saveAndClose() {
         if (ai) {
             var chosenModel = modelInput.text.trim();
-            ai.setMouseFlickAccept(draftMouseFlickAccept);
+            ai.mouseFlickAccept = draftMouseFlickAccept;
             ai.configure(draftEnabled, baseUrlInput.text.trim(),
                          apiKeyInput.text.trim(), chosenModel);
         }
