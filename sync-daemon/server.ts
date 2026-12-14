@@ -47,9 +47,14 @@ const SYNC_META_DIR = ".notesmax-sync";
 const LEGACY_SYNC_META_DIR = ".omawrite-sync";
 const DEFAULT_PORT = 47821;
 const PAIR_TTL_MS = 5 * 60 * 1000;
+const HISTORY_VERSION_LIMIT = 50;
 
 export function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+function sha1Hex(input: string): string {
+  return createHash("sha1").update(input, "utf8").digest("hex");
 }
 
 export function sanitizeCollectionName(raw: string): string | null {
@@ -188,6 +193,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   const metaDir = join(vaultDir, SYNC_META_DIR);
   const devicesFile = join(metaDir, "devices.json");
   const tombstonesFile = join(metaDir, "tombstones.json");
+  const manifestFile = join(metaDir, "manifest.json");
+  const historyDir = join(metaDir, "history");
   const settingsFile = join(metaDir, "settings.json");
   const notesmaxConfCandidates = [
     join(homedir(), ".config", "Notesmax", "notesmax.conf"),
@@ -239,6 +246,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
 
   let devices: PairedDevice[] = loadJson<PairedDevice[]>(devicesFile, []);
   let tombstones: Record<string, number> = loadJson<Record<string, number>>(tombstonesFile, {});
+  let manifest: Record<string, string> = loadJson<Record<string, string>>(manifestFile, {});
   let settings: SyncSettings = loadJson<SyncSettings>(settingsFile, { shareAiOnPair: true });
   let pendingPair: PendingPair | null = null;
   const clipboard = new ClipboardBridge(
@@ -297,6 +305,181 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     return pages;
   }
 
+  function historyDirFor(relPath: string): string {
+    return join(historyDir, sha1Hex(relPath));
+  }
+
+  function pruneHistory(dir: string) {
+    try {
+      const names = readdirSync(dir).filter((name) => /^\d+-[0-9a-f]{64}\.md$/.test(name));
+      if (names.length <= HISTORY_VERSION_LIMIT) return;
+      const entries = names.map((name) => {
+        let fileMtimeMs = 0;
+        try {
+          fileMtimeMs = statSync(join(dir, name)).mtimeMs;
+        } catch {
+          // Embedded timestamp below still orders this entry.
+        }
+        return { name, updatedAtMs: Number(name.split("-")[0]), fileMtimeMs };
+      });
+      entries.sort(
+        (a, b) =>
+          b.updatedAtMs - a.updatedAtMs || b.fileMtimeMs - a.fileMtimeMs || b.name.localeCompare(a.name),
+      );
+      for (const entry of entries.slice(HISTORY_VERSION_LIMIT)) {
+        try {
+          unlinkSync(join(dir, entry.name));
+        } catch {
+          // Best-effort prune.
+        }
+      }
+    } catch {
+      // Pruning must never break the write that triggered it.
+    }
+  }
+
+  function storeVersion(relPath: string, content: string, updatedAtMs: number) {
+    try {
+      const dir = historyDirFor(relPath);
+      mkdirSync(dir, { recursive: true });
+      const dest = join(dir, `${Math.round(updatedAtMs)}-${sha256Hex(content)}.md`);
+      if (!existsSync(dest)) {
+        const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`;
+        writeFileSync(tmp, content, "utf8");
+        renameSync(tmp, dest);
+      }
+      pruneHistory(dir);
+    } catch {
+      // History is best-effort: never fail the sync write on versioning errors.
+    }
+  }
+
+  function storeCurrentVersion(relPath: string) {
+    try {
+      const abs = resolveInsideVault(relPath);
+      if (!existsSync(abs)) return;
+      storeVersion(relPath, readFileSync(abs, "utf8"), Math.round(statSync(abs).mtimeMs));
+    } catch {
+      // Best-effort, see storeVersion.
+    }
+  }
+
+  function listVersions(relPath: string) {
+    try {
+      const dir = historyDirFor(relPath);
+      if (!existsSync(dir)) return [];
+      const versions: Array<{
+        id: string;
+        updatedAtMs: number;
+        sha256: string;
+        sizeBytes: number;
+        fileMtimeMs: number;
+      }> = [];
+      for (const name of readdirSync(dir)) {
+        const match = name.match(/^(\d+)-([0-9a-f]{64})\.md$/);
+        const tsPart = match?.[1];
+        const shaPart = match?.[2];
+        if (!tsPart || !shaPart) continue;
+        try {
+          const st = statSync(join(dir, name));
+          if (!st.isFile()) continue;
+          versions.push({
+            id: name.slice(0, -3),
+            updatedAtMs: Number(tsPart),
+            sha256: shaPart,
+            sizeBytes: st.size,
+            fileMtimeMs: st.mtimeMs,
+          });
+        } catch {
+          // Skip unreadable history entries.
+        }
+      }
+      versions.sort(
+        (a, b) =>
+          b.updatedAtMs - a.updatedAtMs || b.fileMtimeMs - a.fileMtimeMs || b.id.localeCompare(a.id),
+      );
+      return versions.map(({ id, updatedAtMs, sha256, sizeBytes }) => ({ id, updatedAtMs, sha256, sizeBytes }));
+    } catch {
+      return [];
+    }
+  }
+
+  function readVersion(relPath: string, versionId: string): string | null {
+    if (typeof versionId !== "string" || !/^\d+-[0-9a-f]{64}$/.test(versionId)) return null;
+    try {
+      const file = join(historyDirFor(relPath), `${versionId}.md`);
+      if (!existsSync(file)) return null;
+      return readFileSync(file, "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  function persistManifest() {
+    try {
+      saveJson(manifestFile, manifest, false);
+    } catch {
+      // Manifest is reconciled on startup; never fail a page write for it.
+    }
+  }
+
+  function rememberPage(relPath: string, sha256: string) {
+    manifest[relPath] = sha256;
+    persistManifest();
+  }
+
+  function forgetPage(relPath: string) {
+    if (relPath in manifest) {
+      delete manifest[relPath];
+      persistManifest();
+    }
+  }
+
+  // Startup-only reconciler: manifest is the last-known page -> sha256 map.
+  // A manifest path missing on disk with no tombstone was deleted directly on
+  // disk while the daemon was down, so mint a tombstone to propagate it. If
+  // its sha matches exactly one untracked file on disk it was renamed instead,
+  // so adopt the new path silently. Must never prevent startup.
+  function reconcileManifestWithDisk() {
+    try {
+      const previous = manifest;
+      const onDisk = new Map<string, string>();
+      for (const page of listPages()) {
+        onDisk.set(page.path, page.sha256);
+      }
+
+      const untrackedBySha = new Map<string, string[]>();
+      for (const [relPath, sha] of onDisk) {
+        if (relPath in previous) continue;
+        const existing = untrackedBySha.get(sha);
+        if (existing) existing.push(relPath);
+        else untrackedBySha.set(sha, [relPath]);
+      }
+
+      const claimed = new Set<string>();
+      const now = Date.now();
+      for (const [relPath, sha] of Object.entries(previous)) {
+        if (onDisk.has(relPath) || relPath in tombstones) continue;
+        const candidates = (untrackedBySha.get(sha) || []).filter((candidate) => !claimed.has(candidate));
+        if (candidates.length === 1 && candidates[0]) {
+          claimed.add(candidates[0]);
+        } else {
+          tombstones[relPath] = now;
+        }
+      }
+
+      const rebuilt: Record<string, string> = {};
+      for (const [relPath, sha] of onDisk) {
+        rebuilt[relPath] = sha;
+      }
+      manifest = rebuilt;
+      persistManifest();
+      persistTombstones();
+    } catch {
+      // Reconciler must never prevent startup.
+    }
+  }
+
   function authenticate(req: Request): PairedDevice | null {
     const auth = req.headers.get("authorization") || "";
     if (!auth.startsWith("Bearer ")) return null;
@@ -320,6 +503,9 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
       },
     });
   }
+
+  // Reconcile manifest/tombstones with pages deleted or renamed on disk while down.
+  reconcileManifestWithDisk();
 
   const server = Bun.serve({
     hostname: options.host || process.env.NOTESMAX_SYNC_HOST || process.env.OMAWRITE_SYNC_HOST || "0.0.0.0",
@@ -527,6 +713,12 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           });
         }
 
+        if (req.method === "GET" && pathname === "/api/page/history") {
+          const rel = normalizePagePath(url.searchParams.get("path") || "");
+          if (!rel) return json({ error: "Invalid page path" }, 400);
+          return json({ path: rel, versions: listVersions(rel) });
+        }
+
         if (req.method === "PUT" && pathname === "/api/page") {
           const body = (await req.json().catch(() => null)) as
             | { path?: string; content?: string; baseSha256?: string; force?: boolean }
@@ -557,9 +749,13 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             }
           }
 
+          // Version-store the outgoing content first so this overwrite is undoable.
+          if (existsSync(abs)) storeCurrentVersion(rel);
+
           const tmp = `${abs}.tmp-${process.pid}-${Date.now()}`;
           writeFileSync(tmp, body.content, "utf8");
           renameSync(tmp, abs);
+          rememberPage(rel, sha256Hex(body.content));
 
           if (rel in tombstones) {
             delete tombstones[rel];
@@ -575,11 +771,66 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           });
         }
 
+        if (req.method === "POST" && pathname === "/api/page/restore") {
+          const body = (await req.json().catch(() => null)) as
+            | { path?: string; versionId?: string; baseSha256?: string }
+            | null;
+          const rel = normalizePagePath(body?.path || "");
+          if (!rel) return json({ error: "Invalid page path" }, 400);
+          const restored = readVersion(rel, body?.versionId || "");
+          if (restored === null) return json({ error: "Version not found" }, 404);
+
+          const abs = resolveInsideVault(rel);
+          if (existsSync(abs)) {
+            const current = readFileSync(abs, "utf8");
+            const currentSha = sha256Hex(current);
+            if (current !== restored && currentSha !== (body?.baseSha256 || "")) {
+              const st = statSync(abs);
+              return json(
+                {
+                  conflict: true,
+                  path: rel,
+                  serverContent: current,
+                  serverSha256: currentSha,
+                  serverUpdatedAtMs: Math.round(st.mtimeMs),
+                },
+                409,
+              );
+            }
+            // Version-store the outgoing content first so this restore is undoable.
+            storeCurrentVersion(rel);
+          }
+
+          mkdirSync(dirname(abs), { recursive: true });
+          const tmp = `${abs}.tmp-${process.pid}-${Date.now()}`;
+          writeFileSync(tmp, restored, "utf8");
+          renameSync(tmp, abs);
+          rememberPage(rel, sha256Hex(restored));
+
+          if (rel in tombstones) {
+            delete tombstones[rel];
+            persistTombstones();
+          }
+
+          const st = statSync(abs);
+          return json({
+            path: rel,
+            sha256: sha256Hex(restored),
+            updatedAtMs: Math.round(st.mtimeMs),
+            conflict: false,
+          });
+        }
+
         if (req.method === "DELETE" && pathname === "/api/page") {
           const rel = normalizePagePath(url.searchParams.get("path") || "");
           if (!rel) return json({ error: "Invalid page path" }, 400);
           const abs = resolveInsideVault(rel);
-          if (existsSync(abs)) unlinkSync(abs);
+          // Version-store before unlink so the delete is undoable.
+          if (existsSync(abs)) {
+            storeCurrentVersion(rel);
+            unlinkSync(abs);
+          }
+          forgetPage(rel);
           const deletedAtMs = Date.now();
           tombstones[rel] = deletedAtMs;
           persistTombstones();
@@ -606,10 +857,14 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           const now = Date.now();
           for (const file of entries) {
             if (file.endsWith(".md")) {
+              // Version-store each page before the recursive delete below.
+              storeCurrentVersion(`${name}/${file}`);
               tombstones[`${name}/${file}`] = now;
+              delete manifest[`${name}/${file}`];
             }
           }
           rmSync(abs, { recursive: true, force: true });
+          persistManifest();
           persistTombstones();
           return json({ ok: true, name });
         }

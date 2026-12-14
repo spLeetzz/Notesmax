@@ -200,4 +200,108 @@ describe("notesmax sync daemon", () => {
     const afterRevoke = await fetch(`${baseUrl}/api/ping`, { headers: authHeaders });
     expect(afterRevoke.status).toBe(401);
   });
+
+  test("version store: overwrite/delete keep history and restore recreates pages", async () => {
+    const qrRes = await fetch(`${baseUrl}/local/pair-qr`, { method: "POST" });
+    const qrBody = (await qrRes.json()) as { payload: string };
+    const parsedQr = JSON.parse(qrBody.payload) as { pairToken: string };
+    const pairRes = await fetch(`${baseUrl}/api/pair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairToken: parsedQr.pairToken, deviceName: "History Phone" }),
+    });
+    expect(pairRes.status).toBe(200);
+    const paired = (await pairRes.json()) as { deviceToken: string };
+    const authHeaders = {
+      Authorization: `Bearer ${paired.deviceToken}`,
+      "Content-Type": "application/json",
+    };
+    const pagePath = "Ideas/hist.md";
+    const encPath = encodeURIComponent(pagePath);
+    const putPage = async (content: string, baseSha256?: string) => {
+      const res = await fetch(`${baseUrl}/api/page`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ path: pagePath, content, ...(baseSha256 ? { baseSha256 } : {}) }),
+      });
+      return { status: res.status, body: (await res.json()) as { sha256?: string; conflict?: boolean } };
+    };
+    const getHistory = async () => {
+      const res = await fetch(`${baseUrl}/api/page/history?path=${encPath}`, { headers: authHeaders });
+      return (await res.json()) as {
+        versions: Array<{ id: string; sha256: string; sizeBytes: number }>;
+      };
+    };
+    const getPage = async () => {
+      const res = await fetch(`${baseUrl}/api/page?path=${encPath}`, { headers: authHeaders });
+      return { status: res.status, body: (await res.json()) as { content?: string; sha256?: string } };
+    };
+
+    // Unauthenticated history access is rejected
+    expect((await fetch(`${baseUrl}/api/page/history?path=${encPath}`)).status).toBe(401);
+
+    const v1 = await putPage("# Hist\n\nversion one");
+    expect(v1.status).toBe(200);
+    // First creation stores no version.
+    expect((await getHistory()).versions.length).toBe(0);
+
+    const v2 = await putPage("# Hist\n\nversion two", v1.body.sha256);
+    expect(v2.status).toBe(200);
+    // Overwrite stored version one.
+    const hist1 = await getHistory();
+    expect(hist1.versions.length).toBe(1);
+    expect(hist1.versions[0].sha256).toBe(v1.body.sha256);
+    expect(hist1.versions[0].id).toMatch(/^\d+-[0-9a-f]{64}$/);
+
+    // Restore with a stale baseSha256 conflicts (409), mirroring PUT.
+    const staleRestore = await fetch(`${baseUrl}/api/page/restore`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ path: pagePath, versionId: hist1.versions[0].id, baseSha256: "stale" }),
+    });
+    expect(staleRestore.status).toBe(409);
+
+    // Restore with correct baseSha256 brings version one back.
+    const restore1 = await fetch(`${baseUrl}/api/page/restore`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        path: pagePath,
+        versionId: hist1.versions[0].id,
+        baseSha256: v2.body.sha256,
+      }),
+    });
+    expect(restore1.status).toBe(200);
+    const afterRestore = await getPage();
+    expect(afterRestore.body.content).toBe("# Hist\n\nversion one");
+
+    // Unknown version id is a 404.
+    const missing = await fetch(`${baseUrl}/api/page/restore`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ path: pagePath, versionId: `999-${"0".repeat(64)}`, baseSha256: "" }),
+    });
+    expect(missing.status).toBe(404);
+
+    // Delete keeps history; restoring the newest version recreates the page.
+    const delRes = await fetch(`${baseUrl}/api/page?path=${encPath}`, {
+      method: "DELETE",
+      headers: authHeaders,
+    });
+    expect(delRes.status).toBe(200);
+    expect((await getPage()).status).toBe(404);
+    const histAfterDelete = await getHistory();
+    expect(histAfterDelete.versions.length).toBeGreaterThanOrEqual(2);
+
+    const newest = histAfterDelete.versions[0];
+    const restoreDeleted = await fetch(`${baseUrl}/api/page/restore`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ path: pagePath, versionId: newest.id, baseSha256: "" }),
+    });
+    expect(restoreDeleted.status).toBe(200);
+    const recreated = await getPage();
+    expect(recreated.status).toBe(200);
+    expect(recreated.body.sha256).toBe(newest.sha256);
+  });
 });
