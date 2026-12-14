@@ -87,12 +87,18 @@ private:
     QTextCharFormat m_markerFormat;
     QTextCharFormat m_hiddenMarkerFormat;
     QTextCharFormat m_headingFormat;
+    QTextCharFormat m_heading1Format;
+    QTextCharFormat m_heading2Format;
+    QTextCharFormat m_heading3Format;
     QTextCharFormat m_boldFormat;
     QTextCharFormat m_italicFormat;
     QTextCharFormat m_codeFormat;
     QTextCharFormat m_fenceFormat;
     QTextCharFormat m_quoteFormat;
     QTextCharFormat m_linkFormat;
+    QTextCharFormat m_tagFormat;
+    QTextCharFormat m_wikilinkFormat;
+    QTextCharFormat m_completedTaskFormat;
     QString m_searchQuery;
     SearchPattern m_searchPattern;
     int m_currentMatchStart = -1;

@@ -108,6 +108,7 @@
   "Save": "Save",
   "Save As": "Save As",
   "Save changes to %1 first?": "Save changes to %1 first?",
+  "Save or discard your changes before switching files.": "Save or discard your changes before switching files.",
   "Save File": "Save File",
   "Saved %1": "Saved %1",
   "Scan from Notesmax Android, or enter a server address and 6-character code below (valid 5 min).": "Scan from Notesmax Android, or enter a server address and 6-character code below (valid 5 min).",
@@ -136,5 +137,19 @@
   "Unsaved changes": "Unsaved changes",
   "Untitled": "Untitled",
   "VAULT FOLDER": "VAULT FOLDER",
-  "Notesmax": "Notesmax"
+  "Notesmax": "Notesmax",
+  "Tab / →": "Tab / →",
+  "Tab / Ctrl+→": "Tab / Ctrl+→",
+  "Toggle task": "Toggle task",
+  "Undo AI Suggestion": "Undo AI Suggestion",
+  "Next / Previous Tab": "Next / Previous Tab",
+  "Close Tab": "Close Tab",
+  "Back / Forward": "Back / Forward",
+  "RECENT": "RECENT",
+  "TAGS": "TAGS",
+  "BACKLINKS": "BACKLINKS",
+  "OUTGOING LINKS": "OUTGOING LINKS",
+  "OUTLINE": "OUTLINE",
+  "REASONING EFFORT": "REASONING EFFORT",
+  "AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works.": "AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works."
 }

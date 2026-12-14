@@ -25,6 +25,13 @@ class ClipboardSyncManager(
     /**
      * Reads current Android clipboard (plain text OR image URI) and pushes to PC if changed.
      * Safe to call whenever the app or floating overlay has focus.
+     *
+     * Background reads are best-effort only: Android restricts clipboard
+     * access to the focused/IME app (and some OEMs return null/empty or a
+     * stale clip to background services), so a `false` return can mean
+     * "not readable right now" rather than "clipboard empty/unchanged".
+     * Callers must treat false as retryable, not as proof there is nothing
+     * to push (BackgroundSyncService keeps such pushes pending and retries).
      */
     suspend fun pushLocalClipboard(activeBaseUrl: String): Boolean = withContext(Dispatchers.IO) {
         if (!prefs.isPaired || !prefs.clipboardSyncEnabled) return@withContext false

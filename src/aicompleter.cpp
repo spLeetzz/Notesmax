@@ -26,6 +26,9 @@ constexpr int minContextTokens = 50;
 constexpr int maxContextTokens = 4000;
 constexpr int maxSuggestionChars = 240;
 constexpr int minNonWhitespacePrefixChars = 2;
+constexpr int latencyLimitMs = 1500;
+constexpr int negativeCachePrefixChars = 200;
+constexpr int negativeCacheSuffixChars = 8000;
 
 const QString enabledSetting = QStringLiteral("ai/enabled");
 const QString mouseFlickSetting = QStringLiteral("ai/mouseFlickAccept");
@@ -34,6 +37,7 @@ const QString baseUrlSetting = QStringLiteral("ai/baseUrl");
 const QString apiKeySetting = QStringLiteral("ai/apiKey");
 const QString modelSetting = QStringLiteral("ai/model");
 const QString reasoningCacheSetting = QStringLiteral("ai/modelReasoningEfforts");
+const QString reasoningModeSetting = QStringLiteral("ai/reasoningMode");
 const QString defaultBaseUrl = QStringLiteral("https://api.openai.com/v1");
 
 QString systemPrompt() {
@@ -74,6 +78,30 @@ bool isSentenceTerminator(QChar ch) {
         || ch == QChar(0x3002) || ch == QChar(0xFF01) || ch == QChar(0xFF1F);
 }
 
+QString normalizeReasoningMode(const QString &mode) {
+    const QString clean = mode.trimmed().toLower();
+    if (clean == QStringLiteral("none") || clean == QStringLiteral("minimal")
+            || clean == QStringLiteral("low") || clean == QStringLiteral("medium")
+            || clean == QStringLiteral("high"))
+        return clean;
+    return QStringLiteral("auto");
+}
+
+bool isNonChatModelId(const QString &id) {
+    const QString lower = id.toLower();
+    static const QStringList tokens = {
+        QStringLiteral("embedding"), QStringLiteral("tts"), QStringLiteral("whisper"),
+        QStringLiteral("moderation"), QStringLiteral("image"), QStringLiteral("dall-e"),
+        QStringLiteral("stable-diffusion"), QStringLiteral("realtime"), QStringLiteral("audio"),
+        QStringLiteral("translate"),
+    };
+    for (const QString &token : tokens) {
+        if (lower.contains(token))
+            return true;
+    }
+    return false;
+}
+
 QString stripReasoningTags(const QString &input) {
     static const QRegularExpression thinkBlock(
         QStringLiteral("<think>[\\s\\S]*?</think>"),
@@ -81,9 +109,26 @@ QString stripReasoningTags(const QString &input) {
     QString out = input;
     out.remove(thinkBlock);
     const int unclosed = out.indexOf(QStringLiteral("<think>"), 0, Qt::CaseInsensitive);
-    if (unclosed >= 0)
-        out = out.left(unclosed);
-    return out;
+    if (unclosed < 0)
+        return out;
+    const QString before = out.left(unclosed);
+    QString afterTag = out.mid(unclosed + 7);
+    afterTag.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    afterTag.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    static const QRegularExpression blankLine(QStringLiteral("\n[ \t]*\n"));
+    QRegularExpressionMatch lastMatch;
+    bool found = false;
+    auto it = blankLine.globalMatch(afterTag);
+    while (it.hasNext()) {
+        lastMatch = it.next();
+        found = true;
+    }
+    if (!found)
+        return before;
+    const QString tail = afterTag.mid(lastMatch.capturedEnd());
+    if (tail.trimmed().isEmpty())
+        return before;
+    return before + tail;
 }
 
 QString extractApiErrorMessage(const QByteArray &body, const QString &fallback) {
@@ -174,6 +219,8 @@ void AiCompleter::setEnabled(bool enabled) {
     saveSettings();
     if (!active())
         dismiss();
+    clearLatencyLatch();
+    clearNegativeCache();
     emit settingsChanged();
 }
 
@@ -182,6 +229,7 @@ void AiCompleter::setMouseFlickAccept(bool enabled) {
         return;
     m_mouseFlickAccept = enabled;
     saveSettings();
+    clearLatencyLatch();
     emit settingsChanged();
 }
 
@@ -191,10 +239,29 @@ void AiCompleter::setContextTokens(int tokens) {
         return;
     m_contextTokens = bounded;
     saveSettings();
+    clearLatencyLatch();
+    clearNegativeCache();
     emit settingsChanged();
 }
 
+void AiCompleter::setReasoningMode(const QString &mode) {
+    const QString normalized = normalizeReasoningMode(mode);
+    if (m_reasoningMode == normalized)
+        return;
+    m_reasoningMode = normalized;
+    saveSettings();
+    clearLatencyLatch();
+    clearNegativeCache();
+    emit settingsChanged();
+    emit availableModelsChanged();
+}
+
 QString AiCompleter::activeReasoningEffort() const {
+    if (m_reasoningMode == QStringLiteral("none"))
+        return {};
+    if (m_reasoningMode == QStringLiteral("minimal") || m_reasoningMode == QStringLiteral("low")
+            || m_reasoningMode == QStringLiteral("medium") || m_reasoningMode == QStringLiteral("high"))
+        return m_reasoningMode;
     return m_modelReasoningEfforts.value(m_model.trimmed());
 }
 
@@ -215,6 +282,8 @@ void AiCompleter::configure(bool enabled, const QString &baseUrl,
 
     saveSettings();
     dismiss();
+    clearLatencyLatch();
+    clearNegativeCache();
     setLastError(QString());
     if (configured()) {
         if (!m_modelsRefreshTimer.isActive())
@@ -239,6 +308,8 @@ void AiCompleter::loadSettings() {
     m_baseUrl = savedUrl.isEmpty() ? defaultBaseUrl : savedUrl;
     m_apiKey = settings.value(apiKeySetting).toString().trimmed();
     m_model = settings.value(modelSetting).toString().trimmed();
+    m_reasoningMode = normalizeReasoningMode(
+        settings.value(reasoningModeSetting, QStringLiteral("auto")).toString());
 
     m_modelReasoningEfforts.clear();
     const QJsonObject effortObj = QJsonDocument::fromJson(
@@ -257,6 +328,7 @@ void AiCompleter::saveSettings() {
     settings.setValue(baseUrlSetting, m_baseUrl);
     settings.setValue(apiKeySetting, m_apiKey);
     settings.setValue(modelSetting, m_model);
+    settings.setValue(reasoningModeSetting, m_reasoningMode);
 
     QJsonObject effortObj;
     for (auto it = m_modelReasoningEfforts.constBegin(); it != m_modelReasoningEfforts.constEnd(); ++it)
@@ -414,7 +486,7 @@ QStringList AiCompleter::parseModelsResponse(const QByteArray &body, QString *er
             if (!id.isEmpty())
                 effort = extractModelReasoningEffort(item);
         }
-        if (id.isEmpty() || seen.contains(id))
+        if (id.isEmpty() || seen.contains(id) || isNonChatModelId(id))
             continue;
         seen.insert(id);
         models.append(id);
@@ -493,14 +565,10 @@ QString AiCompleter::sanitizeSuggestion(const QString &raw, const QString &prefi
     // Strip accidental <CURSOR> tag echo.
     out.remove(QStringLiteral("<CURSOR>"));
 
-    // Strip stray leading newlines when the cursor is already on a fresh line;
-    // otherwise reject leading newlines and truncate any multi-line tail at the first newline.
-    if (prefix.endsWith(QLatin1Char('\n'))) {
-        while (out.startsWith(QLatin1Char('\n')))
-            out.remove(0, 1);
-    }
-    if (out.startsWith(QLatin1Char('\n')))
-        return {};
+    // Strip leading newlines and continue with the rest of the suggestion.
+    // Truncate any multi-line tail at the first remaining newline below.
+    while (out.startsWith(QLatin1Char('\n')))
+        out.remove(0, 1);
     const int newlineIdx = out.indexOf(QLatin1Char('\n'));
     if (newlineIdx >= 0)
         out = out.left(newlineIdx);
@@ -823,10 +891,15 @@ void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey, boo
     });
 }
 
-bool AiCompleter::canTriggerAt(const QString &text, int cursorPosition, bool hasSelection) const {
+bool AiCompleter::canTriggerAt(const QString &text, int cursorPosition, bool hasSelection,
+                               bool manual) const {
     if (!active() || hasSelection)
         return false;
     if (cursorPosition < 0 || cursorPosition > text.size())
+        return false;
+    if (!manual && m_autoLatencyLimited)
+        return false;
+    if (!manual && isNegativeCached(text, cursorPosition))
         return false;
 
     // Require a small amount of context before the cursor.
@@ -840,9 +913,13 @@ bool AiCompleter::canTriggerAt(const QString &text, int cursorPosition, bool has
     if (nonSpace < minNonWhitespacePrefixChars)
         return false;
 
-    // Don't suggest when editing in the middle of an existing word.
-    if (cursorPosition < text.size() && isWordChar(text.at(cursorPosition)))
-        return false;
+    // Don't suggest when editing in the middle of an existing word, except
+    // inside an open wikilink where a later completion can hook in.
+    if (cursorPosition < text.size() && isWordChar(text.at(cursorPosition))) {
+        static const QRegularExpression openWikilink(QStringLiteral("\\[\\[[^\\]]*$"));
+        if (!openWikilink.match(text.left(cursorPosition)).hasMatch())
+            return false;
+    }
 
     return true;
 }
@@ -851,6 +928,8 @@ void AiCompleter::onDocumentEdited(const QString &text, int cursorPosition,
                                    bool hasSelection, bool hasFocus) {
     if (m_consumingAcceptedChunk)
         return;
+
+    refreshNegativeCache(text, cursorPosition);
 
     // Fast path: if the user typed characters that match the start of the active
     // ghost suggestion, consume that prefix immediately with zero flicker and no API call.
@@ -937,18 +1016,34 @@ void AiCompleter::triggerNow(const QString &text, int cursorPosition, bool hasSe
     m_lastDocumentText = text;
     m_lastCursorPosition = cursorPosition;
 
-    if (!canTriggerAt(text, cursorPosition, hasSelection))
+    if (!canTriggerAt(text, cursorPosition, hasSelection, true))
         return;
 
     m_pendingText = text;
     m_pendingCursor = cursorPosition;
-    sendPendingCompletion();
+    sendPendingCompletion(true, true);
 }
 
 void AiCompleter::dismiss() {
+    const bool hasSuggestion = !m_suggestion.isEmpty() && m_suggestionAnchor >= 0;
+    const bool hasPending = m_loading || m_completionReply || m_debounceTimer.isActive();
+    QString cacheText;
+    int cacheAnchor = -1;
+    if (hasSuggestion) {
+        cacheText = m_lastDocumentText;
+        cacheAnchor = m_suggestionAnchor;
+    } else if (hasPending && m_pendingCursor >= 0) {
+        cacheText = m_pendingText;
+        cacheAnchor = m_pendingCursor;
+    } else if (m_lastCursorPosition >= 0) {
+        cacheText = m_lastDocumentText;
+        cacheAnchor = m_lastCursorPosition;
+    }
     m_debounceTimer.stop();
     abortCompletionRequest();
     clearSuggestion();
+    if (cacheAnchor >= 0)
+        rememberNegativeCache(cacheText, cacheAnchor);
 }
 
 QString AiCompleter::takeFullSuggestion() {
@@ -989,6 +1084,7 @@ void AiCompleter::finishAccept(const QString &text, int cursorPosition,
     m_consumingAcceptedChunk = false;
     m_lastDocumentText = text;
     m_lastCursorPosition = cursorPosition;
+    refreshNegativeCache(text, cursorPosition);
     if (!m_suggestion.isEmpty()) {
         setSuggestion(m_suggestion, cursorPosition);
         return;
@@ -1000,8 +1096,9 @@ void AiCompleter::finishAccept(const QString &text, int cursorPosition,
     }
 }
 
-void AiCompleter::sendPendingCompletion(bool allowRetry) {
-    if (!canTriggerAt(m_pendingText, m_pendingCursor, false))
+void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitReasoningEffort,
+                                        bool isRetry) {
+    if (!canTriggerAt(m_pendingText, m_pendingCursor, false, manual || isRetry))
         return;
 
     abortCompletionRequest();
@@ -1014,6 +1111,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     const QString prefix = m_pendingText.left(m_pendingCursor);
     const QString suffix = m_pendingText.mid(m_pendingCursor);
     const int anchor = m_pendingCursor;
+    const qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
     const quint64 generation = ++m_requestGeneration;
 
     QJsonArray messages;
@@ -1031,7 +1129,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
         {QStringLiteral("messages"), messages},
         {QStringLiteral("stream"), false},
     };
-    const QString effort = activeReasoningEffort();
+    const QString effort = omitReasoningEffort ? QString() : activeReasoningEffort();
     if (!effort.isEmpty())
         payload.insert(QStringLiteral("reasoning_effort"), effort);
 
@@ -1048,7 +1146,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
     m_completionReply = reply;
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, generation, anchor, prefix, suffix, allowRetry]() {
+            [this, reply, generation, anchor, prefix, suffix, allowRetry, manual, startedMs]() {
         const bool isCurrent = (m_completionReply == reply && generation == m_requestGeneration);
         if (m_completionReply == reply)
             m_completionReply = nullptr;
@@ -1067,34 +1165,113 @@ void AiCompleter::sendPendingCompletion(bool allowRetry) {
         if (netErr == QNetworkReply::OperationCanceledError)
             return;
 
+        const qint64 elapsedMs = qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs);
+        const QString requestText = prefix + suffix;
+
         if (netErr != QNetworkReply::NoError) {
+            recordLatency(elapsedMs, manual, false);
             const QString fallback = httpStatus > 0
                 ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
                 : errStr;
             setLastError(extractApiErrorMessage(body, fallback));
+            rememberNegativeCache(requestText, anchor);
             return;
         }
 
         // Verify caret hasn't moved since this request was dispatched.
-        if (m_lastCursorPosition != anchor || m_lastDocumentText.left(anchor) != prefix)
+        if (m_lastCursorPosition != anchor || m_lastDocumentText.left(anchor) != prefix) {
+            recordLatency(elapsedMs, manual, false);
             return;
+        }
 
         QString parseErr;
         const QString rawText = extractCompletionText(body, &parseErr);
         if (!parseErr.isEmpty()) {
+            recordLatency(elapsedMs, manual, false);
             setLastError(parseErr);
+            rememberNegativeCache(requestText, anchor);
             return;
         }
 
         setLastError(QString());
         const QString cleaned = sanitizeSuggestion(rawText, prefix, suffix);
         if (!cleaned.isEmpty()) {
+            recordLatency(elapsedMs, manual, true);
+            clearMatchingNegativeCache(requestText, anchor);
             setSuggestion(cleaned, anchor);
-        } else if (allowRetry && rawText.trimmed().isEmpty()) {
-            // Rare empty reply from a reasoning model — retry once cleanly.
-            sendPendingCompletion(false);
+        } else if (allowRetry) {
+            // Cleaned reply is empty. Retry once, differently: drop reasoning_effort.
+            recordLatency(elapsedMs, manual, false);
+            sendPendingCompletion(false, manual, true, true);
+        } else {
+            recordLatency(elapsedMs, manual, false);
+            rememberNegativeCache(requestText, anchor);
         }
     });
+}
+
+void AiCompleter::recordLatency(qint64 elapsedMs, bool manual, bool success) {
+    const qint64 elapsed = qMax<qint64>(0, elapsedMs);
+    bool changed = (m_lastLatencyMs != elapsed);
+    m_lastLatencyMs = elapsed;
+    if (elapsed > latencyLimitMs && !m_autoLatencyLimited) {
+        m_autoLatencyLimited = true;
+        changed = true;
+    } else if (manual && success && elapsed < latencyLimitMs && m_autoLatencyLimited) {
+        m_autoLatencyLimited = false;
+        changed = true;
+    }
+    if (changed)
+        emit latencyChanged();
+}
+
+void AiCompleter::clearLatencyLatch() {
+    if (!m_autoLatencyLimited)
+        return;
+    m_autoLatencyLimited = false;
+    emit latencyChanged();
+}
+
+void AiCompleter::rememberNegativeCache(const QString &text, int anchor) {
+    if (anchor <= 0 || anchor > text.size())
+        return;
+    m_negativePrefixTail = text.left(anchor).right(negativeCachePrefixChars);
+    m_negativeAnchor = anchor;
+    m_negativeSuffixAtAnchor = text.mid(anchor).left(negativeCacheSuffixChars);
+}
+
+void AiCompleter::clearNegativeCache() {
+    m_negativeAnchor = -1;
+    m_negativePrefixTail.clear();
+    m_negativeSuffixAtAnchor.clear();
+}
+
+bool AiCompleter::isNegativeCached(const QString &text, int cursorPosition) const {
+    if (m_negativeAnchor < 0 || cursorPosition != m_negativeAnchor)
+        return false;
+    if (text.size() < m_negativeAnchor)
+        return false;
+    if (text.left(m_negativeAnchor).right(negativeCachePrefixChars) != m_negativePrefixTail)
+        return false;
+    return text.mid(m_negativeAnchor).left(negativeCacheSuffixChars) == m_negativeSuffixAtAnchor;
+}
+
+void AiCompleter::clearMatchingNegativeCache(const QString &text, int anchor) {
+    if (isNegativeCached(text, anchor))
+        clearNegativeCache();
+}
+
+void AiCompleter::refreshNegativeCache(const QString &text, int cursorPosition) {
+    Q_UNUSED(cursorPosition);
+    if (m_negativeAnchor < 0)
+        return;
+    if (text.size() < m_negativeAnchor) {
+        clearNegativeCache();
+        return;
+    }
+    if (text.left(m_negativeAnchor).right(negativeCachePrefixChars) != m_negativePrefixTail
+            || text.mid(m_negativeAnchor).left(negativeCacheSuffixChars) != m_negativeSuffixAtAnchor)
+        clearNegativeCache();
 }
 
 void AiCompleter::setSuggestion(const QString &text, int anchor) {

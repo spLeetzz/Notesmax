@@ -57,6 +57,9 @@ constexpr qreal textZoomSteps[] = {0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.
 constexpr int textZoomStepCount = int(std::size(textZoomSteps));
 
 const QString editorFontSetting = QStringLiteral("editor/font");
+const QString openTabsSetting = QStringLiteral("editor/openTabs");
+const QString activeTabIndexSetting = QStringLiteral("editor/activeTabIndex");
+constexpr int maxHistoryEntries = 100;
 const QString themeIdSetting = QStringLiteral("appearance/theme");
 const QString themeWallpaperSetting = QStringLiteral("appearance/wallpaper");
 
@@ -239,6 +242,11 @@ Backend::Backend(QObject *parent)
     m_editorFont = !savedFont.isEmpty() && QFontDatabase::hasFamily(savedFont)
         ? savedFont
         : defaultEditorFont();
+
+    // Tabs from the last session are listed, not reopened: no document is
+    // attached yet, and restoring a draft on attach may set the file instead.
+    // The interface activates the saved tab once the editor is ready.
+    loadTabs();
 
     const QString stateDirectory = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(stateDirectory);
@@ -530,6 +538,11 @@ void Backend::discardRecovery() {
     // that follows fails and leaves them in the editor. Opening a file or an
     // explicit save lifts this.
     suspendAutoSave();
+    // The dialog's Discard choice is followed by the open it was for, which
+    // replaces this document outright. Arm one switch so that open (and a
+    // tab or history activation standing in for it) is allowed to do so;
+    // any further edit before the switch revokes the arm.
+    m_discardArmedForSwitch = true;
 }
 
 // A file named on the command line need not exist yet: `notesmax new.md`
@@ -561,6 +574,281 @@ void Backend::openOrStartFile(const QUrl &requestedUrl) {
     watchCurrentFile();
     setModified(false);
     setStatus(tr("New file %1").arg(fileName()));
+}
+
+QUrl Backend::normalizedLocalFileUrl(const QUrl &url) {
+    if (!url.isLocalFile())
+        return url;
+    const QFileInfo info(url.toLocalFile());
+    return QUrl::fromLocalFile(QDir::cleanPath(info.absoluteFilePath()));
+}
+
+void Backend::loadTabs() {
+    QSettings settings;
+    const QStringList saved = settings.value(openTabsSetting).toStringList();
+    for (const QString &entry : saved) {
+        const QUrl url = normalizedLocalFileUrl(QUrl(entry));
+        if (url.isLocalFile() && tabIndexForUrl(url) < 0)
+            m_openTabs.append(url);
+    }
+    if (m_openTabs.isEmpty()) {
+        m_activeTabIndex = -1;
+        return;
+    }
+    bool ok = false;
+    const int savedIndex = settings.value(activeTabIndexSetting, 0).toInt(&ok);
+    m_activeTabIndex = qBound(0, ok ? savedIndex : 0, m_openTabs.size() - 1);
+}
+
+void Backend::persistTabs() const {
+    QStringList urls;
+    for (const QUrl &url : m_openTabs)
+        urls.append(url.toString());
+    QSettings settings;
+    settings.setValue(openTabsSetting, urls);
+    settings.setValue(activeTabIndexSetting, m_activeTabIndex);
+}
+
+int Backend::tabIndexForUrl(const QUrl &url) const {
+    if (!url.isLocalFile())
+        return -1;
+    const QString wanted = normalizedLocalFileUrl(url).toLocalFile();
+    for (int i = 0; i < m_openTabs.size(); ++i) {
+        if (normalizedLocalFileUrl(m_openTabs.at(i)).toLocalFile() == wanted)
+            return i;
+    }
+    return -1;
+}
+
+// A local file that becomes current joins the tab list (or reactivates its
+// tab), whichever existing flow opened it: the file picker, the sidebar and
+// a command-line file all land here through setFileUrl. Untitled documents
+// have no tab and leave the list alone.
+void Backend::syncTabWithCurrentFile(const QUrl &url) {
+    if (!url.isLocalFile())
+        return;
+    const QUrl normalized = normalizedLocalFileUrl(url);
+    const int index = tabIndexForUrl(normalized);
+    if (index >= 0) {
+        if (index != m_activeTabIndex) {
+            m_activeTabIndex = index;
+            persistTabs();
+            emit tabsChanged();
+        }
+        return;
+    }
+    m_openTabs.append(normalized);
+    m_activeTabIndex = m_openTabs.size() - 1;
+    persistTabs();
+    emit tabsChanged();
+}
+
+static QString tabTitleForFileName(const QString &fileName) {
+    return fileName.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
+        ? fileName.left(fileName.size() - 3)
+        : fileName;
+}
+
+QVariantList Backend::openTabs() const {
+    QVariantList tabs;
+    const QString vaultDir = m_vault ? m_vault->vaultDir() : QString();
+    for (const QUrl &url : m_openTabs) {
+        const QString localPath = url.toLocalFile();
+        const QFileInfo info(localPath);
+        QString path = localPath;
+        if (!vaultDir.isEmpty()) {
+            const QString relative = QDir(vaultDir).relativeFilePath(localPath);
+            if (!relative.startsWith(QStringLiteral("..")))
+                path = relative;
+        }
+        tabs.append(QVariantMap{
+            {QStringLiteral("url"), url.toString()},
+            {QStringLiteral("fileUrl"), url.toString()},
+            {QStringLiteral("path"), path},
+            {QStringLiteral("title"), tabTitleForFileName(info.fileName())},
+            {QStringLiteral("name"), info.fileName()},
+        });
+    }
+    return tabs;
+}
+
+// Whether the document may be replaced by a tab or history switch. This is
+// the guard openOrStartFile applies to a recovered draft, widened only where
+// the app already promises not to lose text: a discard the writer just chose
+// (discardRecovery) replaces the document, and a document auto-save would
+// happily write is saved first. Anything else (an untitled draft, a suspended
+// auto-save) refuses and says why, so switching never silently drops text.
+bool Backend::canSwitchAwayFromCurrentDocument() {
+    if (!m_modified) {
+        m_discardArmedForSwitch = false;
+        return true;
+    }
+    if (m_discardArmedForSwitch) {
+        m_discardArmedForSwitch = false;
+        return true;
+    }
+    if (m_fileUrl.isLocalFile() && m_hasKnownFileContents && !m_autoSaveSuspended
+            && !m_autoSaveHeld && diskMatchesKnownContents()) {
+        saveTo(m_fileUrl);
+        return !m_modified;
+    }
+    setStatus(tr("Save or discard your changes before switching files."));
+    return false;
+}
+
+void Backend::openInTab(const QUrl &url) {
+    if (!url.isLocalFile()) {
+        setStatus(tr("Only local files can be opened."));
+        return;
+    }
+    const QUrl normalized = normalizedLocalFileUrl(url);
+    const int index = tabIndexForUrl(normalized);
+    if (index >= 0) {
+        activateTab(index);
+        return;
+    }
+    if (m_fileUrl.isLocalFile() && normalizedLocalFileUrl(m_fileUrl) == normalized) {
+        syncTabWithCurrentFile(normalized);
+        return;
+    }
+    if (!canSwitchAwayFromCurrentDocument())
+        return;
+    // setFileUrl adds the tab only when the open succeeds, so a file that
+    // cannot be opened leaves no orphan tab behind.
+    open(normalized);
+}
+
+void Backend::activateTab(int index) {
+    if (index < 0 || index >= m_openTabs.size())
+        return;
+    const QUrl url = m_openTabs.at(index);
+    if (m_fileUrl.isLocalFile() && normalizedLocalFileUrl(m_fileUrl) == normalizedLocalFileUrl(url)) {
+        if (index != m_activeTabIndex) {
+            m_activeTabIndex = index;
+            persistTabs();
+            emit tabsChanged();
+        }
+        return;
+    }
+    if (!canSwitchAwayFromCurrentDocument())
+        return;
+    open(url);
+}
+
+void Backend::closeTab(int index) {
+    if (index < 0 || index >= m_openTabs.size())
+        return;
+    const QUrl closing = m_openTabs.at(index);
+    const bool isCurrent = m_fileUrl.isLocalFile()
+        && normalizedLocalFileUrl(m_fileUrl) == normalizedLocalFileUrl(closing);
+
+    const auto removeTab = [this](int at) {
+        m_openTabs.removeAt(at);
+        if (at < m_activeTabIndex) {
+            m_activeTabIndex -= 1;
+        } else if (at == m_activeTabIndex) {
+            m_activeTabIndex = qMin(at, m_openTabs.size() - 1);
+        }
+        persistTabs();
+        emit tabsChanged();
+    };
+
+    // Closing a background tab never touches the document, edited or not.
+    if (!isCurrent) {
+        removeTab(index);
+        return;
+    }
+
+    if (!canSwitchAwayFromCurrentDocument())
+        return;
+
+    // Switch before removing, so a neighbour that fails to open leaves both
+    // the document and the tab list as they were.
+    int neighbour = -1;
+    if (index + 1 < m_openTabs.size())
+        neighbour = index + 1;
+    else if (index > 0)
+        neighbour = index - 1;
+    if (neighbour >= 0) {
+        const QUrl neighbourUrl = m_openTabs.at(neighbour);
+        open(neighbourUrl);
+        if (m_fileUrl != neighbourUrl)
+            return;
+        removeTab(index);
+        return;
+    }
+
+    // The last tab: the same blank untitled document openOrStartFile starts
+    // for a not-yet-written command-line file.
+    loadDocumentText(QString());
+    clearRecovery();
+    clearKnownFileContents();
+    setFileUrl(QUrl());
+    watchCurrentFile();
+    setModified(false);
+    setStatus(tr("New file %1").arg(fileName()));
+    removeTab(index);
+}
+
+void Backend::activateNextTab() {
+    if (m_openTabs.isEmpty())
+        return;
+    const int next = m_activeTabIndex < 0 ? 0 : (m_activeTabIndex + 1) % m_openTabs.size();
+    activateTab(next);
+}
+
+void Backend::activatePreviousTab() {
+    if (m_openTabs.isEmpty())
+        return;
+    const int next = m_activeTabIndex < 0 ? m_openTabs.size() - 1
+        : (m_activeTabIndex + m_openTabs.size() - 1) % m_openTabs.size();
+    activateTab(next);
+}
+
+// One history step through the ordinary open path. The stacks move only after
+// the target is actually current, so a file deleted since it was visited
+// keeps the history intact and a failed step changes nothing.
+void Backend::navigateHistory(bool backward) {
+    QList<QUrl> &from = backward ? m_backStack : m_forwardStack;
+    const bool couldGoBack = canGoBack();
+    const bool couldGoForward = canGoForward();
+    while (!from.isEmpty() && from.last() == m_fileUrl)
+        from.removeLast();
+    if (from.isEmpty()) {
+        if (canGoBack() != couldGoBack || canGoForward() != couldGoForward)
+            emit historyChanged();
+        return;
+    }
+    if (!canSwitchAwayFromCurrentDocument())
+        return;
+
+    const QUrl target = from.last();
+    const QUrl current = m_fileUrl;
+    m_historyNavigating = true;
+    open(target);
+    m_historyNavigating = false;
+    if (m_fileUrl != target)
+        return;
+
+    from.removeLast();
+    QList<QUrl> &to = backward ? m_forwardStack : m_backStack;
+    if (current.isValid() && !current.isEmpty() && current != target) {
+        if (to.isEmpty() || to.last() != current) {
+            to.append(current);
+            while (to.size() > maxHistoryEntries)
+                to.removeFirst();
+        }
+    }
+    if (canGoBack() != couldGoBack || canGoForward() != couldGoForward)
+        emit historyChanged();
+}
+
+void Backend::goBack() {
+    navigateHistory(true);
+}
+
+void Backend::goForward() {
+    navigateHistory(false);
 }
 
 void Backend::reloadFromDisk() {
@@ -690,6 +978,9 @@ bool Backend::editorTextChanged() {
     if (text == m_lastDocumentText)
         return false;
     m_lastDocumentText = text;
+    // Editing again means the next switch is a new decision, not the
+    // discard the writer already chose.
+    m_discardArmedForSwitch = false;
 
     reapplyTypographyToChange();
 
@@ -1028,8 +1319,29 @@ void Backend::setFileUrl(const QUrl &url) {
     if (m_fileUrl == url)
         return;
 
+    const QUrl previous = m_fileUrl;
+    const bool couldGoBack = canGoBack();
+    const bool couldGoForward = canGoForward();
     m_fileUrl = url;
     emit fileUrlChanged();
+    m_discardArmedForSwitch = false;
+
+    // Every existing flow that changes the file (open, a new command-line
+    // file, save-as, a restored draft) funnels through here, so history and
+    // tabs stay in step without each flow knowing about them. A goBack or
+    // goForward load sets m_historyNavigating and manages the stacks itself.
+    if (!m_historyNavigating && previous.isValid() && !previous.isEmpty()) {
+        if (m_backStack.isEmpty() || m_backStack.last() != previous) {
+            m_backStack.append(previous);
+            while (m_backStack.size() > maxHistoryEntries)
+                m_backStack.removeFirst();
+        }
+        m_forwardStack.clear();
+    }
+    if (canGoBack() != couldGoBack || canGoForward() != couldGoForward)
+        emit historyChanged();
+
+    syncTabWithCurrentFile(url);
 }
 
 void Backend::setModified(bool modified) {

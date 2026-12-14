@@ -24,6 +24,9 @@ class AiCompleter : public QObject {
     Q_PROPERTY(QString apiKey READ apiKey NOTIFY settingsChanged)
     Q_PROPERTY(QString model READ model NOTIFY settingsChanged)
     Q_PROPERTY(QString activeReasoningEffort READ activeReasoningEffort NOTIFY availableModelsChanged)
+    Q_PROPERTY(QString reasoningMode READ reasoningMode WRITE setReasoningMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool autoLatencyLimited READ autoLatencyLimited NOTIFY latencyChanged)
+    Q_PROPERTY(qint64 lastLatencyMs READ lastLatencyMs NOTIFY latencyChanged)
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
     Q_PROPERTY(bool fetchingModels READ fetchingModels NOTIFY fetchingModelsChanged)
     Q_PROPERTY(QString fetchError READ fetchError NOTIFY fetchStatusChanged)
@@ -51,6 +54,10 @@ public:
     QString apiKey() const { return m_apiKey; }
     QString model() const { return m_model; }
     QString activeReasoningEffort() const;
+    QString reasoningMode() const { return m_reasoningMode; }
+    void setReasoningMode(const QString &mode);
+    bool autoLatencyLimited() const { return m_autoLatencyLimited; }
+    qint64 lastLatencyMs() const { return m_lastLatencyMs; }
     QStringList availableModels() const { return m_availableModels; }
     bool fetchingModels() const { return m_fetchingModels; }
     QString fetchError() const { return m_fetchError; }
@@ -100,6 +107,7 @@ signals:
     void loadingChanged();
     void suggestionChanged();
     void lastErrorChanged();
+    void latencyChanged();
 
 private:
     void loadSettings();
@@ -110,8 +118,17 @@ private:
     void setLastError(const QString &error);
     void abortCompletionRequest();
     void abortModelsRequest();
-    void sendPendingCompletion(bool allowRetry = true);
-    bool canTriggerAt(const QString &text, int cursorPosition, bool hasSelection) const;
+    void sendPendingCompletion(bool allowRetry = true, bool manual = false,
+                               bool omitReasoningEffort = false, bool isRetry = false);
+    bool canTriggerAt(const QString &text, int cursorPosition, bool hasSelection,
+                      bool manual = false) const;
+    void recordLatency(qint64 elapsedMs, bool manual, bool success);
+    void clearLatencyLatch();
+    void rememberNegativeCache(const QString &text, int anchor);
+    void clearNegativeCache();
+    void clearMatchingNegativeCache(const QString &text, int anchor);
+    void refreshNegativeCache(const QString &text, int cursorPosition);
+    bool isNegativeCached(const QString &text, int cursorPosition) const;
 
     QNetworkAccessManager m_network;
     QPointer<QNetworkReply> m_completionReply;
@@ -127,6 +144,12 @@ private:
     QString m_model;
     QStringList m_availableModels;
     QHash<QString, QString> m_modelReasoningEfforts;
+    QString m_reasoningMode = QStringLiteral("auto");
+    bool m_autoLatencyLimited = false;
+    qint64 m_lastLatencyMs = 0;
+    QString m_negativePrefixTail;
+    int m_negativeAnchor = -1;
+    QString m_negativeSuffixAtAnchor;
     qint64 m_lastModelsFetchMs = 0;
     bool m_fetchingModels = false;
     QString m_fetchError;

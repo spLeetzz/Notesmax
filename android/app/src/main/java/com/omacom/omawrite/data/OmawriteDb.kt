@@ -30,16 +30,20 @@ data class TypedVaultEntry(
     val appLabel: String,
     val screenTitle: String,
     val text: String,
-    val kind: String, // "DRAFT" or "DELETED"
+    val kind: String, // "DRAFT", "DELETED" or "CLEARED"
     val pinned: Boolean,
     val createdAtMs: Long,
     val updatedAtMs: Long,
 ) {
     val isDeleted: Boolean get() = kind == KIND_DELETED
 
+    /** Field cleared wholesale / message sent — stored, but not a deletion. */
+    val isCleared: Boolean get() = kind == KIND_CLEARED
+
     companion object {
         const val KIND_DRAFT = "DRAFT"
         const val KIND_DELETED = "DELETED"
+        const val KIND_CLEARED = "CLEARED"
     }
 }
 
@@ -271,7 +275,7 @@ class OmawriteDb private constructor(context: Context) :
             put("updated_at_ms", timestampMs)
         }
         val id = writableDatabase.insert("typed_vault", null, cv)
-        pruneOldVaultEntries()
+        pruneOldVaultEntries(timestampMs)
         return id
     }
 
@@ -288,6 +292,24 @@ class OmawriteDb private constructor(context: Context) :
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return -1L
 
+        // Dedupe: an identical draft already recorded for this app within the
+        // last 5 minutes (e.g. the same burst flushed twice via tick + focus)
+        // returns its existing id instead of inserting a duplicate row.
+        val dedupeId = readableDatabase.rawQuery(
+            """
+            SELECT id FROM typed_vault
+            WHERE kind = ? AND app_package = ? AND text = ? AND updated_at_ms >= ?
+            ORDER BY updated_at_ms DESC LIMIT 1
+            """.trimIndent(),
+            arrayOf(
+                TypedVaultEntry.KIND_DRAFT,
+                appPackage,
+                trimmed,
+                (timestampMs - 5 * 60 * 1000L).toString(),
+            )
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
+        if (dedupeId > 0) return dedupeId
+
         val cv = ContentValues().apply {
             put("session_key", sessionKey)
             put("app_package", appPackage)
@@ -300,7 +322,7 @@ class OmawriteDb private constructor(context: Context) :
             put("updated_at_ms", timestampMs)
         }
         val id = writableDatabase.insert("typed_vault", null, cv)
-        pruneOldVaultEntries()
+        pruneOldVaultEntries(timestampMs)
         return id
     }
 
@@ -328,7 +350,40 @@ class OmawriteDb private constructor(context: Context) :
             put("updated_at_ms", timestampMs)
         }
         val id = writableDatabase.insert("typed_vault", null, cv)
-        pruneOldVaultEntries()
+        pruneOldVaultEntries(timestampMs)
+        return id
+    }
+
+    /**
+     * Cleared/sent text: same insert shape as a deletion, but kind CLEARED so
+     * it is never conflated with backspace deletions (and never restorable).
+     * Keeps any text of >= 1 char (after trim); no dedupe, like deletions.
+     */
+    @Synchronized
+    fun insertClearedSnapshot(
+        sessionKey: String,
+        appPackage: String,
+        appLabel: String,
+        screenTitle: String,
+        clearedText: String,
+        timestampMs: Long,
+    ): Long {
+        val trimmed = clearedText.trim()
+        if (trimmed.isEmpty()) return -1L
+
+        val cv = ContentValues().apply {
+            put("session_key", sessionKey)
+            put("app_package", appPackage)
+            put("app_label", appLabel)
+            put("screen_title", screenTitle)
+            put("text", trimmed)
+            put("kind", TypedVaultEntry.KIND_CLEARED)
+            put("pinned", 0)
+            put("created_at_ms", timestampMs)
+            put("updated_at_ms", timestampMs)
+        }
+        val id = writableDatabase.insert("typed_vault", null, cv)
+        pruneOldVaultEntries(timestampMs)
         return id
     }
 
@@ -338,12 +393,17 @@ class OmawriteDb private constructor(context: Context) :
         kindFilter: String? = null,
         pinnedOnly: Boolean = false,
         limit: Int = 200,
+        kindIn: List<String>? = null,
     ): List<TypedVaultEntry> {
         val clauses = mutableListOf<String>()
         val args = mutableListOf<String>()
         if (!kindFilter.isNullOrBlank()) {
             clauses += "kind = ?"
             args += kindFilter
+        }
+        if (!kindIn.isNullOrEmpty()) {
+            clauses += "kind IN (${kindIn.joinToString(",") { "?" }})"
+            args += kindIn
         }
         if (pinnedOnly) {
             clauses += "pinned = 1"
@@ -403,16 +463,58 @@ class OmawriteDb private constructor(context: Context) :
         writableDatabase.delete("typed_vault", "pinned = 0", null)
     }
 
-    private fun pruneOldVaultEntries() {
-        // Keep up to 1500 unpinned entries on device so SQLite stays tiny & snappy.
-        writableDatabase.execSQL(
-            """
-            DELETE FROM typed_vault
-            WHERE pinned = 0 AND id NOT IN (
-                SELECT id FROM typed_vault WHERE pinned = 0 ORDER BY updated_at_ms DESC LIMIT 1500
-            )
-            """.trimIndent()
+    /**
+     * Per-kind vault quotas (pinned rows are never counted or evicted):
+     * - DRAFT entries: cap [VAULT_DRAFT_CAP].
+     * - DELETED + CLEARED entries combined: cap [VAULT_DELETED_CAP], so a day
+     *   of tiny drafts cannot evict the long deleted paragraph being saved.
+     * Entries with text length >= [VAULT_LONG_TEXT_MIN] are exempt from
+     * eviction unless older than 30 days. Eviction is shortest-then-oldest
+     * first among eligible rows, and a group is only pruned (down to its cap)
+     * once its unpinned count exceeds cap + [VAULT_PRUNE_SLACK] — the count
+     * check runs on every insert, the deletes are amortised.
+     * [nowMs] is the timestamp of the insert that triggered the prune.
+     */
+    private fun pruneOldVaultEntries(nowMs: Long) {
+        pruneVaultGroup(
+            nowMs = nowMs,
+            cap = VAULT_DRAFT_CAP,
+            kindClause = "kind = ?",
+            kindArgs = arrayOf(TypedVaultEntry.KIND_DRAFT),
         )
+        pruneVaultGroup(
+            nowMs = nowMs,
+            cap = VAULT_DELETED_CAP,
+            kindClause = "kind IN (?, ?)",
+            kindArgs = arrayOf(TypedVaultEntry.KIND_DELETED, TypedVaultEntry.KIND_CLEARED),
+        )
+    }
+
+    private fun pruneVaultGroup(nowMs: Long, cap: Int, kindClause: String, kindArgs: Array<String>) {
+        val count = readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM typed_vault WHERE pinned = 0 AND $kindClause",
+            kindArgs,
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        if (count <= cap + VAULT_PRUNE_SLACK) return
+
+        val excess = count - cap
+        val longTextExpiryMs = nowMs - VAULT_LONG_TEXT_MAX_AGE_MS
+        val ids = mutableListOf<Long>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id FROM typed_vault
+            WHERE pinned = 0 AND $kindClause
+              AND (length(text) < $VAULT_LONG_TEXT_MIN OR updated_at_ms < ?)
+            ORDER BY length(text) ASC, updated_at_ms ASC
+            LIMIT ?
+            """.trimIndent(),
+            kindArgs + arrayOf(longTextExpiryMs.toString(), excess.toString()),
+        ).use { c ->
+            while (c.moveToNext()) ids += c.getLong(0)
+        }
+        for (id in ids) {
+            writableDatabase.delete("typed_vault", "id = ?", arrayOf(id.toString()))
+        }
     }
 
     private fun readPage(c: android.database.Cursor): NotePage = NotePage(
@@ -431,6 +533,15 @@ class OmawriteDb private constructor(context: Context) :
     )
 
     companion object {
+        /** Per-kind vault caps for unpinned rows (see pruneOldVaultEntries). */
+        const val VAULT_DRAFT_CAP = 1200
+        const val VAULT_DELETED_CAP = 500
+        private const val VAULT_PRUNE_SLACK = 50
+        private const val VAULT_LONG_TEXT_MIN = 80
+
+        /** 30 days in ms; long entries older than this lose eviction exemption. */
+        private const val VAULT_LONG_TEXT_MAX_AGE_MS = 2592000000L
+
         @Volatile
         private var instance: OmawriteDb? = null
 

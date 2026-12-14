@@ -20,8 +20,20 @@ Rectangle {
     property string creatingPageIn: ""
     property var collapsedMap: ({})
 
+    property string activeDocumentText: ""
+    property var searchResultPaths: null
+    property var recentList: []
+    property var tagsList: []
+    property var backlinksList: []
+    property var outgoingList: []
+    property var outlineList: []
+
     signal openPageRequested(url pageUrl)
     signal syncRequested()
+    signal headingJumpRequested(int position)
+
+    onActiveFileUrlChanged: refreshContextSections()
+    onActiveDocumentTextChanged: refreshOutline()
 
     function scaled(px) {
         return Math.max(1, Math.round(px * textScale));
@@ -39,6 +51,98 @@ Rectangle {
             return true;
         return title.toLocaleLowerCase().indexOf(q) !== -1;
     }
+
+    function applyTagFilter(tag) {
+        filterInput.text = tag.replace(/^#/, "");
+    }
+
+    // Resolve a [[wikilink]] target (title or filename, .md optional) to a
+    // vault page URL, or "" when no such page exists in any collection.
+    function pageUrlForTitle(title) {
+        if (!vault || !vault.collections)
+            return "";
+        var clean = title.trim().toLocaleLowerCase();
+        if (clean.endsWith(".md"))
+            clean = clean.slice(0, -3);
+        if (clean.length === 0)
+            return "";
+        for (var i = 0; i < vault.collections.length; ++i) {
+            var pages = vault.collections[i].pages || [];
+            for (var j = 0; j < pages.length; ++j) {
+                var t = (pages[j].title || "").toLocaleLowerCase();
+                var f = (pages[j].fileUrl || "").toString().split("/").pop().toLocaleLowerCase();
+                if (f.endsWith(".md"))
+                    f = f.slice(0, -3);
+                if (t === clean || f === clean)
+                    return pages[j].fileUrl;
+            }
+        }
+        return "";
+    }
+
+    function pageMatches(page) {
+        var q = filterInput.text.trim();
+        if (q.length === 0)
+            return true;
+        if (root.searchResultPaths !== null)
+            return !!root.searchResultPaths[page.path || ""];
+        return (page.title || "").toLocaleLowerCase().indexOf(q.toLocaleLowerCase()) !== -1;
+    }
+
+    function refreshSearchResults() {
+        var q = filterInput.text.trim();
+        if (q.length === 0 || !root.vault) {
+            root.searchResultPaths = null;
+            return;
+        }
+        var set = {};
+        var res = root.vault.searchPages(q);
+        for (var i = 0; i < res.length; ++i)
+            set[res[i].path] = true;
+        root.searchResultPaths = set;
+    }
+
+    function refreshContextSections() {
+        if (!root.vault) {
+            root.recentList = [];
+            root.tagsList = [];
+            root.backlinksList = [];
+            root.outgoingList = [];
+            return;
+        }
+        root.recentList = root.vault.recentPages(12);
+        root.tagsList = root.vault.tags;
+        if (root.activeFileUrl && root.activeFileUrl.length > 0) {
+            root.backlinksList = root.vault.backlinksFor(root.activeFileUrl);
+            root.outgoingList = root.vault.outgoingLinksFor(root.activeFileUrl);
+        } else {
+            root.backlinksList = [];
+            root.outgoingList = [];
+        }
+    }
+
+    function refreshOutline() {
+        var out = [];
+        var offset = 0;
+        var lines = root.activeDocumentText.split("\n");
+        for (var i = 0; i < lines.length; ++i) {
+            var m = lines[i].match(/^(#{1,6})\s+(.*)$/);
+            if (m)
+                out.push({title: m[2].trim(), level: m[1].length, position: offset});
+            offset += lines[i].length + 1;
+        }
+        root.outlineList = out.slice(0, 60);
+    }
+
+    Connections {
+        target: root.vault
+        function onVaultChanged() {
+            root.refreshContextSections();
+            root.refreshSearchResults();
+        }
+    }
+
+    Component.onCompleted: refreshContextSections()
 
     color: panelColor
 
@@ -170,6 +274,7 @@ Rectangle {
                 font.family: "IBM Plex Mono"
                 font.pixelSize: root.scaled(11)
                 clip: true
+                onTextChanged: root.refreshSearchResults()
             }
 
             Label {
@@ -187,6 +292,7 @@ Rectangle {
         Flickable {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.minimumHeight: root.scaled(120)
             contentWidth: width
             contentHeight: treeColumn.implicitHeight + 16
             clip: true
@@ -338,7 +444,7 @@ Rectangle {
                                 id: pageRow
                                 required property var modelData
                                 readonly property bool isActive: root.activeFileUrl === modelData.fileUrl
-                                visible: root.matchesFilter(modelData.title)
+                                visible: root.pageMatches(modelData)
                                 Layout.fillWidth: true
                                 implicitHeight: visible ? root.scaled(26) : 0
                                 color: isActive
@@ -369,6 +475,209 @@ Rectangle {
                                     onClicked: root.openPageRequested(pageRow.modelData.fileUrl)
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Context sections: recent, tags, backlinks, outgoing links, outline
+        Component {
+            id: contextPageRow
+
+            Rectangle {
+                required property var modelData
+                Layout.fillWidth: true
+                implicitHeight: root.scaled(24)
+                color: contextRowMouse.containsMouse
+                    ? (root.darkMode ? "#1e1e1e" : "#ececec") : "transparent"
+
+                Label {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 24
+                    anchors.rightMargin: 10
+                    text: modelData.title || modelData.path || ""
+                    elide: Text.ElideRight
+                    color: root.textColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(11)
+                }
+
+                MouseArea {
+                    id: contextRowMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.openPageRequested(modelData.fileUrl)
+                }
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            height: 1
+            visible: contextFlick.visible
+            color: root.darkMode ? "#262626" : "#dfdfdf"
+        }
+
+        Flickable {
+            id: contextFlick
+            Layout.fillWidth: true
+            Layout.maximumHeight: root.scaled(250)
+            implicitHeight: visible ? root.scaled(250) : 0
+            visible: root.recentList.length > 0 || root.tagsList.length > 0
+                     || root.backlinksList.length > 0 || root.outgoingList.length > 0
+                     || root.outlineList.length > 0
+            contentWidth: width
+            contentHeight: contextColumn.implicitHeight + 12
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            ColumnLayout {
+                id: contextColumn
+                width: parent.width
+                spacing: 2
+
+                Label {
+                    visible: root.recentList.length > 0
+                    Layout.leftMargin: 12
+                    Layout.topMargin: 10
+                    Layout.bottomMargin: 2
+                    text: qsTr("RECENT")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(10)
+                    font.bold: true
+                }
+                Repeater {
+                    model: root.recentList
+                    delegate: contextPageRow
+                }
+
+                Label {
+                    visible: root.tagsList.length > 0
+                    Layout.leftMargin: 12
+                    Layout.topMargin: 10
+                    Layout.bottomMargin: 2
+                    text: qsTr("TAGS")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(10)
+                    font.bold: true
+                }
+                Flow {
+                    visible: root.tagsList.length > 0
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 12
+                    Layout.rightMargin: 12
+                    Layout.bottomMargin: 4
+                    spacing: 6
+
+                    Repeater {
+                        model: root.tagsList
+
+                        Rectangle {
+                            required property var modelData
+                            implicitWidth: tagLabel.implicitWidth + 14
+                            implicitHeight: root.scaled(22)
+                            radius: root.scaled(11)
+                            color: "transparent"
+                            border.color: root.accentColor
+                            border.width: 1
+
+                            Label {
+                                id: tagLabel
+                                anchors.centerIn: parent
+                                text: "#" + parent.modelData.name + " · " + parent.modelData.count
+                                color: root.accentColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: root.scaled(10)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.applyTagFilter(parent.modelData.name)
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    visible: root.backlinksList.length > 0
+                    Layout.leftMargin: 12
+                    Layout.topMargin: 10
+                    Layout.bottomMargin: 2
+                    text: qsTr("BACKLINKS")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(10)
+                    font.bold: true
+                }
+                Repeater {
+                    model: root.backlinksList
+                    delegate: contextPageRow
+                }
+
+                Label {
+                    visible: root.outgoingList.length > 0
+                    Layout.leftMargin: 12
+                    Layout.topMargin: 10
+                    Layout.bottomMargin: 2
+                    text: qsTr("OUTGOING LINKS")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(10)
+                    font.bold: true
+                }
+                Repeater {
+                    model: root.outgoingList
+                    delegate: contextPageRow
+                }
+
+                Label {
+                    visible: root.outlineList.length > 0
+                    Layout.leftMargin: 12
+                    Layout.topMargin: 10
+                    Layout.bottomMargin: 2
+                    text: qsTr("OUTLINE")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(10)
+                    font.bold: true
+                }
+                Repeater {
+                    model: root.outlineList
+
+                    Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: root.scaled(24)
+                        color: outlineMouse.containsMouse
+                            ? (root.darkMode ? "#1e1e1e" : "#ececec") : "transparent"
+
+                        Label {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: 24 + (parent.modelData.level - 1) * 12
+                            anchors.rightMargin: 10
+                            text: parent.modelData.title
+                            elide: Text.ElideRight
+                            color: root.textColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(11)
+                        }
+
+                        MouseArea {
+                            id: outlineMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.headingJumpRequested(parent.modelData.position)
                         }
                     }
                 }

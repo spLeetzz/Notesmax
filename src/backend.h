@@ -44,6 +44,10 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
     Q_PROPERTY(AiCompleter *ai READ ai CONSTANT)
     Q_PROPERTY(VaultManager *vault READ vault CONSTANT)
+    Q_PROPERTY(QVariantList openTabs READ openTabs NOTIFY tabsChanged)
+    Q_PROPERTY(int activeTabIndex READ activeTabIndex NOTIFY tabsChanged)
+    Q_PROPERTY(bool canGoBack READ canGoBack NOTIFY historyChanged)
+    Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY historyChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -79,6 +83,14 @@ public:
     QStringList availableFonts() const;
     AiCompleter *ai() const { return m_ai; }
     VaultManager *vault() const { return m_vault; }
+    // One map per open tab: {url, fileUrl, path, title, name}. "path" is the
+    // vault-relative path when the tab's file lives in the vault (matching
+    // VaultManager's page maps), else its absolute local path. Empty until
+    // the first file is opened; every successful open joins the tab list.
+    QVariantList openTabs() const;
+    int activeTabIndex() const { return m_activeTabIndex; }
+    bool canGoBack() const { return !m_backStack.isEmpty(); }
+    bool canGoForward() const { return !m_forwardStack.isEmpty(); }
     static QString defaultEditorFont();
     static QStringList selectableFontFamilies(const QStringList &families);
     static int countWords(const QString &text);
@@ -94,6 +106,18 @@ public:
     Q_INVOKABLE QString suggestedOpenDirectory() const;
     Q_INVOKABLE void open(const QUrl &url);
     void openOrStartFile(const QUrl &url);
+    // Tabs. openInTab opens the file in a new tab (or activates its tab when
+    // already open); activateTab/closeTab/activateNextTab/activatePreviousTab
+    // follow the same open path as open(). Switching away from a modified
+    // document first saves it when auto-save safely can, and otherwise does
+    // nothing beyond a status message (see canSwitchAwayFromCurrentDocument).
+    Q_INVOKABLE void openInTab(const QUrl &url);
+    Q_INVOKABLE void activateTab(int index);
+    Q_INVOKABLE void closeTab(int index);
+    Q_INVOKABLE void activateNextTab();
+    Q_INVOKABLE void activatePreviousTab();
+    Q_INVOKABLE void goBack();
+    Q_INVOKABLE void goForward();
     Q_INVOKABLE void save();
     Q_INVOKABLE void saveAsDialog();
     Q_INVOKABLE void saveAs(const QUrl &url);
@@ -144,6 +168,8 @@ signals:
     void saveSucceeded();
     void fileOpened();
     void externalChangeDetected(bool deleted, bool locallyModified);
+    void tabsChanged();
+    void historyChanged();
 
 private:
     friend class OmawriteTest;
@@ -177,6 +203,13 @@ private:
     void checkWatchedFile();
     void loadOmarchyTheme();
     void watchOmarchyTheme();
+    void loadTabs();
+    void persistTabs() const;
+    void syncTabWithCurrentFile(const QUrl &url);
+    int tabIndexForUrl(const QUrl &url) const;
+    static QUrl normalizedLocalFileUrl(const QUrl &url);
+    bool canSwitchAwayFromCurrentDocument();
+    void navigateHistory(bool backward);
 
     QUrl m_fileUrl;
     bool m_modified = false;
@@ -228,4 +261,16 @@ private:
     QTimer m_themeReloadTimer;
     AiCompleter *m_ai = nullptr;
     VaultManager *m_vault = nullptr;
+
+    // Open tabs and back/forward history. Tabs persist in QSettings; history
+    // is session-only. m_historyNavigating marks a goBack/goForward load so
+    // setFileUrl does not record it as a fresh navigation, and
+    // m_discardArmedForSwitch is set by discardRecovery() so the open that
+    // follows a Discard choice may replace the document it discarded.
+    QList<QUrl> m_openTabs;
+    int m_activeTabIndex = -1;
+    QList<QUrl> m_backStack;
+    QList<QUrl> m_forwardStack;
+    bool m_historyNavigating = false;
+    bool m_discardArmedForSwitch = false;
 };

@@ -22,6 +22,8 @@ Dialog {
     property bool draftEnabled: true
     property bool draftMouseFlickAccept: true
     property int draftContextTokens: 400
+    property string draftReasoningMode: "auto"
+    readonly property var reasoningModes: ["auto", "none", "minimal", "low", "medium", "high"]
     property string draftBaseUrl: ""
     property string draftApiKey: ""
     property string draftModel: ""
@@ -48,6 +50,7 @@ Dialog {
             var chosenModel = modelInput.text.trim();
             ai.mouseFlickAccept = draftMouseFlickAccept;
             ai.contextTokens = draftContextTokens;
+            ai.reasoningMode = draftReasoningMode;
             ai.configure(draftEnabled, baseUrlInput.text.trim(),
                          apiKeyInput.text.trim(), chosenModel);
         }
@@ -76,6 +79,7 @@ Dialog {
             draftEnabled = ai.enabled;
             draftMouseFlickAccept = ai.mouseFlickAccept;
             draftContextTokens = ai.contextTokens;
+            draftReasoningMode = ai.reasoningMode;
             draftBaseUrl = ai.baseUrl;
             draftApiKey = ai.apiKey;
             draftModel = ai.model;
@@ -661,6 +665,38 @@ Dialog {
                     stepSize: 50
                     value: root.draftContextTokens
                     onMoved: root.draftContextTokens = Math.round(value)
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 4
+
+                Label {
+                    text: qsTr("REASONING EFFORT")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaledSize(10)
+                    font.bold: true
+                }
+
+                ComboBox {
+                    id: reasoningModeCombo
+                    objectName: "reasoningModeCombo"
+                    Layout.fillWidth: true
+                    model: root.reasoningModes
+                    currentIndex: Math.max(0, root.reasoningModes.indexOf(root.draftReasoningMode))
+                    onActivated: function(index) { root.draftReasoningMode = root.reasoningModes[index]; }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: ai && ai.autoLatencyLimited
+                    text: qsTr("AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works.").arg(ai ? ai.lastLatencyMs : 0)
+                    color: root.activeButtonColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaledSize(10)
+                    wrapMode: Text.Wrap
                 }
             }
 

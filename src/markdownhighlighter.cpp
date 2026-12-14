@@ -180,7 +180,19 @@ void MarkdownHighlighter::rebuildFormats() {
         : (m_darkMode ? QColor(QStringLiteral("#eeeeee")) : QColor(QStringLiteral("#222324")));
     const QColor link = !m_customAccent.isEmpty() ? QColor(m_customAccent)
         : (m_darkMode ? QColor(QStringLiteral("#5584aa")) : QColor(QStringLiteral("#2077b2")));
-    const QColor quote = marker;
+    const auto blendedTowardBackground = [](const QColor &foreground, const QColor &background,
+                                            qreal backgroundShare) {
+        const qreal foregroundShare = 1.0 - backgroundShare;
+        return QColor(qRound(foreground.red() * foregroundShare + background.red() * backgroundShare),
+                      qRound(foreground.green() * foregroundShare
+                             + background.green() * backgroundShare),
+                      qRound(foreground.blue() * foregroundShare + background.blue() * backgroundShare),
+                      qRound(foreground.alpha() * foregroundShare
+                             + background.alpha() * backgroundShare));
+    };
+    // A quote recedes only partway toward the page: far enough to sit behind
+    // the prose, near enough to read on the scrim behind the editor.
+    const QColor quote = blendedTowardBackground(text, background, 0.35);
 
     m_markerFormat = QTextCharFormat();
     m_markerFormat.setForeground(marker);
@@ -199,6 +211,26 @@ void MarkdownHighlighter::rebuildFormats() {
 
     m_hiddenMarkerFormat.setFontLetterSpacingType(QFont::AbsoluteSpacing);
     m_hiddenMarkerFormat.setFontLetterSpacing(-charWidth);
+
+    // Headings scale the document font itself, keeping how it is sized
+    // (points or pixels), and refreshFont() remeasures them whenever the
+    // editor font changes.
+    const QFont baseFont = document() ? document()->defaultFont() : QFont();
+    const auto scaledHeadingFormat = [&text, &baseFont](qreal scale) {
+        QFont font = baseFont;
+        if (font.pixelSize() > 0)
+            font.setPixelSize(qMax(1, qRound(font.pixelSize() * scale)));
+        else
+            font.setPointSizeF((font.pointSizeF() > 0.0 ? font.pointSizeF() : 12.0) * scale);
+        QTextCharFormat format;
+        format.setFont(font);
+        format.setForeground(text);
+        format.setFontWeight(QFont::Bold);
+        return format;
+    };
+    m_heading1Format = scaledHeadingFormat(1.7);
+    m_heading2Format = scaledHeadingFormat(1.4);
+    m_heading3Format = scaledHeadingFormat(1.2);
 
     m_headingFormat = QTextCharFormat();
     m_headingFormat.setForeground(text);
@@ -226,6 +258,21 @@ void MarkdownHighlighter::rebuildFormats() {
     m_linkFormat = QTextCharFormat();
     m_linkFormat.setForeground(link);
     m_linkFormat.setFontUnderline(true);
+
+    m_tagFormat = QTextCharFormat();
+    m_tagFormat.setForeground(link);
+    m_tagFormat.setBackground(
+        !m_customCodeBackground.isEmpty() && QColor(m_customCodeBackground).isValid()
+            ? QColor(m_customCodeBackground)
+            : background);
+
+    m_wikilinkFormat = QTextCharFormat();
+    m_wikilinkFormat.setForeground(link);
+    m_wikilinkFormat.setFontUnderline(true);
+
+    m_completedTaskFormat = QTextCharFormat();
+    m_completedTaskFormat.setForeground(blendedTowardBackground(text, background, 0.5));
+    m_completedTaskFormat.setFontStrikeOut(true);
 
     m_searchFormat = QTextCharFormat();
     m_searchFormat.setBackground(m_darkMode ? QColor(QStringLiteral("#725b18"))
@@ -262,7 +309,8 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
 
     if (!text.isEmpty()) {
         highlightMarkers(text);
-        if (text.contains(QLatin1Char('`')) || hasInlineDelimiters(text))
+        if (text.contains(QLatin1Char('`')) || text.contains(QLatin1Char('#'))
+            || hasInlineDelimiters(text))
             highlightInline(text);
     }
     highlightSearch(text);
@@ -447,8 +495,12 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         if (heading.hasMatch()) {
             setFormat(0, heading.capturedLength(1) + heading.capturedLength(2),
                       m_markerFormat);
-            setFormat(heading.capturedStart(3), heading.capturedLength(3),
-                      m_headingFormat);
+            const QTextCharFormat &headingFormat =
+                heading.capturedLength(1) == 1 ? m_heading1Format
+                : heading.capturedLength(1) == 2
+                    ? m_heading2Format
+                    : heading.capturedLength(1) == 3 ? m_heading3Format : m_headingFormat;
+            setFormat(heading.capturedStart(3), heading.capturedLength(3), headingFormat);
             return;
         }
     }
@@ -469,6 +521,19 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         const QRegularExpressionMatch list = listRe.match(text);
         if (list.hasMatch())
             setFormat(0, list.capturedLength(1), m_markerFormat);
+    }
+
+    // A done checkbox strikes its text, but the checkbox itself stays plain
+    // and readable, so it can be unticked where it sits.
+    if (firstChar == QLatin1Char('-') || firstChar == QLatin1Char('+')
+            || firstChar == QLatin1Char('*')) {
+        static const QRegularExpression taskRe(
+            QStringLiteral("^(\\s*(?:[-+*])\\s+)(\\[(?:[xX]|\\s)\\])(\\s+)(.*)$"));
+        const QRegularExpressionMatch task = taskRe.match(text);
+        if (task.hasMatch()
+                && (task.captured(2).at(1) == QLatin1Char('x')
+                    || task.captured(2).at(1) == QLatin1Char('X')))
+            setFormat(task.capturedStart(4), task.capturedLength(4), m_completedTaskFormat);
     }
 
     if (isThematicBreak(text))
@@ -523,6 +588,74 @@ void MarkdownHighlighter::highlightInline(const QString &text) {
         for (int i = item.content.start; i < item.content.start + item.content.length; ++i) {
             if (!inCode[i] || item.kind == InlineKind::Strikethrough)
                 mergeFormat(i, contentFormat);
+        }
+    }
+
+    // Wikilinks and tags are coloured as a whole, brackets and '#' included,
+    // and never inside a code span.
+    QList<Span> wikilinks;
+    if (text.contains(QLatin1String("[["))) {
+        // Manual scan: Qt's PCRE rejects the equivalent regex character class.
+        int from = 0;
+        while (from < text.size()) {
+            const int start = text.indexOf(QLatin1String("[["), from);
+            if (start < 0)
+                break;
+            const int close = text.indexOf(QLatin1String("]]"), start + 2);
+            if (close < 0)
+                break;
+            bool valid = close > start + 2;
+            for (int i = start + 2; valid && i < close; ++i) {
+                if (text.at(i) == QLatin1Char('[') || text.at(i) == QLatin1Char(']'))
+                    valid = false;
+            }
+            if (!valid) {
+                from = start + 2;
+                continue;
+            }
+            const Span whole{start, close + 2 - start};
+            int backslashes = 0;
+            for (int i = whole.start - 1; i >= 0 && text.at(i) == QLatin1Char('\\'); --i)
+                ++backslashes;
+            from = close + 2;
+            if (backslashes % 2 != 0)
+                continue;
+            wikilinks.append(whole);
+            for (int i = whole.start; i < whole.start + whole.length; ++i) {
+                if (!inCode[i])
+                    mergeFormat(i, m_wikilinkFormat);
+            }
+        }
+    }
+
+    if (text.contains(QLatin1Char('#'))) {
+        static const QRegularExpression tagRe(
+            QStringLiteral("#[\\p{L}_][\\p{L}0-9_\\-]*(?:/[\\p{L}0-9_\\-]+)*"),
+            QRegularExpression::UseUnicodePropertiesOption);
+        QRegularExpressionMatchIterator matches = tagRe.globalMatch(text);
+        while (matches.hasNext()) {
+            const QRegularExpressionMatch match = matches.next();
+            const int start = int(match.capturedStart(0));
+            const int length = int(match.capturedLength(0));
+            if (start > 0) {
+                const QChar before = text.at(start - 1);
+                if (before.isLetterOrNumber() || before == QLatin1Char('_')
+                        || before == QLatin1Char('#') || before == QLatin1Char('/'))
+                    continue;
+            }
+            int backslashes = 0;
+            for (int i = start - 1; i >= 0 && text.at(i) == QLatin1Char('\\'); --i)
+                ++backslashes;
+            if (backslashes % 2 != 0 || inCode[start])
+                continue;
+            if (std::any_of(wikilinks.cbegin(), wikilinks.cend(), [start, length](const Span &span) {
+                    return start < span.start + span.length && span.start < start + length;
+                }))
+                continue;
+            for (int i = start; i < start + length; ++i) {
+                if (!inCode[i])
+                    mergeFormat(i, m_tagFormat);
+            }
         }
     }
 

@@ -34,6 +34,14 @@ ApplicationWindow {
     readonly property int sidebarWidth: sidebarOpen
         ? Math.min(scaledSize(250), Math.round(width * 0.35))
         : 0
+    readonly property string breadcrumbText: {
+        var tabs = backend.openTabs;
+        var i = backend.activeTabIndex;
+        if (i < 0 || i >= tabs.length)
+            return "";
+        var p = tabs[i].path || tabs[i].title || "";
+        return p.split("/").join(" \u203a ");
+    }
     // Never wider than the Flickable's viewport, whatever the floor asks for:
     // a tiling compositor can resize the window below its minimum width.
     readonly property int editorWidth: Math.min(
@@ -48,6 +56,7 @@ ApplicationWindow {
     property int searchMatchIndex: -1
     property url pendingOpenUrl
     property string pendingAction: ""
+    property int pendingCloseTab: -1
     property bool replaceOpen: false
     property bool awaitingPendingSave: false
     property int lastWindowVisibility: Window.Windowed
@@ -89,6 +98,40 @@ ApplicationWindow {
             close();
         } else if (action === "open") {
             backend.open(pendingOpenUrl);
+        } else if (action === "closeTab") {
+            var idx = pendingCloseTab;
+            pendingCloseTab = -1;
+            if (pendingOpenUrl.toString().length > 0)
+                backend.open(pendingOpenUrl);
+            if (idx >= 0)
+                backend.closeTab(idx);
+        }
+    }
+
+    function activateTabAt(index) {
+        if (index < 0 || index >= backend.openTabs.length || index === backend.activeTabIndex)
+            return;
+        if (backend.modified)
+            requestOpen(backend.openTabs[index].url);
+        else
+            backend.activateTab(index);
+    }
+
+    function closeTabAt(index) {
+        if (index < 0 || index >= backend.openTabs.length)
+            return;
+        if (index === backend.activeTabIndex && backend.modified) {
+            var nextUrl = "";
+            if (index + 1 < backend.openTabs.length)
+                nextUrl = backend.openTabs[index + 1].url;
+            else if (index > 0)
+                nextUrl = backend.openTabs[index - 1].url;
+            pendingCloseTab = index;
+            pendingOpenUrl = nextUrl;
+            pendingAction = "closeTab";
+            unsavedChangesDialog.open();
+        } else {
+            backend.closeTab(index);
         }
     }
 
@@ -255,6 +298,49 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+Y"
         onActivated: syncDialog.open()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Tab"
+        context: Qt.WindowShortcut
+        onActivated: {
+            if (backend.openTabs.length > 1)
+                win.activateTabAt((backend.activeTabIndex + 1) % backend.openTabs.length);
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+Tab"
+        context: Qt.WindowShortcut
+        onActivated: {
+            if (backend.openTabs.length > 1)
+                win.activateTabAt((backend.activeTabIndex - 1 + backend.openTabs.length)
+                                    % backend.openTabs.length);
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+W"
+        context: Qt.WindowShortcut
+        onActivated: win.closeTabAt(backend.activeTabIndex)
+    }
+
+    Shortcut {
+        sequence: "Alt+Left"
+        context: Qt.WindowShortcut
+        onActivated: backend.goBack()
+    }
+
+    Shortcut {
+        sequence: "Alt+Right"
+        context: Qt.WindowShortcut
+        onActivated: backend.goForward()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Alt+Z"
+        context: Qt.WindowShortcut
+        onActivated: editor.undoLastAiAccept()
     }
 
     Shortcut {
@@ -538,9 +624,9 @@ ApplicationWindow {
                 anchors.fill: parent
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.12) }
-                    GradientStop { position: 0.55; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.34) }
-                    GradientStop { position: 1.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.58) }
+                    GradientStop { position: 0.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.38) }
+                    GradientStop { position: 0.55; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.62) }
+                    GradientStop { position: 1.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.82) }
                 }
             }
         }
@@ -571,7 +657,142 @@ ApplicationWindow {
                     editor.forceActiveFocus();
                 }
             }
+            activeDocumentText: editor.text
+            onHeadingJumpRequested: function(position) {
+                editor.cursorPosition = position;
+                editor.forceActiveFocus();
+            }
             onSyncRequested: syncDialog.open()
+        }
+
+        Rectangle {
+            id: tabStrip
+            objectName: "tabStrip"
+            anchors.left: parent.left
+            anchors.leftMargin: win.sidebarWidth
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.topMargin: win.footerHeight
+            height: win.scaledSize(36)
+            color: "transparent"
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 8
+
+                Label {
+                    text: "\u2039"
+                    color: backend.canGoBack ? win.textColor : win.mutedColor
+                    opacity: backend.canGoBack ? 1 : 0.35
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(18)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.goBack()
+                    }
+                }
+
+                Label {
+                    text: "\u203a"
+                    color: backend.canGoForward ? win.textColor : win.mutedColor
+                    opacity: backend.canGoForward ? 1 : 0.35
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(18)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.goForward()
+                    }
+                }
+
+                Flickable {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    contentWidth: tabsRow.implicitWidth
+                    contentHeight: height
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    Row {
+                        id: tabsRow
+                        spacing: 4
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        Repeater {
+                            model: backend.openTabs
+
+                            Rectangle {
+                                id: tabDelegate
+                                required property var modelData
+                                required property int index
+                                readonly property bool isActive: index === backend.activeTabIndex
+                                implicitWidth: tabTitle.implicitWidth + tabClose.implicitWidth + 20
+                                implicitHeight: win.scaledSize(26)
+                                radius: 4
+                                color: isActive
+                                    ? Qt.rgba(backend.themeAccent.r, backend.themeAccent.g, backend.themeAccent.b, 0.18)
+                                    : (tabMouse.containsMouse
+                                       ? Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.08)
+                                       : "transparent")
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 6
+                                    spacing: 8
+
+                                    Label {
+                                        id: tabTitle
+                                        Layout.maximumWidth: win.scaledSize(180)
+                                        text: tabDelegate.modelData.title
+                                        elide: Text.ElideRight
+                                        color: win.textColor
+                                        font.family: "IBM Plex Mono"
+                                        font.pixelSize: win.scaledSize(11)
+                                        font.bold: tabDelegate.isActive
+                                    }
+
+                                    Label {
+                                        id: tabClose
+                                        text: "\u00d7"
+                                        color: win.mutedColor
+                                        font.pixelSize: win.scaledSize(13)
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: win.closeTabAt(tabDelegate.index)
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: tabMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: win.activateTabAt(tabDelegate.index)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    visible: win.breadcrumbText.length > 0
+                    Layout.maximumWidth: win.scaledSize(320)
+                    text: win.breadcrumbText
+                    color: win.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(11)
+                    elide: Text.ElideMiddle
+                }
+            }
         }
 
         Flickable {
@@ -583,7 +804,7 @@ ApplicationWindow {
             // Inset the scrolling area by the footer strip at both ends, so
             // scrolled text never runs under the footer buttons, status, or
             // word count, and stops just as far short of the top edge.
-            anchors.topMargin: win.footerHeight
+            anchors.topMargin: win.footerHeight + win.scaledSize(40)
             anchors.bottomMargin: win.footerHeight
             clip: true
             contentWidth: width
@@ -863,6 +1084,7 @@ ApplicationWindow {
                     lastAiAcceptEnd = -1;
                     lastAiAcceptText = "";
                     lastAiAcceptMs = 0;
+                    lastAiAcceptWordStep = false;
                 }
 
                 function undoLastAiAccept() {
@@ -876,16 +1098,31 @@ ApplicationWindow {
                     return true;
                 }
 
+                property bool lastAiAcceptWordStep: false
+
+                function recordAiAccept(startPos, chunk, wordStep) {
+                    if (wordStep && lastAiAcceptWordStep && lastAiAcceptStart >= 0
+                            && startPos === lastAiAcceptEnd
+                            && (Date.now() - lastAiAcceptMs) <= 8000
+                            && rawText().slice(lastAiAcceptStart, lastAiAcceptEnd) === lastAiAcceptText) {
+                        lastAiAcceptEnd = startPos + chunk.length;
+                        lastAiAcceptText += chunk;
+                    } else {
+                        lastAiAcceptStart = startPos;
+                        lastAiAcceptEnd = startPos + chunk.length;
+                        lastAiAcceptText = chunk;
+                    }
+                    lastAiAcceptWordStep = wordStep;
+                    lastAiAcceptMs = Date.now();
+                }
+
                 function acceptAiFull() {
                     var chunk = backend.ai.takeFullSuggestion();
                     if (chunk.length === 0)
                         return false;
                     var startPos = cursorPosition;
                     EditorMutations.replaceRange(editor, startPos, startPos, chunk);
-                    lastAiAcceptStart = startPos;
-                    lastAiAcceptEnd = startPos + chunk.length;
-                    lastAiAcceptText = chunk;
-                    lastAiAcceptMs = Date.now();
+                    recordAiAccept(startPos, chunk, false);
                     backend.ai.finishAccept(rawText(), cursorPosition,
                                             selectionStart !== selectionEnd, activeFocus);
                     return true;
@@ -897,10 +1134,7 @@ ApplicationWindow {
                         return false;
                     var startPos = cursorPosition;
                     EditorMutations.replaceRange(editor, startPos, startPos, chunk);
-                    lastAiAcceptStart = startPos;
-                    lastAiAcceptEnd = startPos + chunk.length;
-                    lastAiAcceptText = chunk;
-                    lastAiAcceptMs = Date.now();
+                    recordAiAccept(startPos, chunk, true);
                     backend.ai.finishAccept(rawText(), cursorPosition,
                                             selectionStart !== selectionEnd, activeFocus);
                     return true;
@@ -1466,7 +1700,7 @@ ApplicationWindow {
                             }
 
                             Text {
-                                text: "Tab / →"
+                                text: aiGhostLayer.atLineEnd ? qsTr("Tab / →") : qsTr("Tab / Ctrl+→")
                                 color: backend.themeAccent
                                 opacity: 0.85
                                 font.family: "IBM Plex Mono"
@@ -1525,15 +1759,135 @@ ApplicationWindow {
                     return "";
                 }
 
+                function charIndexUnder(x, y) {
+                    var caret = positionAt(x, y);
+                    for (var position = Math.max(0, caret - 1);
+                         position <= caret && position < length; ++position) {
+                        var box = positionToRectangle(position);
+                        var next = positionToRectangle(position + 1);
+                        var edge = next.y === box.y
+                            ? next.x : box.x + writerFontMetrics.averageCharacterWidth;
+                        if (y >= box.y && y < box.y + box.height
+                                && x >= Math.min(box.x, edge) && x < Math.max(box.x, edge))
+                            return position;
+                    }
+                    return -1;
+                }
+
+                function markdownHitAt(x, y) {
+                    var pos = charIndexUnder(x, y);
+                    if (pos < 0)
+                        return null;
+                    var winStart = Math.max(0, pos - 300);
+                    var winEnd = Math.min(length, pos + 300);
+                    var before = getText(winStart, pos);
+                    var after = getText(pos, winEnd);
+                    var lineStartOff = before.lastIndexOf("\n") + 1;
+                    var lineStart = winStart + lineStartOff;
+                    var eol = after.indexOf("\n");
+                    var lineEnd = eol < 0 ? winEnd : pos + eol;
+                    var line = getText(lineStart, lineEnd);
+                    var lineOff = pos - lineStart;
+                    var tm = line.match(/^(\s*)([-*+]) \[([ xX])\](\s|$)/);
+                    if (tm && lineOff >= tm[1].length && lineOff < tm[1].length + 4)
+                        return {kind: "task", checkPos: lineStart + tm[1].length + 3,
+                                checked: tm[3].toLowerCase() === "x", label: qsTr("Toggle task")};
+                    var wre = /\[\[([^\]\n]+)\]\]/g;
+                    var m;
+                    while ((m = wre.exec(line)) !== null) {
+                        if (lineOff >= m.index && lineOff <= m.index + m[0].length)
+                            return {kind: "wiki", target: m[1].split("|")[0].trim(),
+                                    label: m[1].split("|")[0].trim()};
+                    }
+                    var tre = /(^|\s)(#[A-Za-z_][\w/-]*)/g;
+                    while ((m = tre.exec(line)) !== null) {
+                        var s = m.index + m[1].length;
+                        if (lineOff >= s && lineOff < s + m[2].length)
+                            return {kind: "tag", target: m[2], label: m[2]};
+                    }
+                    return null;
+                }
+
+                function openWikilinkTarget(target) {
+                    var clean = target.replace(/\.md$/i, "").trim();
+                    if (clean.length === 0)
+                        return;
+                    var url = vaultSidebar.pageUrlForTitle(clean);
+                    if (!url || url.toString().length === 0) {
+                        var col = "Inbox";
+                        var parts = decodeURIComponent(backend.fileUrl.toString()).split("/");
+                        if (parts.length > 1) {
+                            var parentName = parts[parts.length - 2];
+                            var cols = backend.vault ? backend.vault.collections : [];
+                            for (var i = 0; i < cols.length; ++i) {
+                                if (cols[i].name === parentName) {
+                                    col = parentName;
+                                    break;
+                                }
+                            }
+                        }
+                        url = backend.vault.createPage(col, clean);
+                        if (!url || url.toString().length === 0)
+                            return;
+                    }
+                    win.requestOpen(url);
+                }
+
+                function handleMarkdownClick(x, y) {
+                    var hit = markdownHitAt(x, y);
+                    if (!hit)
+                        return false;
+                    if (hit.kind === "task") {
+                        var caret = cursorPosition;
+                        var cur = getText(hit.checkPos, hit.checkPos + 1);
+                        replace(hit.checkPos, hit.checkPos + 1,
+                                (cur === "x" || cur === "X") ? " " : "x");
+                        cursorPosition = Math.min(caret, length);
+                        return true;
+                    }
+                    if (hit.kind === "wiki") {
+                        openWikilinkTarget(hit.target);
+                        return true;
+                    }
+                    if (hit.kind === "tag") {
+                        win.sidebarOpen = true;
+                        vaultSidebar.applyTagFilter(hit.target);
+                        return true;
+                    }
+                    return false;
+                }
+
                 MouseArea {
+                    id: editorHoverMouse
                     anchors.fill: parent
-                    acceptedButtons: Qt.NoButton
+                    // TextEdit exposes no click signal; observe presses here and
+                    // let them through (propagateComposedEvents, never accepted)
+                    // so caret placement and drag-selection stay native.
+                    acceptedButtons: Qt.LeftButton
+                    propagateComposedEvents: true
                     hoverEnabled: true
                     cursorShape: Qt.IBeamCursor
+                    property real pressX: -1
+                    property real pressY: -1
+                    onPressed: (mouse) => {
+                        pressX = mouse.x;
+                        pressY = mouse.y;
+                        mouse.accepted = false;
+                    }
+                    onReleased: (mouse) => {
+                        mouse.accepted = false;
+                        if (pressX >= 0 && Math.abs(mouse.x - pressX) < 6 && Math.abs(mouse.y - pressY) < 6)
+                            editor.handleMarkdownClick(mouse.x, mouse.y);
+                        pressX = -1;
+                        pressY = -1;
+                    }
                     onPositionChanged: (mouse) => {
                         editor.linkHoverX = mouse.x;
                         editor.linkHoverY = mouse.y;
-                        editor.hoveredLinkUrl = editor.linkUrlUnder(mouse.x, mouse.y);
+                        var url = editor.linkUrlUnder(mouse.x, mouse.y);
+                        var hit = url.length === 0 ? editor.markdownHitAt(mouse.x, mouse.y) : null;
+                        editor.hoveredLinkUrl = url.length > 0 ? url : (hit ? hit.label : "");
+                        mouse.cursorShape = (url.length > 0 || hit) ? Qt.PointingHandCursor : Qt.IBeamCursor;
                         editor.trackAiMouseFlick(mouse.x, mouse.y);
                     }
                     onExited: {
@@ -1562,6 +1916,8 @@ ApplicationWindow {
                 Component.onCompleted: {
                     backend.attachDocument(textDocument);
                     forceActiveFocus();
+                    if (backend.fileUrl.toString().length === 0 && backend.activeTabIndex >= 0)
+                        backend.activateTab(backend.activeTabIndex);
                 }
             }
         }

@@ -60,6 +60,22 @@ class PrefsStore(context: Context) {
         get() = prefs.getLong("ai_last_models_fetch_ms", 0L)
         set(value) = prefs.edit().putLong("ai_last_models_fetch_ms", value).apply()
 
+    var aiReasoningMode: String
+        get() {
+            val raw = (prefs.getString("ai_reasoning_mode", "auto") ?: "auto").trim().lowercase()
+            return when (raw) {
+                "none", "minimal", "low", "medium", "high" -> raw
+                else -> "auto"
+            }
+        }
+        set(value) {
+            val normalized = when (value.trim().lowercase()) {
+                "none", "minimal", "low", "medium", "high" -> value.trim().lowercase()
+                else -> "auto"
+            }
+            prefs.edit().putString("ai_reasoning_mode", normalized).apply()
+        }
+
     fun getModelReasoningEffort(modelId: String): String {
         val raw = prefs.getString("ai_model_reasoning_map", "{}") ?: "{}"
         return runCatching {

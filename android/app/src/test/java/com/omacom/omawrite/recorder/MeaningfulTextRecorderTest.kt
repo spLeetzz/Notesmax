@@ -31,6 +31,17 @@ class MeaningfulTextRecorderTest {
                 ) {
                     events += Recorded("DELETED", sessionKey, appLabel, deletedText)
                 }
+
+                override fun onClearedSnapshot(
+                    sessionKey: String,
+                    appPackage: String,
+                    appLabel: String,
+                    screenTitle: String,
+                    clearedText: String,
+                    timestampMs: Long,
+                ) {
+                    events += Recorded("CLEARED", sessionKey, appLabel, clearedText)
+                }
             },
             onRecoverableDelete = { recovered += it },
         )
@@ -102,7 +113,10 @@ class MeaningfulTextRecorderTest {
         // User selects all and clears the box
         rec.onFieldTextObserved("com.twitter.android", "X", "Compose", "", 3_000L)
 
-        assertTrue(events.any { it.kind == "DELETED" && it.text == "Drafting a hot take about keyboards" })
+        // Clearing/sending is CLEARED, not DELETED, and never arms restore.
+        assertTrue(events.any { it.kind == "CLEARED" && it.text == "Drafting a hot take about keyboards" })
+        assertTrue(events.none { it.kind == "DELETED" })
+        assertTrue(recovered.isEmpty())
         assertTrue(events.any { it.kind == "DRAFT" && it.text == "Drafting a hot take about keyboards" })
 
         // 5 minutes later -> the later text is recorded as well
@@ -110,6 +124,28 @@ class MeaningfulTextRecorderTest {
         rec.flush(401_000L)
         val drafts = events.filter { it.kind == "DRAFT" }
         assertEquals(2, drafts.size)
+    }
+
+    @Test
+    fun fieldSwitchFlushesAndComposingChurnIsDiscarded() {
+        val events = mutableListOf<Recorded>()
+        val recovered = mutableListOf<String>()
+        val rec = makeRecorder(events, recovered)
+
+        // Autocorrect-style churn: shrink then regrow to peak discards buffer.
+        rec.onFieldTextObserved("com.chat", "Chat", "Room", "hello teh", 1_000L, fieldId = "f1")
+        rec.onFieldTextObserved("com.chat", "Chat", "Room", "hello ", 1_500L, fieldId = "f1")
+        rec.onFieldTextObserved("com.chat", "Chat", "Room", "hello the", 2_000L, fieldId = "f1")
+        rec.flush(3_000L)
+        assertTrue(events.none { it.kind == "DELETED" })
+        assertTrue(events.any { it.kind == "DRAFT" && it.text == "hello the" })
+
+        // Genuine deletion in f1 flushes when the field switches to f2.
+        rec.onFieldTextObserved("com.chat", "Chat", "Room", "hello brave world", 4_000L, fieldId = "f1")
+        rec.onFieldTextObserved("com.chat", "Chat", "Room", "hello ", 4_500L, fieldId = "f1")
+        rec.onFieldTextObserved("com.chat", "Chat", "Room", "other field text", 5_000L, fieldId = "f2")
+        assertEquals(listOf("brave world"), recovered)
+        assertTrue(events.any { it.kind == "DELETED" && it.text == "brave world" })
     }
 
     @Test

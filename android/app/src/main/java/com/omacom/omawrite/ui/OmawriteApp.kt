@@ -1007,7 +1007,10 @@ private fun TypedVaultScreen(
     val entries = remember(query, filterMode, refreshTick, localTick) {
         db.listVaultEntries(
             query = query,
-            kindFilter = if (filterMode == 1) TypedVaultEntry.KIND_DELETED else null,
+            kindFilter = null,
+            kindIn = if (filterMode == 1) {
+                listOf(TypedVaultEntry.KIND_DELETED, TypedVaultEntry.KIND_CLEARED)
+            } else null,
             pinnedOnly = filterMode == 2,
         )
     }
@@ -1084,6 +1087,8 @@ private fun TypedVaultScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (entry.isDeleted) {
                                 Text("DELETED · ", color = Amber, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            } else if (entry.isCleared) {
+                                Text("CLEARED · ", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
                             Text(
                                 text = "${entry.appLabel}${if (entry.screenTitle.isNotBlank() && entry.screenTitle != entry.appLabel) " · ${entry.screenTitle}" else ""}",
@@ -1223,6 +1228,7 @@ private fun SyncAndSettingsScreen(
 
     var aiEnabled by remember { mutableStateOf(prefs.aiEnabled) }
     var aiContextTokens by remember { mutableStateOf(prefs.aiContextTokens) }
+    var aiReasoningMode by remember { mutableStateOf(prefs.aiReasoningMode) }
     var aiBaseUrl by remember { mutableStateOf(prefs.aiBaseUrl) }
     var aiApiKey by remember { mutableStateOf(prefs.aiApiKey) }
     var aiModel by remember { mutableStateOf(prefs.aiModel) }
@@ -1426,10 +1432,23 @@ private fun SyncAndSettingsScreen(
                 valueRange = 50f..4000f,
                 modifier = Modifier.fillMaxWidth()
             )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Reasoning Effort", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                Text(aiReasoningMode, color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("auto", "none", "minimal", "low", "medium", "high").forEach { mode ->
+                    MonoChip(mode, selected = aiReasoningMode == mode) { aiReasoningMode = mode }
+                }
+            }
             Button(
                 onClick = {
                     prefs.aiEnabled = aiEnabled
                     prefs.aiContextTokens = aiContextTokens
+                    prefs.aiReasoningMode = aiReasoningMode
                     prefs.aiBaseUrl = aiBaseUrl
                     prefs.aiApiKey = aiApiKey
                     prefs.aiModel = aiModel

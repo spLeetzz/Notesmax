@@ -1,6 +1,10 @@
 package com.omacom.omawrite.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,6 +12,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicReference
 
 class AiClient(private val prefs: PrefsStore) {
     private val refreshIntervalMs = 30 * 60 * 1000L
@@ -52,7 +57,7 @@ class AiClient(private val prefs: PrefsStore) {
                         is String -> item.trim()
                         is JSONObject -> {
                             val mid = item.optString("id").ifBlank { item.optString("name") }.trim()
-                            if (mid.isNotBlank()) {
+                            if (mid.isNotBlank() && !isNonChatModelId(mid)) {
                                 val effort = extractLowestReasoningEffort(item)
                                 if (effort.isNotBlank()) reasoningMap[mid] = effort
                             }
@@ -60,7 +65,7 @@ class AiClient(private val prefs: PrefsStore) {
                         }
                         else -> ""
                     }
-                    if (id.isNotBlank()) seen += id
+                    if (id.isNotBlank() && !isNonChatModelId(id)) seen += id
                 }
                 prefs.saveModelReasoningEfforts(reasoningMap)
                 prefs.lastModelsFetchMs = System.currentTimeMillis()
@@ -71,14 +76,18 @@ class AiClient(private val prefs: PrefsStore) {
     suspend fun suggest(prefix: String, suffix: String = ""): String = withContext(Dispatchers.IO) {
         if (!prefs.isAiConfigured) return@withContext ""
         if (prefix.count { !it.isWhitespace() } < 2) return@withContext ""
-        refreshModelsIfStale()
         val totalChars = prefs.aiContextTokens.coerceIn(50, 4000) * 4
         val maxPrefix = maxOf(120, (totalChars * 85) / 100)
         val maxSuffix = maxOf(40, totalChars - maxPrefix)
         requestSuggestion(prefix.takeLast(maxPrefix), suffix.take(maxSuffix), allowRetry = true)
     }
 
-    private fun requestSuggestion(prefix: String, suffix: String, allowRetry: Boolean): String {
+    private suspend fun requestSuggestion(
+        prefix: String,
+        suffix: String,
+        allowRetry: Boolean,
+        omitReasoningEffort: Boolean = false,
+    ): String {
         val base = prefs.aiBaseUrl.trim().trimEnd('/')
         val model = prefs.aiModel.trim()
         val key = prefs.aiApiKey.trim()
@@ -104,11 +113,20 @@ class AiClient(private val prefs: PrefsStore) {
             put("model", model)
             put("messages", messages)
             put("stream", false)
-            val effort = prefs.getModelReasoningEffort(model)
+            val effort = if (omitReasoningEffort) {
+                ""
+            } else {
+                resolveReasoningEffort(prefs.aiReasoningMode, prefs.getModelReasoningEffort(model))
+            }
             if (effort.isNotBlank()) put("reasoning_effort", effort)
         }
 
+        val connRef = AtomicReference<HttpURLConnection?>()
+        val cancelHandler = currentCoroutineContext()[Job]?.invokeOnCancellation {
+            connRef.get()?.disconnect()
+        }
         return try {
+            currentCoroutineContext().ensureActive()
             val conn = (URL("$base/chat/completions").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8_000
@@ -118,7 +136,7 @@ class AiClient(private val prefs: PrefsStore) {
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("User-Agent", "notesex-android/ai")
                 if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
-            }
+            }.also { connRef.set(it) }
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -126,6 +144,7 @@ class AiClient(private val prefs: PrefsStore) {
             conn.disconnect()
 
             if (code !in 200..299) return ""
+            currentCoroutineContext().ensureActive()
 
             val root = JSONObject(body)
             val choices = root.optJSONArray("choices") ?: return ""
@@ -138,12 +157,20 @@ class AiClient(private val prefs: PrefsStore) {
                 else -> ""
             }
             val cleaned = sanitizeSuggestion(raw, prefix, suffix)
-            if (cleaned.isEmpty() && allowRetry && raw.isBlank()) {
-                return requestSuggestion(prefix, suffix, allowRetry = false)
+            if (cleaned.isEmpty() && allowRetry) {
+                return requestSuggestion(prefix, suffix, allowRetry = false, omitReasoningEffort = true)
             }
             cleaned
+        } catch (e: CancellationException) {
+            connRef.get()?.disconnect()
+            throw e
         } catch (_: Exception) {
+            connRef.get()?.disconnect()
+            currentCoroutineContext().ensureActive()
             ""
+        } finally {
+            connRef.get()?.disconnect()
+            cancelHandler?.dispose()
         }
     }
 
@@ -156,6 +183,22 @@ class AiClient(private val prefs: PrefsStore) {
 
     companion object {
         private val REASONING_ORDER = listOf("none", "minimal", "low", "medium", "high", "xhigh")
+        private val NON_CHAT_TOKENS = listOf(
+            "embedding", "tts", "whisper", "moderation", "image", "dall-e",
+            "stable-diffusion", "realtime", "audio", "translate",
+        )
+
+        fun isNonChatModelId(id: String): Boolean {
+            val lower = id.lowercase()
+            return NON_CHAT_TOKENS.any { lower.contains(it) }
+        }
+
+        fun resolveReasoningEffort(mode: String, discovered: String): String =
+            when (mode.trim().lowercase()) {
+                "none" -> ""
+                "minimal", "low", "medium", "high" -> mode.trim().lowercase()
+                else -> discovered
+            }
 
         fun pickLowestReasoningEffort(efforts: List<String>): String {
             val set = efforts.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
@@ -195,15 +238,20 @@ class AiClient(private val prefs: PrefsStore) {
                 .replace("\r\n", "\n")
                 .replace('\r', '\n')
                 .replace("<CURSOR>", "")
+            val thinkIdx = out.indexOf("<think>", ignoreCase = true)
+            if (thinkIdx >= 0) {
+                val before = out.substring(0, thinkIdx)
+                val after = out.substring(thinkIdx + "<think>".length)
+                val matches = Regex("\n[ \t]*\n").findAll(after).toList()
+                val tail = if (matches.isEmpty()) "" else after.substring(matches.last().range.last + 1)
+                out = if (tail.isNotBlank()) before + tail else before
+            }
             if (out.startsWith("```")) {
                 val nl = out.indexOf('\n')
                 if (nl >= 0) out = out.substring(nl + 1)
                 if (out.endsWith("```")) out = out.dropLast(3)
             }
-            if (prefix.endsWith('\n')) {
-                out = out.trimStart('\n')
-            }
-            if (out.startsWith('\n')) return ""
+            out = out.trimStart('\n')
             val nlIdx = out.indexOf('\n')
             if (nlIdx >= 0) out = out.substring(0, nlIdx)
             if (out.length >= 2 && out.startsWith('"') && out.endsWith('"') && !prefix.endsWith('"')) {

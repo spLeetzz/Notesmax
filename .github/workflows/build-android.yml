@@ -59,6 +59,8 @@ jobs:
           KEYSTORE_PASSWORD: notesmax
           KEY_ALIAS: notesmax
           KEY_PASSWORD: notesmax
+          CI_RUN_NUMBER: ${{ github.run_number }}
+          CI: "true"
         run: gradle assembleDebug assembleRelease
 
       - name: Upload Debug APK

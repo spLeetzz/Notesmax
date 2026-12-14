@@ -4,6 +4,22 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// CI release builds must use the stable signing keystore: fail loudly
+// instead of silently falling back to the debug signing config (which every
+// CI run would re-key, breaking upgrades — "App not installed"). Scoped to
+// invocations that actually build a release/AAB bundle so unit-test-only CI
+// steps without KEYSTORE_PATH (see .github/workflows/build-android.yml) are
+// unaffected. Local (non-CI) builds keep the debug fallback below.
+val requestedTasks = gradle.startParameter.taskNames.map { it.substringAfterLast(':') }
+val releaseBuildRequested = requestedTasks.any { task ->
+    task.contains("Release") || task == "build" || task == "assemble" || task == "bundle"
+}
+if (System.getenv("CI") == "true" && System.getenv("KEYSTORE_PATH").isNullOrBlank() &&
+    releaseBuildRequested
+) {
+    throw GradleException("stable signing keystore required in CI")
+}
+
 android {
     namespace = "com.omacom.omawrite"
     compileSdk = 35
@@ -12,7 +28,9 @@ android {
         applicationId = "com.omacom.omawrite"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        // CI passes its run number (monotonic per repo) so each CI build
+        // upgrades in place; local builds fall back to 1.
+        versionCode = System.getenv("CI_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "0.1.0"
     }
 
