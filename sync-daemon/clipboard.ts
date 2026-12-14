@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
+import { dirname } from "node:path";
 
 export interface ClipboardPayload {
   kind: "text" | "image";
@@ -32,6 +33,44 @@ export interface ClipboardProvider {
 
 const MAX_TEXT_BYTES = 512 * 1024;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+
+/**
+ * Persisted clips older than this are dropped (and unlinked) on load
+ * (see ClipboardBridge.loadPersistedItem), and getLatest() stops
+ * serving any clip older than this: clipboard.json / in-memory clips
+ * must not resurrect indefinitely across restarts or long uptimes.
+ */
+export const CLIPBOARD_PERSIST_TTL_MS = 3600_000;
+
+/**
+ * Conservative at-rest secrecy heuristic for TEXT clips (defence in
+ * depth only). Returns true for secret-shaped text:
+ *  - a run of >= 32 chars from [A-Za-z0-9+/=_-] (token / base64 / hex /
+ *    API-key shaped; charset+length is the proxy, no entropy scoring)
+ *    anywhere in the trimmed text, or
+ *  - "password" / "secret" / "token" / "api key" (case-insensitive
+ *    substring; api-key written as `api[\s_-]?key`) within the first
+ *    200 chars of the trimmed text.
+ *
+ * Limits: heuristics miss real secrets — short PINs/OTPs, prose
+ * passwords, split/encoded/obfuscated or non-English-labelled secrets,
+ * and anything in images. False positives are expected (long tokens,
+ * hashes, IDs, docs mentioning a keyword early). This is NOT a
+ * guarantee that an unflagged clip is safe.
+ *
+ * Gating is persistence-only: live in-memory sync and provider.write
+ * are unaffected (callers still adopt/sync the clip); flagged text
+ * clips just are not written to clipboard.json and so do not survive
+ * a restart. A flagged text clip found in clipboard.json on load is
+ * likewise dropped and unlinked (see loadPersistedItem).
+ */
+export function looksSensitiveText(text: string): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/[A-Za-z0-9+/=_-]{32,}/.test(trimmed)) return true;
+  return /(password|secret|token|api[\s_-]?key)/i.test(trimmed.slice(0, 200));
+}
 
 function sha256Buffer(buf: Uint8Array): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -188,7 +227,11 @@ export class WaylandClipboardProvider implements ClipboardProvider {
 /**
  * Integrates directly with cliphist (Super+V / caelestia clipboard):
  * - Reads the top cliphist entry cleanly (both text and binary images)
- * - Writes incoming phone items to BOTH cliphist history AND active Wayland clipboard (wl-copy)
+ * - Writes incoming phone items to the active Wayland clipboard only
+ *   (wl-copy). Remote items are deliberately NOT stored into cliphist
+ *   history: phone clips may contain secrets and cliphist persists them.
+ *   If the user runs their own `wl-paste --watch cliphist store`, wl-copy
+ *   may still trigger their watcher — that is their setup, not ours.
  */
 export class CliphistClipboardProvider implements ClipboardProvider {
   readonly name = "cliphist";
@@ -233,28 +276,12 @@ export class CliphistClipboardProvider implements ClipboardProvider {
   }
 
   write(payload: ClipboardPayload): void {
-    // 1. Copy to active Wayland clipboard (which also triggers wl-paste --watch cliphist store)
+    // Active Wayland clipboard only. Never persist remote-originated clips
+    // into cliphist history (see class comment); readLatest() still picks
+    // up locally-copied items via the user's own cliphist watcher, and the
+    // bridge's lastKnownSha suppresses re-ingesting our own wl-copy writes
+    // if that watcher does store them.
     this.wayland.write(payload);
-    // 2. Also ensure it is stored in cliphist even if a watcher isn't active yet
-    try {
-      const env = buildWaylandEnv();
-      Bun.spawnSync(["cliphist", "store"], {
-        env,
-        stdin: payload.data,
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      const list = Bun.spawnSync(["cliphist", "list"], {
-        env,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (list.exitCode === 0 && list.stdout.length > 0) {
-        this.lastEntryHeader = Buffer.from(list.stdout).toString("utf8").split("\n")[0] || "";
-      }
-    } catch {
-      // ignore if cliphist temporarily busy
-    }
   }
 
   stop(): void {
@@ -283,12 +310,27 @@ export class ClipboardBridge {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private readonly provider: ClipboardProvider;
   private readonly hostLabel: string;
+  private readonly persistPath?: string;
 
-  constructor(enableSystemClipboard: boolean, customProvider?: ClipboardProvider) {
+  constructor(
+    enableSystemClipboard: boolean,
+    customProvider?: ClipboardProvider,
+    persistPath?: string,
+  ) {
     this.provider =
       customProvider ??
       (enableSystemClipboard ? createClipboardProvider() : new MemoryClipboardProvider());
     this.hostLabel = hostname();
+    this.persistPath = persistPath;
+    // Restore the latest item (if any) without calling provider.write:
+    // loading must have no provider side effects. The existing startup
+    // poll below is read-only and only replaces it if the system
+    // clipboard has different content, via the usual pollOnce path.
+    const persisted = this.loadPersistedItem();
+    if (persisted) {
+      this.current = persisted;
+      this.lastKnownSha = persisted.sha256;
+    }
     if (enableSystemClipboard && this.provider.name !== "memory") {
       this.pollOnce();
       this.pollTimer = setInterval(() => this.pollOnce(), 1200);
@@ -300,7 +342,129 @@ export class ClipboardBridge {
   }
 
   getLatest(): ClipboardItem | null {
+    if (!this.current) return null;
+    // Expired in-memory clip: serve nothing, but deliberately keep
+    // current/lastKnownSha intact. Clearing lastKnownSha could make
+    // the next pollOnce() re-ingest the still-current system clipboard
+    // copy in a loop; keeping state means pollOnce() adopts a genuinely
+    // fresh/different system clip (new sha) with a fresh timestamp,
+    // while this stale copy is simply no longer served.
+    if (Date.now() - this.current.updatedAtMs > CLIPBOARD_PERSIST_TTL_MS) return null;
     return this.current;
+  }
+
+  private loadPersistedItem(): ClipboardItem | null {
+    if (!this.persistPath) return null;
+    const persistPath = this.persistPath;
+    // Best-effort scrub of a persisted clip that must not be adopted
+    // (expired, or sensitive text): unlink so it cannot linger on disk
+    // or resurrect on a later restart.
+    const dropPersistedFile = () => {
+      try {
+        rmSync(persistPath, { force: true });
+      } catch {
+        // Best-effort scrub.
+      }
+    };
+    try {
+      const parsed = JSON.parse(readFileSync(persistPath, "utf8")) as Partial<ClipboardItem>;
+      if (!parsed || typeof parsed !== "object") return null;
+      const nowMs = Date.now();
+      const updatedAtMs =
+        typeof parsed.updatedAtMs === "number" &&
+        Number.isFinite(parsed.updatedAtMs) &&
+        parsed.updatedAtMs >= 0
+          ? parsed.updatedAtMs
+          : nowMs;
+      // Expired persisted clip: treat as no clip, adopt nothing, and
+      // unlink the stale file best-effort rather than leaving it for a
+      // later persistCurrent() to overwrite.
+      if (nowMs - updatedAtMs > CLIPBOARD_PERSIST_TTL_MS) {
+        dropPersistedFile();
+        return null;
+      }
+      const sourceDevice =
+        typeof parsed.sourceDevice === "string" ? parsed.sourceDevice : this.hostLabel;
+      // The stored sha is restored as stored (and becomes lastKnownSha in
+      // the constructor, preserving loop prevention); it is recomputed
+      // only when absent/not a string.
+      if (parsed.kind === "text") {
+        if (typeof parsed.text !== "string") return null;
+        const raw = Buffer.from(parsed.text, "utf8");
+        if (raw.length === 0 || raw.length > MAX_TEXT_BYTES) return null;
+        // Re-run the at-rest secrecy heuristic on load: a flagged text
+        // clip in clipboard.json (legacy/tampered file — persistCurrent
+        // never writes one) is dropped and unlinked, not adopted.
+        if (looksSensitiveText(parsed.text)) {
+          dropPersistedFile();
+          return null;
+        }
+        return {
+          kind: "text",
+          mime:
+            typeof parsed.mime === "string" && parsed.mime ? parsed.mime : "text/plain",
+          text: parsed.text,
+          sha256:
+            typeof parsed.sha256 === "string" && parsed.sha256
+              ? parsed.sha256
+              : sha256Buffer(raw),
+          sourceDevice,
+          updatedAtMs,
+        };
+      }
+      if (parsed.kind === "image") {
+        if (typeof parsed.dataBase64 !== "string" || !parsed.dataBase64) return null;
+        const raw = Buffer.from(parsed.dataBase64, "base64");
+        if (raw.length === 0 || raw.length > MAX_IMAGE_BYTES) return null;
+        return {
+          kind: "image",
+          mime:
+            typeof parsed.mime === "string" && /^image\/[a-z0-9.+-]+$/i.test(parsed.mime)
+              ? parsed.mime.toLowerCase()
+              : "image/png",
+          dataBase64: parsed.dataBase64,
+          sha256:
+            typeof parsed.sha256 === "string" && parsed.sha256
+              ? parsed.sha256
+              : sha256Buffer(raw),
+          sourceDevice,
+          updatedAtMs,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private persistCurrent() {
+    if (!this.persistPath || !this.current) return;
+    // At-rest gate only (see looksSensitiveText): sensitive TEXT clips
+    // still live-sync via this.current / provider.write in callers, but
+    // are never written to clipboard.json. Images persist as before.
+    if (
+      this.current.kind === "text" &&
+      typeof this.current.text === "string" &&
+      looksSensitiveText(this.current.text)
+    ) {
+      // Also remove any earlier persisted clip: leaving it on disk would
+      // resurrect that superseded clip on restart even though the current
+      // (sensitive) clip is intentionally not persisted.
+      try {
+        rmSync(this.persistPath, { force: true });
+      } catch {
+        // Best-effort, matching the write path below.
+      }
+      return;
+    }
+    try {
+      mkdirSync(dirname(this.persistPath), { recursive: true });
+      const tmp = `${this.persistPath}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify(this.current, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+      renameSync(tmp, this.persistPath);
+    } catch {
+      // Best-effort persistence, matching the history store.
+    }
   }
 
   applyRemote(input: {
@@ -332,6 +496,7 @@ export class ClipboardBridge {
       };
       this.current = item;
       this.lastKnownSha = sha256;
+      this.persistCurrent();
       this.provider.write({ kind: "image", mime, data: raw });
       return item;
     }
@@ -352,6 +517,7 @@ export class ClipboardBridge {
     };
     this.current = item;
     this.lastKnownSha = sha256;
+    this.persistCurrent();
     this.provider.write({ kind: "text", mime: "text/plain", data: raw });
     return item;
   }
@@ -380,6 +546,7 @@ export class ClipboardBridge {
         sourceDevice: this.hostLabel,
         updatedAtMs: Date.now(),
       };
+      this.persistCurrent();
     } else {
       const text = Buffer.from(payload.data).toString("utf8");
       if (!text) return;
@@ -391,6 +558,7 @@ export class ClipboardBridge {
         sourceDevice: this.hostLabel,
         updatedAtMs: Date.now(),
       };
+      this.persistCurrent();
     }
   }
 }

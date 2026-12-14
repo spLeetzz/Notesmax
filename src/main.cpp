@@ -13,6 +13,9 @@
 #include <QFileInfo>
 #include <QSettings>
 #include <QStandardPaths>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "backend.h"
 #include "cli.h"
@@ -21,6 +24,9 @@
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    // Everything the app creates (settings with the AI key, vault history
+    // snapshots) is owner-only by default.
+    umask(077);
     // Answered before the application exists, so it needs no display.
     if (const std::optional<int> exitCode = Cli::handleArguments(argc, argv))
         return *exitCode;
@@ -44,8 +50,40 @@ int main(int argc, char *argv[]) {
                                       .filePath(QStringLiteral("Omacom/omawrite.conf"));
         if (newConfig != oldConfig && !QFile::exists(newConfig) && QFile::exists(oldConfig)) {
             QDir().mkpath(QFileInfo(newConfig).absolutePath());
-            QFile::copy(oldConfig, newConfig);
+            // Create owner-only from the start: this file holds the API key.
+            QFile oldFile(oldConfig);
+            if (oldFile.open(QIODevice::ReadOnly)) {
+                const QByteArray bytes = oldFile.readAll();
+                oldFile.close();
+                const int fd = ::open(newConfig.toUtf8().constData(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+                bool migrated = false;
+                if (fd >= 0) {
+                    const char *data = bytes.constData();
+                    qint64 remaining = bytes.size();
+                    migrated = true;
+                    while (remaining > 0) {
+                        const ssize_t written = ::write(fd, data, size_t(remaining));
+                        if (written <= 0) {
+                            migrated = false;
+                            break;
+                        }
+                        data += written;
+                        remaining -= written;
+                    }
+                    ::close(fd);
+                }
+                if (migrated)
+                    QFile::remove(oldConfig);
+            }
         }
+        // Tighten a pre-existing config (e.g. created 0644 before
+        // umask(077) took effect, or by an older build) to owner-only
+        // before Backend/AiCompleter can write the API key into it.
+        // The migration above already creates 0600, so this is
+        // idempotent there; a missing file needs no chmod.
+        if (QFile::exists(newConfig))
+            QFile::setPermissions(newConfig,
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
     QQuickStyle::setStyle(QStringLiteral("Material"));

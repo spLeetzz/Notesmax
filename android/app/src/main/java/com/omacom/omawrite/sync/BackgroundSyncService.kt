@@ -50,45 +50,69 @@ class BackgroundSyncService : Service() {
     /**
      * A local copy waiting to be pushed. Background clipboard reads are
      * best-effort (Android/OEMs may return null/empty while another app owns
-     * focus), so a failed push is NOT dropped: it stays pending and retries
-     * on loop ticks (up to [MAX_CLIP_PUSH_ATTEMPTS] tries), clearing on
-     * success. While the user keeps using the phone, focus returns and a
-     * later attempt can read the clip properly.
+     * focus), so a failed push is NOT dropped when attempts run out: the
+     * pending flag stays set until the push succeeds, proves already-synced
+     * (including the echo of a PC clip pulled into the system clipboard,
+     * whose sha ClipboardSyncManager sets before `setPrimaryClip`), proves
+     * not-pushable (sensitive/blank/oversized), or a new copy/manual push
+     * supersedes it. Per foreground opportunity at most
+     * [MAX_CLIP_PUSH_ATTEMPTS_PER_OPPORTUNITY] tries run; after that the
+     * loop pauses and re-arms in bursts with exponential backoff
+     * ([clipPushBackoffMs]) instead of hammering every tick forever.
      */
     @Volatile
     private var pendingClipPush: Boolean = false
 
     @Volatile
     private var clipPushAttempts: Int = 0
+
+    @Volatile
+    private var lastClipPushAttemptMs: Long = 0L
     private val clipPushInFlight = AtomicBoolean(false)
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         pendingClipPush = true
         clipPushAttempts = 0
+        lastClipPushAttemptMs = 0L
         val base = activeBaseUrl ?: return@OnPrimaryClipChangedListener
         scope.launch {
             tryFlushPendingClipPush(base)
         }
     }
 
+    private fun clipPushBackoffMs(attempts: Int): Long {
+        val exp = (attempts - MAX_CLIP_PUSH_ATTEMPTS_PER_OPPORTUNITY).coerceIn(0, 4)
+        return (CLIP_PUSH_BACKOFF_INITIAL_MS shl exp).coerceAtMost(CLIP_PUSH_BACKOFF_MAX_MS)
+    }
+
     private suspend fun tryFlushPendingClipPush(base: String) {
         if (!pendingClipPush) return
+        // Burst budget for this opportunity spent: keep pendingClipPush set
+        // (never drop on attempts) and pause until the exponential backoff
+        // for the current attempt count elapses, or the next
+        // new-copy/manual opportunity resets the counter to 0.
+        if (clipPushAttempts >= MAX_CLIP_PUSH_ATTEMPTS_PER_OPPORTUNITY &&
+            System.currentTimeMillis() - lastClipPushAttemptMs < clipPushBackoffMs(clipPushAttempts)
+        ) return
         if (!clipPushInFlight.compareAndSet(false, true)) return
         try {
             if (!pendingClipPush) return
-            val ok = clipSync.pushLocalClipboard(base)
-            if (ok) {
-                pendingClipPush = false
-                clipPushAttempts = 0
-            } else if (++clipPushAttempts >= MAX_CLIP_PUSH_ATTEMPTS) {
-                // Bounded retries exhausted (e.g. clip unreadable/empty or
-                // unchanged): drop the pending flag instead of retrying
-                // forever. The next real copy re-arms it via clipListener.
-                pendingClipPush = false
-                clipPushAttempts = 0
+            lastClipPushAttemptMs = System.currentTimeMillis()
+            when (clipSync.pushLocalClipboardResult(base)) {
+                ClipboardSyncManager.PushResult.PUSHED,
+                ClipboardSyncManager.PushResult.ALREADY_SYNCED,
+                ClipboardSyncManager.PushResult.SKIPPED -> {
+                    pendingClipPush = false
+                    clipPushAttempts = 0
+                    lastClipPushAttemptMs = 0L
+                }
+                ClipboardSyncManager.PushResult.FAILED -> {
+                    // Unreadable in background or PUT failed: stay pending.
+                    // clipPushAttempts only gates/backoffs retries; it
+                    // never clears pendingClipPush by itself.
+                    clipPushAttempts++
+                }
             }
-            // Otherwise: leave pendingClipPush set — the sync loop retries
-            // on its next ticks, by when the clipboard may be readable.
         } finally {
             clipPushInFlight.set(false)
         }
@@ -117,10 +141,14 @@ class BackgroundSyncService : Service() {
         } else {
             startForeground(NOTIF_ID, notif)
         }
+        // FGS is up: (re)assert the WorkManager fallback so it self-heals
+        // even if the app hasn't been opened since install/update.
+        runCatching { PeriodicSyncWorker.enqueue(this) }
 
         if (intent?.action == ACTION_PUSH_CLIPBOARD) {
             pendingClipPush = true
             clipPushAttempts = 0
+            lastClipPushAttemptMs = 0L
             scope.launch {
                 val base = activeBaseUrl ?: probeReachableUrl()
                 activeBaseUrl = base
@@ -139,30 +167,49 @@ class BackgroundSyncService : Service() {
     /**
      * Android 15+ kills dataSync foreground services that exhaust their
      * quota and calls onTimeout instead of crashing the app; stop cleanly.
-     * (API 35 callback — never invoked on older Android versions.)
+     * Before stopping, queue a one-time WorkManager sync (REPLACE any
+     * pending one-time pass) so pending notes/clipboard work is not lost
+     * with the service. (API 35 callback — never invoked on older Android.)
      */
     override fun onTimeout(startId: Int) {
+        runCatching { PeriodicSyncWorker.enqueueOneTime(this) }
         stopSelf(startId)
     }
 
     private fun startSyncLoop() {
         loopJob = scope.launch {
             var tick = 0
+            var offlineDelayMs = OFFLINE_BACKOFF_INITIAL_MS
             while (isActive) {
                 if (!prefs.isPaired) {
                     stopSelf()
                     return@launch
                 }
 
-                val base = activeBaseUrl?.takeIf { pingUrl(it) } ?: probeReachableUrl()
+                // Trust the cached URL instead of re-pinging it every tick:
+                // ping only when there is no usable cache (first run, cache
+                // no longer in prefs.serverUrls, or a failed syncAll below
+                // cleared it). syncAll probes candidates itself every 8th
+                // tick, so a dead cached URL is detected there at the
+                // latest, within ~20s.
+                val cached = activeBaseUrl
+                val base = if (cached != null && cached in prefs.serverUrls) {
+                    cached
+                } else {
+                    probeReachableUrl()
+                }
                 activeBaseUrl = base
 
                 if (base != null) {
+                    offlineDelayMs = OFFLINE_BACKOFF_INITIAL_MS
                     // Clipboard sync runs every ~2.5s (0-byte no-op when unchanged)
                     if (prefs.clipboardSyncEnabled) {
                         // Retry any pending local push first, so a local copy
                         // wins over a stale remote pull overwriting it.
                         if (pendingClipPush) {
+                            // tryFlushPendingClipPush enforces the
+                            // per-opportunity burst budget + backoff pause;
+                            // pending itself is never dropped on attempts.
                             tryFlushPendingClipPush(base)
                         }
                         clipSync.pullRemoteClipboard(base)
@@ -170,6 +217,12 @@ class BackgroundSyncService : Service() {
                     // Full vault notes sync runs every ~20s (every 8th tick)
                     if (tick % 8 == 0) {
                         val rep = syncEngine.syncAll()
+                        // Adopt the engine's reachability verdict: ok ->
+                        // refresh cache to the URL it actually used;
+                        // unreachable (blank activeUrl) -> clear cache so
+                        // the next tick reprobes instead of trusting a
+                        // dead URL.
+                        activeBaseUrl = rep.activeUrl.takeIf { it.isNotBlank() }
                         val label = if (rep.conflicts > 0) {
                             "Connected · ${rep.conflicts} conflict(s) to review"
                         } else {
@@ -182,7 +235,8 @@ class BackgroundSyncService : Service() {
                 } else {
                     updateNotification("Offline — waiting for PC on LAN or Tailscale")
                     tick = 0
-                    delay(8000L)
+                    delay(offlineDelayMs)
+                    offlineDelayMs = (offlineDelayMs * 2).coerceAtMost(OFFLINE_BACKOFF_MAX_MS)
                 }
             }
         }
@@ -260,7 +314,13 @@ class BackgroundSyncService : Service() {
     companion object {
         private const val CHANNEL_ID = "omawrite_sync_channel"
         private const val NOTIF_ID = 47821
-        private const val MAX_CLIP_PUSH_ATTEMPTS = 6
+        /** Tries per foreground/manual/new-clip opportunity; exhausting
+         *  this pauses retries (with backoff re-arm), never drops pending. */
+        private const val MAX_CLIP_PUSH_ATTEMPTS_PER_OPPORTUNITY = 3
+        private const val CLIP_PUSH_BACKOFF_INITIAL_MS = 5_000L
+        private const val CLIP_PUSH_BACKOFF_MAX_MS = 60_000L
+        private const val OFFLINE_BACKOFF_INITIAL_MS = 8_000L
+        private const val OFFLINE_BACKOFF_MAX_MS = 60_000L
         const val ACTION_PUSH_CLIPBOARD = "com.omacom.omawrite.PUSH_CLIPBOARD"
 
         /**

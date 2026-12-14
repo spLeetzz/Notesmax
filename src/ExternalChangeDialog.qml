@@ -22,6 +22,8 @@ Dialog {
 
     signal keepRequested()
     signal reloadRequested()
+    signal mergeRequested()
+    signal copyRequested()
 
     modal: true
     focus: true
@@ -95,6 +97,50 @@ Dialog {
             spacing: 8
 
             SquareDialogButton {
+                id: copyButton
+                objectName: "saveExternalCopyButton"
+                text: qsTr("Save a copy")
+                visible: !root.deleted
+                enabled: !root.deleted
+                darkMode: root.darkMode
+                textScale: root.textScale
+                labelColor: root.textColor
+                activeColor: root.activeButtonColor
+                activeLabelColor: root.activeButtonLabelColor
+                KeyNavigation.left: mergeButton
+                KeyNavigation.right: keepButton
+                KeyNavigation.tab: mergeButton
+                KeyNavigation.backtab: mergeButton
+                onClicked: {
+                    root.decided = true;
+                    root.close();
+                    root.copyRequested();
+                }
+            }
+
+            SquareDialogButton {
+                id: mergeButton
+                objectName: "mergeExternalButton"
+                text: qsTr("Edit merged")
+                visible: !root.deleted
+                enabled: !root.deleted
+                darkMode: root.darkMode
+                textScale: root.textScale
+                labelColor: root.textColor
+                activeColor: root.activeButtonColor
+                activeLabelColor: root.activeButtonLabelColor
+                KeyNavigation.left: copyButton
+                KeyNavigation.right: keepButton
+                KeyNavigation.tab: copyButton
+                KeyNavigation.backtab: copyButton
+                onClicked: {
+                    root.decided = true;
+                    root.close();
+                    root.mergeRequested();
+                }
+            }
+
+            SquareDialogButton {
                 id: keepButton
                 objectName: "keepButton"
                 text: qsTr("Keep Mine")
@@ -104,10 +150,10 @@ Dialog {
                 primary: root.deleted
                 activeColor: root.activeButtonColor
                 activeLabelColor: root.activeButtonLabelColor
-                KeyNavigation.left: reloadButton
+                KeyNavigation.left: mergeButton
                 KeyNavigation.right: reloadButton
-                KeyNavigation.tab: reloadButton
-                KeyNavigation.backtab: reloadButton
+                KeyNavigation.tab: copyButton
+                KeyNavigation.backtab: copyButton
                 onClicked: {
                     root.decided = true;
                     root.close();

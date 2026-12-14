@@ -22,6 +22,7 @@ After=network-online.target graphical-session.target
 
 [Service]
 Type=simple
+UMask=0077
 ExecStart=$BUN_BIN run $ROOT_DIR/sync-daemon/server.ts
 Restart=on-failure
 RestartSec=2

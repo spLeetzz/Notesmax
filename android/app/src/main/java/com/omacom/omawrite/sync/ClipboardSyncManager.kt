@@ -1,8 +1,11 @@
 package com.omacom.omawrite.sync
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import android.util.Base64
 import androidx.core.content.FileProvider
 import com.omacom.omawrite.data.PrefsStore
@@ -22,21 +25,61 @@ class ClipboardSyncManager(
 ) {
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
+    /** Distinguishes the reasons [pushLocalClipboardResult] did not push. */
+    enum class PushResult {
+        /** Pushed to the PC; [PrefsStore.lastClipboardSha] updated. */
+        PUSHED,
+
+        /**
+         * Clipboard content is already the last synced content (sha match).
+         * Includes the echo of a PC-originated clip written by
+         * [pullRemoteClipboard]: that path sets `lastClipboardSha` before
+         * `setPrimaryClip`, so the clip-listener echo resolves to this and
+         * callers can clear their pending flag instead of retrying it.
+         */
+        ALREADY_SYNCED,
+
+        /**
+         * This clip must never (or currently cannot) be pushed: sensitive,
+         * blank, oversized, or clipboard sync is off/unpaired. Retrying this
+         * clip cannot succeed; a new copy/manual push re-arms pushers.
+         */
+        SKIPPED,
+
+        /**
+         * Retryable failure: clipboard unreadable in the background
+         * (null/empty primary clip, unreadable image bytes) or the PUT
+         * failed. Callers must keep the push pending, not drop it.
+         */
+        FAILED,
+    }
+
     /**
      * Reads current Android clipboard (plain text OR image URI) and pushes to PC if changed.
      * Safe to call whenever the app or floating overlay has focus.
      *
      * Background reads are best-effort only: Android restricts clipboard
      * access to the focused/IME app (and some OEMs return null/empty or a
-     * stale clip to background services), so a `false` return can mean
-     * "not readable right now" rather than "clipboard empty/unchanged".
-     * Callers must treat false as retryable, not as proof there is nothing
-     * to push (BackgroundSyncService keeps such pushes pending and retries).
+     * stale clip to background services), so use [pushLocalClipboardResult]
+     * when the distinction matters: [PushResult.FAILED] means "not readable
+     * right now" and must stay pending, while
+     * [PushResult.ALREADY_SYNCED]/[PushResult.SKIPPED] mean this clip needs
+     * no (further) push. [pushLocalClipboard] keeps the old Boolean shape
+     * (`true` only for [PushResult.PUSHED]) for simple callers.
      */
-    suspend fun pushLocalClipboard(activeBaseUrl: String): Boolean = withContext(Dispatchers.IO) {
-        if (!prefs.isPaired || !prefs.clipboardSyncEnabled) return@withContext false
-        val clip = runCatching { clipboard.primaryClip }.getOrNull() ?: return@withContext false
-        if (clip.itemCount == 0) return@withContext false
+    suspend fun pushLocalClipboard(activeBaseUrl: String): Boolean =
+        pushLocalClipboardResult(activeBaseUrl) == PushResult.PUSHED
+
+    suspend fun pushLocalClipboardResult(activeBaseUrl: String): PushResult =
+        withContext(Dispatchers.IO) {
+        if (!prefs.isPaired || !prefs.clipboardSyncEnabled) return@withContext PushResult.SKIPPED
+        val clip = runCatching { clipboard.primaryClip }.getOrNull()
+            ?: return@withContext PushResult.FAILED
+        if (clip.itemCount == 0) return@withContext PushResult.FAILED
+        // Password-manager / sensitive clips never leave this device.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && clip.description?.hasExtra(ClipDescription.EXTRA_IS_SENSITIVE) == true)
+            return@withContext PushResult.SKIPPED
 
         val item = clip.getItemAt(0)
         val uri = item.uri
@@ -45,10 +88,11 @@ class ClipboardSyncManager(
             if (mime.startsWith("image/")) {
                 val bytes = runCatching {
                     context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                }.getOrNull() ?: return@withContext false
-                if (bytes.isEmpty() || bytes.size > 12 * 1024 * 1024) return@withContext false
+                }.getOrNull() ?: return@withContext PushResult.FAILED
+                if (bytes.isEmpty()) return@withContext PushResult.FAILED
+                if (bytes.size > 12 * 1024 * 1024) return@withContext PushResult.SKIPPED
                 val sha = sha256Hex(bytes)
-                if (sha == prefs.lastClipboardSha) return@withContext false
+                if (sha == prefs.lastClipboardSha) return@withContext PushResult.ALREADY_SYNCED
 
                 val payload = JSONObject().apply {
                     put("kind", "image")
@@ -57,16 +101,16 @@ class ClipboardSyncManager(
                 }
                 val ok = putClipboard(activeBaseUrl, payload)
                 if (ok) prefs.lastClipboardSha = sha
-                return@withContext ok
+                return@withContext if (ok) PushResult.PUSHED else PushResult.FAILED
             }
         }
 
         val text = runCatching { item.coerceToText(context)?.toString() }.getOrNull().orEmpty()
-        if (text.isBlank()) return@withContext false
+        if (text.isBlank()) return@withContext PushResult.SKIPPED
         val bytes = text.toByteArray(Charsets.UTF_8)
-        if (bytes.size > 512 * 1024) return@withContext false
+        if (bytes.size > 512 * 1024) return@withContext PushResult.SKIPPED
         val sha = sha256Hex(bytes)
-        if (sha == prefs.lastClipboardSha) return@withContext false
+        if (sha == prefs.lastClipboardSha) return@withContext PushResult.ALREADY_SYNCED
 
         val payload = JSONObject().apply {
             put("kind", "text")
@@ -75,7 +119,7 @@ class ClipboardSyncManager(
         }
         val ok = putClipboard(activeBaseUrl, payload)
         if (ok) prefs.lastClipboardSha = sha
-        ok
+        if (ok) PushResult.PUSHED else PushResult.FAILED
     }
 
     /**
@@ -118,7 +162,19 @@ class ClipboardSyncManager(
             )
             prefs.lastClipboardSha = sha
             withContext(Dispatchers.Main) {
-                clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Omawrite Image", contentUri))
+                clipboard.setPrimaryClip(
+                    sensitiveClip(ClipData.newUri(context.contentResolver, "Omawrite Image", contentUri))
+                )
+            }
+            // Drop screenshots pulled earlier (pc_clip.* with another
+            // extension) so they don't accumulate in cache. The new file
+            // stays: the clipboard URI above points at it.
+            runCatching {
+                val writtenAt = outFile.lastModified()
+                dir.listFiles()
+                    ?.filter { it.name.startsWith("pc_clip.") }
+                    ?.filter { it.absolutePath != outFile.absolutePath && it.lastModified() < writtenAt }
+                    ?.forEach { it.delete() }
             }
             return@withContext "Synced image from PC"
         }
@@ -128,11 +184,41 @@ class ClipboardSyncManager(
             if (text.isBlank()) return@withContext null
             prefs.lastClipboardSha = sha
             withContext(Dispatchers.Main) {
-                clipboard.setPrimaryClip(ClipData.newPlainText("Omawrite PC", text))
+                clipboard.setPrimaryClip(sensitiveClip(ClipData.newPlainText("Omawrite PC", text)))
             }
             return@withContext "Synced text from PC"
         }
         null
+    }
+
+    /**
+     * Marks a PC-originated clip sensitive (API 33+) so paste previews and
+     * other apps treat it as sensitive content. [pushLocalClipboard] also
+     * skips such clips via its EXTRA_IS_SENSITIVE check, on top of the sha
+     * loop prevention. Best-effort: any failure returns the clip unchanged.
+     */
+    private fun sensitiveClip(clip: ClipData): ClipData {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return runCatching {
+                val description = clip.description ?: return@runCatching clip
+                val mimeTypes = description.filterMimeTypes("*/*")
+                if (mimeTypes == null || mimeTypes.isEmpty()) {
+                    val extras = description.extras ?: PersistableBundle()
+                    extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    description.extras = extras
+                    clip
+                } else {
+                    // Clone the description: extras on the ClipData-owned
+                    // copy are not reliably mutable across OEM builds.
+                    val cloned = ClipDescription(description.label ?: "Omawrite", mimeTypes)
+                    val extras = cloned.extras ?: PersistableBundle()
+                    extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    cloned.extras = extras
+                    ClipData(cloned, clip.getItemAt(0))
+                }
+            }.getOrElse { clip }
+        }
+        return clip
     }
 
     private fun putClipboard(baseUrl: String, payload: JSONObject): Boolean = runCatching {

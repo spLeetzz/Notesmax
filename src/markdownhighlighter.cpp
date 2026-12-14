@@ -6,6 +6,7 @@
 #include <QFontMetricsF>
 #include <QTextBlock>
 #include <QTextDocument>
+#include <QTextLayout>
 
 #include <algorithm>
 #include <utility>
@@ -16,6 +17,79 @@ namespace {
 bool hasInlineDelimiters(const QString &text) {
     return text.contains(QLatin1Char('*')) || text.contains(QLatin1Char('_'))
         || text.contains(QLatin1Char('[')) || text.contains(QLatin1Char('~'));
+}
+
+// Unescaped pipes only: \| is cell text, not a cell boundary.
+QList<int> tablePipePositions(const QString &text) {
+    QList<int> pipes;
+    for (int i = 0; i < text.length(); ++i) {
+        if (text.at(i) != QLatin1Char('|'))
+            continue;
+        int backslashes = 0;
+        for (int j = i - 1; j >= 0 && text.at(j) == QLatin1Char('\\'); --j)
+            ++backslashes;
+        if (backslashes % 2 == 0)
+            pipes.append(i);
+    }
+    return pipes;
+}
+
+// A separator cell is only an optional colon, dashes, and an optional colon,
+// so a rule like "- - -" or a cell holding just ":" never qualifies.
+bool isTableSeparator(const QString &text) {
+    static const QRegularExpression separatorRe(QStringLiteral("^\\s*\\|?[\\s:|-]+\\|?\\s*$"));
+    static const QRegularExpression cellRe(QStringLiteral("^:?-+:?$"));
+    if (!separatorRe.match(text).hasMatch())
+        return false;
+    const auto cells = text.split(QLatin1Char('|'));
+    bool anyCell = false;
+    for (int i = 0; i < cells.size(); ++i) {
+        const QString cell = cells.at(i).trimmed();
+        if (cell.isEmpty()) {
+            if (i != 0 && i != cells.size() - 1)
+                return false;
+            continue;
+        }
+        if (!cellRe.match(cell).hasMatch())
+            return false;
+        anyCell = true;
+    }
+    return anyCell;
+}
+
+// Some pipe has non-empty trimmed cells on both sides, as in "| a | b |"
+// or "a | b". Heading, quote, fence, and list starts are never headers.
+bool isTableHeader(const QString &text) {
+    if (MarkdownHighlighter::isThematicBreak(text))
+        return false;
+    int first = 0;
+    while (first < text.length() && text.at(first).isSpace())
+        ++first;
+    if (first >= text.length())
+        return false;
+    const QChar firstChar = text.at(first);
+    if (firstChar == QLatin1Char('#') || firstChar == QLatin1Char('>')
+            || firstChar == QLatin1Char('`') || firstChar == QLatin1Char('~'))
+        return false;
+    static const QRegularExpression listRe(QStringLiteral("^\\s*(?:[-+*]|\\d+[.)])\\s+"));
+    if (listRe.match(text).hasMatch())
+        return false;
+    const QList<int> pipes = tablePipePositions(text);
+    for (int i = 0; i < pipes.size(); ++i) {
+        const int pipe = pipes.at(i);
+        const int leftStart = i == 0 ? 0 : pipes.at(i - 1) + 1;
+        const int rightEnd = i + 1 < pipes.size() ? pipes.at(i + 1) : text.length();
+        if (!text.mid(leftStart, pipe - leftStart).trimmed().isEmpty()
+                && !text.mid(pipe + 1, rightEnd - pipe - 1).trimmed().isEmpty())
+            return true;
+    }
+    return false;
+}
+
+bool isSeparatorForHeader(const QString &header, const QString &separator) {
+    if (!isTableHeader(header) || !isTableSeparator(separator))
+        return false;
+    return qAbs(tablePipePositions(header).size() - tablePipePositions(separator).size()) <= 1;
 }
 
 } // namespace
@@ -110,6 +184,12 @@ void MarkdownHighlighter::rehighlightAll() {
         layout->documentSize();
 }
 
+bool MarkdownHighlighter::isCaretBlock() const {
+    if (!document() || m_caret.isNull())
+        return false;
+    return document()->findBlock(m_caret.position()).blockNumber() == currentBlock().blockNumber();
+}
+
 void MarkdownHighlighter::setCaret(int position) {
     if (!document())
         return;
@@ -129,28 +209,16 @@ void MarkdownHighlighter::setCaret(int position) {
     }
     m_caret.setPosition(clamped);
 
-    const auto touchesMarkup = [](const QTextBlock &block, int offset) {
-        if (!block.isValid() || offset < 0 || block.userState() >= InsideFence
-                || block.previous().userState() >= InsideFence)
-            return false;
-        const QString text = block.text();
-        if (!hasInlineDelimiters(text))
-            return false;
-        const QList<InlineMarkup> markup = inlineMarkup(text);
-        return std::any_of(markup.cbegin(), markup.cend(), [offset](const InlineMarkup &item) {
-            return offset >= item.markers[0].start
-                && offset <= item.markers[1].start + item.markers[1].length;
-        });
-    };
-
-    // Only the lines the caret left and entered can show different markers,
-    // and only when the caret enters, leaves, or crosses an inline markup span.
+    // Only the lines the caret left and entered can show different markers.
+    // Block markers (headings, lists, quotes, checkboxes, wikilink brackets)
+    // toggle with the caret line too, so both blocks always rehighlight on
+    // a line change; within one line only inline-span crossings matter.
     const QTextBlock entered = m_caret.block();
     const int newOffset = m_caret.positionInBlock();
     if (left != entered) {
-        if (touchesMarkup(left, oldOffset))
+        if (left.isValid())
             rehighlightBlock(left);
-        if (touchesMarkup(entered, newOffset))
+        if (entered.isValid())
             rehighlightBlock(entered);
         return;
     }
@@ -194,12 +262,11 @@ void MarkdownHighlighter::rebuildFormats() {
     // the prose, near enough to read on the scrim behind the editor.
     const QColor quote = blendedTowardBackground(text, background, 0.35);
 
+    QColor fadedMarker = marker;
+    fadedMarker.setAlphaF(0.45);
+
     m_markerFormat = QTextCharFormat();
-    {
-        QColor fadedMarker = marker;
-        fadedMarker.setAlphaF(0.45);
-        m_markerFormat.setForeground(fadedMarker);
-    }
+    m_markerFormat.setForeground(fadedMarker);
 
     // A sub-pixel font size combined with a stretch factor used to make these
     // markers occupy (close to) zero space, but that combination deadlocks Qt's
@@ -235,6 +302,9 @@ void MarkdownHighlighter::rebuildFormats() {
     m_heading1Format = scaledHeadingFormat(1.7);
     m_heading2Format = scaledHeadingFormat(1.4);
     m_heading3Format = scaledHeadingFormat(1.2);
+    m_heading4Format = scaledHeadingFormat(1.15);
+    m_heading5Format = scaledHeadingFormat(1.05);
+    m_heading6Format = scaledHeadingFormat(1.0);
 
     m_headingFormat = QTextCharFormat();
     m_headingFormat.setForeground(text);
@@ -248,12 +318,24 @@ void MarkdownHighlighter::rebuildFormats() {
 
     m_codeFormat = QTextCharFormat();
     m_codeFormat.setForeground(text);
-    if (!m_customCodeBackground.isEmpty())
-        m_codeFormat.setBackground(QColor(m_customCodeBackground));
+    // Without a theme panel, code sits on the accent blended toward the
+    // page, so it stays distinct from tags, which keep the plain panel.
+    m_codeFormat.setBackground(!m_customCodeBackground.isEmpty()
+        ? QColor(m_customCodeBackground)
+        : blendedTowardBackground(link, background, 0.15));
 
     // A fence recedes the way a heading's `#` does, over the panel it opens.
+    // Off the caret line only the foreground fades: the panel stays, so the
+    // fence still reads as part of the code block around it.
     m_fenceFormat = m_codeFormat;
     m_fenceFormat.setForeground(marker);
+    m_fadedFenceFormat = m_fenceFormat;
+    m_fadedFenceFormat.setForeground(fadedMarker);
+
+    m_tableHeaderFormat = QTextCharFormat();
+    m_tableHeaderFormat.setForeground(text);
+    m_tableHeaderFormat.setFontWeight(QFont::Bold);
+    m_tableHeaderFormat.setBackground(blendedTowardBackground(background, link, 0.15));
 
     m_quoteFormat = QTextCharFormat();
     m_quoteFormat.setForeground(quote);
@@ -296,7 +378,10 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
         const bool closing = closesFence(text, fence / 2 + 3,
                                          fence % 2 ? QLatin1Char('~') : QLatin1Char('`'));
         setCurrentBlockState(closing ? Prose : previous);
-        setFormat(0, text.length(), closing ? m_fenceFormat : m_codeFormat);
+        // A closing fence shows in full only on the caret line, while the
+        // code it ends keeps the code panel either way.
+        setFormat(0, text.length(),
+                  closing ? (isCaretBlock() ? m_fenceFormat : m_fadedFenceFormat) : m_codeFormat);
         highlightSearch(text);
         return;
     }
@@ -305,7 +390,7 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
     if (opening > 0) {
         const bool tildes = text.trimmed().startsWith(QLatin1Char('~'));
         setCurrentBlockState(InsideFence + (opening - 3) * 2 + (tildes ? 1 : 0));
-        setFormat(0, text.length(), m_fenceFormat);
+        setFormat(0, text.length(), isCaretBlock() ? m_fenceFormat : m_fadedFenceFormat);
         highlightSearch(text);
         return;
     }
@@ -316,6 +401,8 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
         if (text.contains(QLatin1Char('`')) || text.contains(QLatin1Char('#'))
             || hasInlineDelimiters(text))
             highlightInline(text);
+        if (text.contains(QLatin1Char('|')))
+            highlightTable(text);
     }
     highlightSearch(text);
 }
@@ -465,6 +552,36 @@ QList<int> MarkdownHighlighter::findMatches(const QString &text, const QString &
     return findMatches(text, buildSearchPattern(query));
 }
 
+QList<int> MarkdownHighlighter::visibleSearchMatches(const QString &query) const {
+    QList<int> matches;
+    const QTextDocument *doc = document();
+    if (!doc || query.isEmpty())
+        return matches;
+
+    const SearchPattern pattern = buildSearchPattern(query);
+    for (QTextBlock block = doc->firstBlock(); block.isValid(); block = block.next()) {
+        const QString text = block.text();
+        QList<bool> hidden(text.length(), false);
+        if (const QTextLayout *layout = block.layout()) {
+            for (const QTextLayout::FormatRange &range : layout->formats()) {
+                if (range.format != m_hiddenMarkerFormat)
+                    continue;
+                const int end = qMin(text.length(), range.start + range.length);
+                for (int i = qMax(0, range.start); i < end; ++i)
+                    hidden[i] = true;
+            }
+        }
+        for (const int from : findMatches(text, pattern)) {
+            bool touchesHidden = false;
+            for (int i = from; i < from + pattern.length && !touchesHidden; ++i)
+                touchesHidden = hidden.at(i);
+            if (!touchesHidden)
+                matches.append(block.position() + from);
+        }
+    }
+    return matches;
+}
+
 void MarkdownHighlighter::highlightSearch(const QString &text) {
     if (m_searchPattern.length == 0 || text.size() < m_searchPattern.length)
         return;
@@ -476,6 +593,9 @@ void MarkdownHighlighter::highlightSearch(const QString &text) {
             ? m_currentSearchFormat.background()
             : m_searchFormat.background();
         for (int i = from; i < from + length; ++i) {
+            // Hidden-marker characters stay hidden; the visible remainder
+            // of the match still paints (a match may start on a marker,
+            // e.g. searching "**bold**" — the word paints, markers don't).
             QTextCharFormat format = this->format(i);
             if (format == m_hiddenMarkerFormat)
                 continue;
@@ -493,18 +613,26 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         return;
 
     const QChar firstChar = text.at(first);
-    if (first == 0 && firstChar == QLatin1Char('#')) {
-        static const QRegularExpression headingRe(QStringLiteral("^(#{1,6})(\\s+)(.*)$"));
+    const bool caretHere = isCaretBlock();
+    const QTextCharFormat &markerFmt = caretHere ? m_markerFormat : m_hiddenMarkerFormat;
+
+    if (firstChar == QLatin1Char('#')) {
+        static const QRegularExpression headingRe(QStringLiteral("^(\\s{0,3})(#{1,6})(\\s+)(.*)$"));
         const QRegularExpressionMatch heading = headingRe.match(text);
         if (heading.hasMatch()) {
-            setFormat(0, heading.capturedLength(1) + heading.capturedLength(2),
-                      m_markerFormat);
+            setFormat(0, heading.capturedLength(1) + heading.capturedLength(2)
+                             + heading.capturedLength(3),
+                      markerFmt);
             const QTextCharFormat &headingFormat =
-                heading.capturedLength(1) == 1 ? m_heading1Format
-                : heading.capturedLength(1) == 2
+                heading.capturedLength(2) == 1 ? m_heading1Format
+                : heading.capturedLength(2) == 2
                     ? m_heading2Format
-                    : heading.capturedLength(1) == 3 ? m_heading3Format : m_headingFormat;
-            setFormat(heading.capturedStart(3), heading.capturedLength(3), headingFormat);
+                    : heading.capturedLength(2) == 3
+                        ? m_heading3Format
+                        : heading.capturedLength(2) == 4
+                            ? m_heading4Format
+                            : heading.capturedLength(2) == 5 ? m_heading5Format : m_heading6Format;
+            setFormat(heading.capturedStart(4), heading.capturedLength(4), headingFormat);
             return;
         }
     }
@@ -534,14 +662,88 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         static const QRegularExpression taskRe(
             QStringLiteral("^(\\s*(?:[-+*])\\s+)(\\[(?:[xX]|\\s)\\])(\\s+)(.*)$"));
         const QRegularExpressionMatch task = taskRe.match(text);
-        if (task.hasMatch()
-                && (task.captured(2).at(1) == QLatin1Char('x')
-                    || task.captured(2).at(1) == QLatin1Char('X')))
-            setFormat(task.capturedStart(4), task.capturedLength(4), m_completedTaskFormat);
+        if (task.hasMatch()) {
+            setFormat(task.capturedStart(2), task.capturedLength(2), m_markerFormat);
+            if (task.captured(2).at(1) == QLatin1Char('x')
+                    || task.captured(2).at(1) == QLatin1Char('X'))
+                setFormat(task.capturedStart(4), task.capturedLength(4), m_completedTaskFormat);
+        }
     }
 
     if (isThematicBreak(text))
-        setFormat(0, text.length(), m_markerFormat);
+        setFormat(0, text.length(), markerFmt);
+}
+
+// Tables are character formats only. Runs after the inline pass so pipes
+// can win over it, in header rows as in data rows, while header cells keep
+// markup merged underneath: only hidden markers and code spans are left
+// exactly as they were.
+void MarkdownHighlighter::highlightTable(const QString &text) {
+    const QTextCharFormat &markerFmt = isCaretBlock() ? m_markerFormat : m_hiddenMarkerFormat;
+    const QTextBlock block = currentBlock();
+
+    // Header row: the next line is this row's separator.
+    const QTextBlock next = block.next();
+    if (next.isValid() && isSeparatorForHeader(text, next.text())) {
+        const QList<Span> code = codeSpans(text);
+        QList<bool> inCode(text.length(), false);
+        for (const Span &span : code) {
+            for (int i = span.start; i < span.start + span.length; ++i)
+                inCode[i] = true;
+        }
+        QList<bool> isPipe(text.length(), false);
+        for (const int pipe : tablePipePositions(text))
+            isPipe[pipe] = true;
+        for (int i = 0; i < text.length(); ++i) {
+            if (inCode.at(i))
+                continue;
+            QTextCharFormat merged = format(i);
+            if (merged == m_hiddenMarkerFormat)
+                continue;
+            // Pipes take the marker format whole, hidden off the caret
+            // line and faded on it, exactly as in data and separator
+            // rows; the header bold and panel stay on the cell text.
+            if (isPipe.at(i)) {
+                setFormat(i, 1, markerFmt);
+                continue;
+            }
+            merged.merge(m_tableHeaderFormat);
+            setFormat(i, 1, merged);
+        }
+        return;
+    }
+
+    // Separator row: the previous line is its header.
+    const QTextBlock previous = block.previous();
+    if (previous.isValid() && previous.userState() < InsideFence
+            && isSeparatorForHeader(previous.text(), text)) {
+        setFormat(0, text.length(), markerFmt);
+        return;
+    }
+
+    // Data row: walk back over pipe rows to the separator and its header.
+    QTextBlock above = previous;
+    while (above.isValid() && above.userState() < InsideFence
+           && !isTableSeparator(above.text()) && !tablePipePositions(above.text()).isEmpty()
+           && !isThematicBreak(above.text()))
+        above = above.previous();
+    if (!above.isValid() || above.userState() >= InsideFence || !isTableSeparator(above.text()))
+        return;
+    const QTextBlock header = above.previous();
+    if (!header.isValid() || header.userState() >= InsideFence
+            || !isSeparatorForHeader(header.text(), above.text()))
+        return;
+
+    const QList<Span> code = codeSpans(text);
+    QList<bool> inCode(text.length(), false);
+    for (const Span &span : code) {
+        for (int i = span.start; i < span.start + span.length; ++i)
+            inCode[i] = true;
+    }
+    for (const int pipe : tablePipePositions(text)) {
+        if (!inCode.at(pipe))
+            setFormat(pipe, 1, markerFmt);
+    }
 }
 
 // A line of three or more -, * or _ (spaces allowed between) is a rule, not
@@ -625,8 +827,19 @@ void MarkdownHighlighter::highlightInline(const QString &text) {
             if (backslashes % 2 != 0)
                 continue;
             wikilinks.append(whole);
+            const bool wikilinkCaretHere = isCaretBlock();
             for (int i = whole.start; i < whole.start + whole.length; ++i) {
-                if (!inCode[i])
+                if (inCode[i])
+                    continue;
+                const bool bracket = i < whole.start + 2
+                                     || i >= whole.start + whole.length - 2;
+                if (bracket && !wikilinkCaretHere)
+                    // Replaced, not merged, as for inline markers below:
+                    // a merged hidden format keeps the wikilink's
+                    // underline and colour, so it is neither truly
+                    // hidden nor recognised as hidden by search.
+                    setFormat(i, 1, m_hiddenMarkerFormat);
+                else
                     mergeFormat(i, m_wikilinkFormat);
             }
         }

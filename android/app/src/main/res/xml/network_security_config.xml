@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Allow cleartext HTTP to local LAN and Tailscale sync daemons -->
-    <base-config cleartextTrafficPermitted="true" />
+    <!-- Cleartext HTTP only to this machine's own sync daemon and loopback
+         AI providers (Ollama/LM Studio). Everything else must use HTTPS. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">192.168.1.10</domain>
+    </domain-config>
 </network-security-config>

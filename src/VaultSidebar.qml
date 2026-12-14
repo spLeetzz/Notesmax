@@ -18,6 +18,7 @@ Rectangle {
 
     property bool creatingCollection: false
     property string creatingPageIn: ""
+    property string renamingPath: ""
     property var collapsedMap: ({})
 
     property string activeDocumentText: ""
@@ -29,6 +30,8 @@ Rectangle {
     property var outlineList: []
     property var searchResultsList: []
     property var historyList: []
+    property var collapsedSections: ({})
+    property var touchedSections: ({})
 
     signal openPageRequested(url pageUrl)
     signal syncRequested()
@@ -37,14 +40,22 @@ Rectangle {
 
     onActiveFileUrlChanged: refreshContextSections()
     onActiveDocumentTextChanged: {
-        refreshOutline();
         contextRefreshTimer.restart();
     }
 
     Timer {
         id: contextRefreshTimer
         interval: 800
-        onTriggered: root.refreshContextSections()
+        onTriggered: {
+            root.refreshContextSections();
+            root.refreshOutline();
+        }
+    }
+
+    Timer {
+        id: searchDebounceTimer
+        interval: 120
+        onTriggered: root.refreshSearchResults()
     }
 
     function scaled(px) {
@@ -55,6 +66,20 @@ Rectangle {
         var next = Object.assign({}, collapsedMap);
         next[colName] = !next[colName];
         collapsedMap = next;
+    }
+
+    function sectionCollapsed(sectionKey) {
+        return !!root.collapsedSections[sectionKey];
+    }
+
+    function toggleSection(sectionKey) {
+        var nextTouched = Object.assign({}, root.touchedSections);
+        nextTouched[sectionKey] = true;
+        root.touchedSections = nextTouched;
+
+        var nextCollapsed = Object.assign({}, root.collapsedSections);
+        nextCollapsed[sectionKey] = !nextCollapsed[sectionKey];
+        root.collapsedSections = nextCollapsed;
     }
 
     function matchesFilter(title) {
@@ -68,24 +93,20 @@ Rectangle {
         filterInput.text = tag.replace(/^#/, "");
     }
 
-    // Resolve a [[wikilink]] target (title or filename, .md optional) to a
-    // vault page URL, or "" when no such page exists in any collection.
-    function pageUrlForTitle(title) {
-        if (!vault || !vault.collections)
+    function focusFilter() {
+        filterInput.forceActiveFocus();
+    }
+
+    function firstFilteredPageUrl() {
+        if (root.searchResultsList.length > 0)
+            return root.searchResultsList[0].fileUrl;
+        if (!root.vault)
             return "";
-        var clean = title.trim().toLocaleLowerCase();
-        if (clean.endsWith(".md"))
-            clean = clean.slice(0, -3);
-        if (clean.length === 0)
-            return "";
-        for (var i = 0; i < vault.collections.length; ++i) {
-            var pages = vault.collections[i].pages || [];
+        var cols = root.vault.collections || [];
+        for (var i = 0; i < cols.length; ++i) {
+            var pages = cols[i].pages || [];
             for (var j = 0; j < pages.length; ++j) {
-                var t = (pages[j].title || "").toLocaleLowerCase();
-                var f = (pages[j].fileUrl || "").toString().split("/").pop().toLocaleLowerCase();
-                if (f.endsWith(".md"))
-                    f = f.slice(0, -3);
-                if (t === clean || f === clean)
+                if (root.pageMatches(pages[j]))
                     return pages[j].fileUrl;
             }
         }
@@ -134,17 +155,45 @@ Rectangle {
             root.outgoingList = [];
             return;
         }
-        root.recentList = root.vault.recentPages(12);
-        root.tagsList = root.vault.tags;
+        root.recentList = root.vault.recentPages(12).filter(function(p) {
+            return p.fileUrl !== root.activeFileUrl;
+        });
+        var cols = root.vault.collections || [];
+        if (cols.length === 1 && root.recentList.length > 0) {
+            var firstPaths = {};
+            var firstPages = cols[0].pages || [];
+            for (var i = 0; i < firstPages.length; ++i)
+                firstPaths[firstPages[i].path || ""] = true;
+            var allContained = true;
+            for (var j = 0; j < root.recentList.length; ++j) {
+                if (!firstPaths[root.recentList[j].path || ""]) {
+                    allContained = false;
+                    break;
+                }
+            }
+            if (allContained)
+                root.recentList = [];
+        }
+        root.recentList = root.recentList.slice(0, 6);
+        root.tagsList = (root.vault.tags || []).slice(0, 12);
         if (root.activeFileUrl && root.activeFileUrl.length > 0) {
-            root.backlinksList = root.vault.backlinksFor(root.activeFileUrl);
-            root.outgoingList = root.vault.outgoingLinksFor(root.activeFileUrl);
+            root.backlinksList = root.vault.backlinksFor(root.activeFileUrl).slice(0, 6);
+            root.outgoingList = root.vault.outgoingLinksFor(root.activeFileUrl).slice(0, 6);
         } else {
             root.backlinksList = [];
             root.outgoingList = [];
         }
         var rel = root.relPathForUrl(root.activeFileUrl);
-        root.historyList = rel ? root.vault.pageHistory(rel) : [];
+        root.historyList = (rel ? root.vault.pageHistory(rel) : []).slice(0, 6);
+        if (!root.touchedSections["recent"]) {
+            var shouldCollapseRecent = root.backlinksList.length > 0
+                    || root.historyList.length > 0;
+            if (!!root.collapsedSections["recent"] !== shouldCollapseRecent) {
+                var nextCollapsed = Object.assign({}, root.collapsedSections);
+                nextCollapsed["recent"] = shouldCollapseRecent;
+                root.collapsedSections = nextCollapsed;
+            }
+        }
     }
 
     function refreshOutline() {
@@ -163,8 +212,11 @@ Rectangle {
     Connections {
         target: root.vault
         function onVaultChanged() {
-            root.refreshContextSections();
-            root.refreshSearchResults();
+            // Debounced through the same timers as typing: a vault change
+            // (e.g. our own autosave) must not synchronously re-run the
+            // context queries on the UI thread.
+            contextRefreshTimer.restart();
+            searchDebounceTimer.restart();
         }
     }
 
@@ -300,7 +352,12 @@ Rectangle {
                 font.family: "IBM Plex Mono"
                 font.pixelSize: root.scaled(11)
                 clip: true
-                onTextChanged: root.refreshSearchResults()
+                onTextChanged: searchDebounceTimer.restart()
+                Keys.onReturnPressed: {
+                    var u = root.firstFilteredPageUrl();
+                    if (u)
+                        root.openPageRequested(u);
+                }
             }
 
             Label {
@@ -486,6 +543,7 @@ Rectangle {
                                     anchors.verticalCenter: parent.verticalCenter
                                     anchors.leftMargin: 24
                                     anchors.rightMargin: 10
+                                    visible: root.renamingPath !== pageRow.modelData.path
                                     text: pageRow.modelData.title
                                     elide: Text.ElideRight
                                     color: pageRow.isActive ? root.strongTextColor : root.textColor
@@ -494,12 +552,33 @@ Rectangle {
                                     font.bold: pageRow.isActive
                                 }
 
+                                TextInput {
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.leftMargin: 24
+                                    anchors.rightMargin: 10
+                                    visible: root.renamingPath === pageRow.modelData.path
+                                    text: pageRow.modelData.title
+                                    color: root.strongTextColor
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: root.scaled(11)
+                                    clip: true
+                                    onVisibleChanged: if (visible) forceActiveFocus()
+                                    onAccepted: {
+                                        root.vault.renamePage(pageRow.modelData.path, text.trim());
+                                        root.renamingPath = "";
+                                    }
+                                    Keys.onEscapePressed: root.renamingPath = ""
+                                }
+
                                 MouseArea {
                                     id: pageMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: root.openPageRequested(pageRow.modelData.fileUrl)
+                                    onDoubleClicked: root.renamingPath = pageRow.modelData.path
                                 }
                             }
                         }
@@ -644,10 +723,18 @@ Rectangle {
             id: contextFlick
             Layout.fillWidth: true
             Layout.maximumHeight: root.scaled(250)
-            implicitHeight: visible ? root.scaled(250) : 0
-            visible: root.recentList.length > 0 || root.tagsList.length > 0
-                     || root.backlinksList.length > 0 || root.outgoingList.length > 0
-                     || root.historyList.length > 0 || root.outlineList.length > 0
+            implicitHeight: !visible ? 0
+                : ((root.recentList.length === 0 || root.sectionCollapsed("recent"))
+                   && (root.tagsList.length === 0 || root.sectionCollapsed("tags"))
+                   && (root.backlinksList.length === 0 || root.sectionCollapsed("backlinks"))
+                   && (root.outgoingList.length === 0 || root.sectionCollapsed("outgoing"))
+                   && (root.historyList.length === 0 || root.sectionCollapsed("history"))
+                   && (root.outlineList.length === 0 || root.sectionCollapsed("outline")))
+                    ? 0 : root.scaled(250)
+            visible: filterInput.text.trim().length === 0
+                     && (root.recentList.length > 0 || root.tagsList.length > 0
+                         || root.backlinksList.length > 0 || root.outgoingList.length > 0
+                         || root.historyList.length > 0 || root.outlineList.length > 0)
             contentWidth: width
             contentHeight: contextColumn.implicitHeight + 12
             clip: true
@@ -658,35 +745,95 @@ Rectangle {
                 width: parent.width
                 spacing: 2
 
-                Label {
+                Rectangle {
                     visible: root.recentList.length > 0
-                    Layout.leftMargin: 12
-                    Layout.topMargin: 10
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
                     Layout.bottomMargin: 2
-                    text: qsTr("RECENT")
-                    color: root.mutedColor
-                    font.family: "IBM Plex Mono"
-                    font.pixelSize: root.scaled(10)
-                    font.bold: true
+                    implicitHeight: root.scaled(24)
+                    color: recentHeaderMouse.containsMouse
+                        ? (root.darkMode ? "#1f1f1f" : "#eaeaea") : "transparent"
+
+                    MouseArea {
+                        id: recentHeaderMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleSection("recent")
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 6
+
+                        Label {
+                            text: root.sectionCollapsed("recent") ? "▸" : "▾"
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("RECENT") + " (" + root.recentList.length + ")"
+                            elide: Text.ElideRight
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                            font.bold: true
+                        }
+                    }
                 }
                 Repeater {
-                    model: root.recentList
+                    model: root.sectionCollapsed("recent") ? [] : root.recentList
                     delegate: contextPageRow
                 }
 
-                Label {
+                Rectangle {
                     visible: root.tagsList.length > 0
-                    Layout.leftMargin: 12
-                    Layout.topMargin: 10
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
                     Layout.bottomMargin: 2
-                    text: qsTr("TAGS")
-                    color: root.mutedColor
-                    font.family: "IBM Plex Mono"
-                    font.pixelSize: root.scaled(10)
-                    font.bold: true
+                    implicitHeight: root.scaled(24)
+                    color: tagsHeaderMouse.containsMouse
+                        ? (root.darkMode ? "#1f1f1f" : "#eaeaea") : "transparent"
+
+                    MouseArea {
+                        id: tagsHeaderMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleSection("tags")
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 6
+
+                        Label {
+                            text: root.sectionCollapsed("tags") ? "▸" : "▾"
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("TAGS") + " (" + root.tagsList.length + ")"
+                            elide: Text.ElideRight
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                            font.bold: true
+                        }
+                    }
                 }
                 Flow {
-                    visible: root.tagsList.length > 0
+                    visible: root.tagsList.length > 0 && !root.sectionCollapsed("tags")
                     Layout.fillWidth: true
                     Layout.leftMargin: 12
                     Layout.rightMargin: 12
@@ -724,53 +871,144 @@ Rectangle {
                     }
                 }
 
-                Label {
+                Rectangle {
                     visible: root.backlinksList.length > 0
-                    Layout.leftMargin: 12
-                    Layout.topMargin: 10
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
                     Layout.bottomMargin: 2
-                    text: qsTr("BACKLINKS")
-                    color: root.mutedColor
-                    font.family: "IBM Plex Mono"
-                    font.pixelSize: root.scaled(10)
-                    font.bold: true
+                    implicitHeight: root.scaled(24)
+                    color: backlinksHeaderMouse.containsMouse
+                        ? (root.darkMode ? "#1f1f1f" : "#eaeaea") : "transparent"
+
+                    MouseArea {
+                        id: backlinksHeaderMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleSection("backlinks")
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 6
+
+                        Label {
+                            text: root.sectionCollapsed("backlinks") ? "▸" : "▾"
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("BACKLINKS") + " (" + root.backlinksList.length + ")"
+                            elide: Text.ElideRight
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                            font.bold: true
+                        }
+                    }
                 }
                 Repeater {
-                    model: root.backlinksList
+                    model: root.sectionCollapsed("backlinks") ? [] : root.backlinksList
                     delegate: contextPageRow
                 }
 
-                Label {
+                Rectangle {
                     visible: root.outgoingList.length > 0
-                    Layout.leftMargin: 12
-                    Layout.topMargin: 10
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
                     Layout.bottomMargin: 2
-                    text: qsTr("OUTGOING LINKS")
-                    color: root.mutedColor
-                    font.family: "IBM Plex Mono"
-                    font.pixelSize: root.scaled(10)
-                    font.bold: true
+                    implicitHeight: root.scaled(24)
+                    color: outgoingHeaderMouse.containsMouse
+                        ? (root.darkMode ? "#1f1f1f" : "#eaeaea") : "transparent"
+
+                    MouseArea {
+                        id: outgoingHeaderMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleSection("outgoing")
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 6
+
+                        Label {
+                            text: root.sectionCollapsed("outgoing") ? "▸" : "▾"
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("OUTGOING LINKS") + " (" + root.outgoingList.length + ")"
+                            elide: Text.ElideRight
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                            font.bold: true
+                        }
+                    }
                 }
                 Repeater {
-                    model: root.outgoingList
+                    model: root.sectionCollapsed("outgoing") ? [] : root.outgoingList
                     delegate: contextPageRow
                 }
 
-                Label {
+                Rectangle {
                     visible: root.historyList.length > 0
-                    Layout.leftMargin: 12
-                    Layout.topMargin: 10
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
                     Layout.bottomMargin: 2
-                    text: qsTr("HISTORY")
-                    color: root.mutedColor
-                    font.family: "IBM Plex Mono"
-                    font.pixelSize: root.scaled(10)
-                    font.bold: true
+                    implicitHeight: root.scaled(24)
+                    color: historyHeaderMouse.containsMouse
+                        ? (root.darkMode ? "#1f1f1f" : "#eaeaea") : "transparent"
+
+                    MouseArea {
+                        id: historyHeaderMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleSection("history")
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 6
+
+                        Label {
+                            text: root.sectionCollapsed("history") ? "▸" : "▾"
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("HISTORY") + " (" + root.historyList.length + ")"
+                            elide: Text.ElideRight
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                            font.bold: true
+                        }
+                    }
                 }
                 Repeater {
-                    model: root.historyList
+                    model: root.sectionCollapsed("history") ? [] : root.historyList
 
                     Rectangle {
+                        id: historyDelegate
                         required property var modelData
                         Layout.fillWidth: true
                         implicitHeight: root.scaled(24)
@@ -807,9 +1045,17 @@ Rectangle {
                                 font.bold: true
 
                                 MouseArea {
+                                    id: restoreMouse
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.restoreVersionRequested(parent.modelData.id)
+                                    onClicked: root.restoreVersionRequested(historyDelegate.modelData.id)
+                                }
+
+                                ToolTip {
+                                    visible: restoreMouse.containsMouse
+                                    delay: 400
+                                    text: root.vault.pageVersionPreview(root.relPathForUrl(root.activeFileUrl),
+                                                                          historyDelegate.modelData.id)
                                 }
                             }
                         }
@@ -824,19 +1070,49 @@ Rectangle {
                     }
                 }
 
-                Label {
+                Rectangle {
                     visible: root.outlineList.length > 0
-                    Layout.leftMargin: 12
-                    Layout.topMargin: 10
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
                     Layout.bottomMargin: 2
-                    text: qsTr("OUTLINE")
-                    color: root.mutedColor
-                    font.family: "IBM Plex Mono"
-                    font.pixelSize: root.scaled(10)
-                    font.bold: true
+                    implicitHeight: root.scaled(24)
+                    color: outlineHeaderMouse.containsMouse
+                        ? (root.darkMode ? "#1f1f1f" : "#eaeaea") : "transparent"
+
+                    MouseArea {
+                        id: outlineHeaderMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleSection("outline")
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 6
+
+                        Label {
+                            text: root.sectionCollapsed("outline") ? "▸" : "▾"
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("OUTLINE") + " (" + root.outlineList.length + ")"
+                            elide: Text.ElideRight
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                            font.bold: true
+                        }
+                    }
                 }
                 Repeater {
-                    model: root.outlineList
+                    model: root.sectionCollapsed("outline") ? [] : root.outlineList
 
                     Rectangle {
                         required property var modelData

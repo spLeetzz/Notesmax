@@ -1,5 +1,7 @@
 #include "vaultmanager.h"
 
+#include "markdownhighlighter.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -13,6 +15,7 @@
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QVariantMap>
@@ -226,20 +229,59 @@ QString withoutMdSuffix(const QString &path) {
         : path;
 }
 
+// Whether needle occurs in haystack under the same folding the editor's
+// find uses (MarkdownHighlighter::findMatches): case-insensitive, and a
+// plain Latin/Greek letter in the needle also matches its accented form in
+// the text ("cafe" finds "café"), while an accented letter in the needle
+// must match as written (Romanian comma/sedilie variants as one). Reused
+// here rather than reimplemented, so vault search and editor find agree.
+bool isAsciiText(const QString &text) {
+    for (QChar c : text) {
+        if (c.unicode() >= 0x80)
+            return false;
+    }
+    return true;
+}
+
+bool foldedContains(const QString &haystack, const QString &needle) {
+    if (needle.isEmpty())
+        return false;
+    // Fast path: a plain case-insensitive hit needs no folding (and a hit
+    // here always satisfies findMatches' folded comparison), and folding
+    // is the identity beyond case when both sides are ASCII, so a miss
+    // there is final. This keeps ASCII vaults on the old allocation-free
+    // scan and only pays findMatches' fold for non-ASCII misses.
+    if (haystack.contains(needle, Qt::CaseInsensitive))
+        return true;
+    if (isAsciiText(haystack) && isAsciiText(needle))
+        return false;
+    return !MarkdownHighlighter::findMatches(haystack, needle).isEmpty();
+}
+
 // One line of body around the query's first hit, ellipsised when long, for
 // the sidebar's search results. Empty when the query is not in the body.
+// The hit is found with the editor find's folding, so a plain needle still
+// snippets the line where its accented match sits; folded offsets are the
+// text's own UTF-16 offsets, so the line arithmetic below is unchanged.
 QString searchSnippet(const QString &body, const QString &query) {
-    const int at = body.indexOf(query, 0, Qt::CaseInsensitive);
-    if (at < 0)
+    if (query.isEmpty())
         return {};
+    const QList<int> matches = MarkdownHighlighter::findMatches(body, query);
+    if (matches.isEmpty())
+        return {};
+    const int at = matches.first();
     int lineStart = body.lastIndexOf(QLatin1Char('\n'), at) + 1;
     int lineEnd = body.indexOf(QLatin1Char('\n'), at);
     if (lineEnd < 0)
         lineEnd = body.size();
-    QString line = body.mid(lineStart, lineEnd - lineStart).trimmed();
+    const QString rawLine = body.mid(lineStart, lineEnd - lineStart);
+    const QString line = rawLine.trimmed();
     if (line.size() <= 160)
         return line;
-    const int hit = line.indexOf(query, 0, Qt::CaseInsensitive);
+    int leading = 0;
+    while (leading < rawLine.size() && rawLine.at(leading).isSpace())
+        ++leading;
+    const int hit = qBound(0, at - lineStart - leading, line.size() - 1);
     const int from = qBound(0, hit - 60, line.size() - 160);
     return QStringLiteral("...") + line.mid(from, 160).trimmed() + QStringLiteral("...");
 }
@@ -249,6 +291,7 @@ QString searchSnippet(const QString &body, const QString &query) {
 VaultManager::VaultManager(QObject *parent)
     : QObject(parent)
     , m_vaultDir(defaultVaultDirectory()) {
+    m_vaultAbsPath = QDir(m_vaultDir).absolutePath();
     QString envPort = qEnvironmentVariable("NOTESMAX_SYNC_PORT").trimmed();
     if (envPort.isEmpty())
         envPort = qEnvironmentVariable("OMAWRITE_SYNC_PORT").trimmed();
@@ -257,7 +300,23 @@ VaultManager::VaultManager(QObject *parent)
     if (ok && parsedPort > 0 && parsedPort < 65536)
         m_syncPort = parsedPort;
 
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &VaultManager::refresh);
+    // The daemon's /api/* routes require a paired device Bearer token, but
+    // desktop pairing never receives one: /api/pair returns the plaintext
+    // token only to the phone, and the daemon persists only its sha256
+    // (tokenHash). /local/* admin routes are unauthenticated loopback, so
+    // they need no credential. Until the daemon provisions a desktop
+    // credential, an env-configured token (same pattern as the port above)
+    // is the only path; empty means no authenticated daemon call is made.
+    QString envToken = qEnvironmentVariable("NOTESMAX_SYNC_DEVICE_TOKEN").trimmed();
+    if (envToken.isEmpty())
+        envToken = qEnvironmentVariable("OMAWRITE_SYNC_DEVICE_TOKEN").trimmed();
+    m_syncDeviceToken = envToken;
+
+    m_refreshCoalesceTimer.setSingleShot(true);
+    m_refreshCoalesceTimer.setInterval(250);
+    connect(&m_refreshCoalesceTimer, &QTimer::timeout, this, [this]() { incrementalRefresh(); });
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this,
+            [this](const QString &) { m_refreshCoalesceTimer.start(); });
     refresh();
 }
 
@@ -300,11 +359,24 @@ QVariantMap VaultManager::pageMapFor(const PageEntry &entry) const {
 // refresh) is re-read when its mtime or size moved, and a deleted page drops
 // out. Pages created outside a watched directory still wait for refresh(),
 // exactly as they do in the collections list today.
-void VaultManager::ensureIndexFresh() const {
+bool VaultManager::ensureIndexFresh() const {
+    // Stat-throttled: at most one full revalidation per 250ms. Callers that
+    // need freshness after a watcher event already coalesce by 250ms.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastIndexStatMs > 0 && nowMs - m_lastIndexStatMs < 250)
+        return false;
+    m_lastIndexStatMs = nowMs;
+    bool changed = false;
+    int entryIndex = 0;
     for (auto it = m_pageIndex.begin(); it != m_pageIndex.end();) {
-        const QString absPath = QDir(m_vaultDir).filePath(it->path);
+        const QString absPath = m_vaultAbsPath + QLatin1Char('/') + it->path;
         const QFileInfo info(absPath);
         if (!info.exists()) {
+            // Erasing shifts every later entry's index in m_pathIndex /
+            // m_nameIndex / m_collectionNameIndex / m_backlinkIndex, so a
+            // deletion falls back to a full link rebuild (existing rule).
+            m_linkIndexesDirty = true;
+            changed = true;
             it = m_pageIndex.erase(it);
             continue;
         }
@@ -312,20 +384,68 @@ void VaultManager::ensureIndexFresh() const {
             QString text;
             loadPageText(absPath, text);
             const QString stripped = stripFencedCodeBlocks(text);
+            // Content-only edit of an existing path: when the link indexes
+            // are built, maintain them in place for just this entry --
+            // subtract its old resolved links from m_backlinkIndex,
+            // re-resolve its new links against the unchanged path maps,
+            // re-add -- instead of flagging a full-graph rebuild. Any
+            // doubt (indexes unbuilt, stale resolvedLinks) keeps the
+            // dirty flag for the next ensureLinkIndexes() rebuild.
+            const bool maintainLinks =
+                !m_linkIndexesDirty && it->resolvedLinks.size() == it->linkTargets.size();
+            if (maintainLinks) {
+                QSet<QString> seenOld;
+                for (const QString &resolved : it->resolvedLinks) {
+                    if (resolved.isEmpty() || resolved == it->path || seenOld.contains(resolved))
+                        continue;
+                    seenOld.insert(resolved);
+                    const auto backIt = m_backlinkIndex.find(resolved);
+                    if (backIt != m_backlinkIndex.end()) {
+                        backIt.value().removeOne(entryIndex);
+                        if (backIt.value().isEmpty())
+                            m_backlinkIndex.erase(backIt);
+                    }
+                }
+            }
             it->body = text;
             it->title = titleFromText(text, it->name);
             it->tags = extractTags(stripped);
             it->linkTargets = extractLinkTargets(stripped);
+            if (maintainLinks) {
+                it->resolvedLinks.clear();
+                it->resolvedLinks.reserve(it->linkTargets.size());
+                for (const QString &rawTarget : it->linkTargets)
+                    it->resolvedLinks.append(resolveLinkTarget(rawTarget, &*it));
+                QSet<QString> seenNew;
+                for (const QString &resolved : it->resolvedLinks) {
+                    if (resolved.isEmpty() || resolved == it->path || seenNew.contains(resolved))
+                        continue;
+                    seenNew.insert(resolved);
+                    QList<int> &sources = m_backlinkIndex[resolved];
+                    // Insert in index order, matching rebuildLinkIndexes()
+                    // append order, so backlink listings stay stable.
+                    int pos = 0;
+                    while (pos < sources.size() && sources.at(pos) < entryIndex)
+                        ++pos;
+                    sources.insert(pos, entryIndex);
+                }
+            } else {
+                m_linkIndexesDirty = true;
+            }
+            changed = true;
             it->updatedAtMs = info.lastModified().toMSecsSinceEpoch();
             it->sizeBytes = info.size();
         }
         ++it;
+        ++entryIndex;
     }
+    return changed;
 }
 
 void VaultManager::refresh() {
     QDir root(m_vaultDir);
-    if (!root.exists())
+    const bool vaultExisted = root.exists();
+    if (!vaultExisted)
         root.mkpath(QStringLiteral("."));
 
     const QFileInfoList subdirs = root.entryInfoList(
@@ -358,6 +478,9 @@ void VaultManager::refresh() {
             entry.fileUrl = QUrl::fromLocalFile(fi.absoluteFilePath()).toString();
             entry.updatedAtMs = fi.lastModified().toMSecsSinceEpoch();
             entry.sizeBytes = fi.size();
+            entry.lowerPath = relPath.toLower();
+            entry.lowerNoExt = withoutMdSuffix(relPath).toLower();
+            entry.lowerNameNoExt = withoutMdSuffix(fi.fileName()).toLower();
             QString text;
             loadPageText(fi.absoluteFilePath(), text);
             const QString stripped = stripFencedCodeBlocks(text);
@@ -375,7 +498,28 @@ void VaultManager::refresh() {
         });
     }
 
+    if (!vaultExisted && index.isEmpty()) {
+        // Brand-new vault: seed a welcome page so first launch has somewhere
+        // to land. Existing-but-empty vaults are left alone.
+        const QDir inbox = root.filePath(QStringLiteral("Inbox"));
+        QDir().mkpath(inbox.absolutePath());
+        const QString welcomePath = inbox.filePath(QStringLiteral("Welcome.md"));
+        if (!QFile::exists(welcomePath)) {
+            QFile welcome(welcomePath);
+            if (welcome.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                welcome.write("# Welcome to Notesmax\n\n"
+                              "Your notes live as plain Markdown files inside collections.\n\n"
+                              "- Press Ctrl+\\ to open the sidebar\n"
+                              "- Pair your phone from Phone Sync & QR (Ctrl+Shift+Y)\n");
+                welcome.close();
+            }
+        }
+        refresh();
+        return;
+    }
+
     m_pageIndex = index;
+    m_linkIndexesDirty = true;
     m_collections = result;
     rebuildWatches();
     emit vaultChanged();
@@ -450,6 +594,9 @@ bool VaultManager::deletePage(const QString &relPath) {
     const QString absPath = QDir(QDir(m_vaultDir).filePath(cleanCol)).filePath(cleanFile);
     if (!QFile::exists(absPath))
         return false;
+    // Version-store before unlink (mirroring the daemon's DELETE) so the
+    // delete stays undoable via History/Restore. Best-effort, like saves.
+    snapshotForHistory(cleanCol + QLatin1Char('/') + cleanFile);
     const bool removed = QFile::remove(absPath);
     if (removed)
         refresh();
@@ -461,7 +608,12 @@ QVariantList VaultManager::searchPages(const QString &query) {
     const QString q = query.trimmed();
     QVariantList result;
     if (q.isEmpty()) {
+        // Capped like the scored path below (200). The only QML caller
+        // (VaultSidebar::refreshSearchResults) never calls with an empty
+        // query -- it guards empties itself -- so nothing expects all pages.
         for (const PageEntry &entry : m_pageIndex) {
+            if (result.size() >= 200)
+                break;
             QVariantMap page = pageMapFor(entry);
             page.insert(QStringLiteral("snippet"), QString());
             page.insert(QStringLiteral("matchedIn"), QString());
@@ -470,46 +622,164 @@ QVariantList VaultManager::searchPages(const QString &query) {
         return result;
     }
 
+    // Query grammar (whitespace tokenisation only; quoting is not
+    // supported, so a term can never contain a space):
+    //   term          title/tag/path/body match, as before
+    //   title:<v>     title (or file name) match only
+    //   tag:<v>       tag match only; a leading '#' on <v> is optional
+    //   path:<v>      path (or collection) substring match only
+    //   -<term>       negation; may also prefix a scoped term (-tag:draft).
+    //                 A lone "-" is a literal term.
+    //   <word>:<...>  any other colon token is a literal term
+    // Positive terms are ANDed and scored per term (title 40, tag 30,
+    // path 20, body 10), negated terms exclude a matching page, and an
+    // operator with an empty value stays a literal term so single-phrase
+    // queries like "tag:" keep their old meaning. A query of only negations
+    // therefore matches every page it does not exclude, with score 0.
+    // Every comparison folds diacritics like editor find (foldedContains).
+    struct SearchTerm {
+        QString needle;
+        enum class Scope { Any, Title, Tag, Path };
+        Scope scope = Scope::Any;
+        bool negated = false;
+    };
+    QList<SearchTerm> positiveTerms;
+    QList<SearchTerm> negativeTerms;
+    const QStringList tokens = q.split(QRegularExpression(QStringLiteral("\\s+")));
+    for (const QString &token : tokens) {
+        if (token.isEmpty())
+            continue;
+        SearchTerm term;
+        QString raw = token;
+        if (raw.size() > 1 && raw.startsWith(QLatin1Char('-'))) {
+            term.negated = true;
+            raw = raw.mid(1);
+        }
+        QString value;
+        if (raw.startsWith(QStringLiteral("tag:"), Qt::CaseInsensitive)) {
+            value = raw.mid(4);
+            if (value.startsWith(QLatin1Char('#')))
+                value = value.mid(1);
+            if (!value.isEmpty())
+                term.scope = SearchTerm::Scope::Tag;
+        } else if (raw.startsWith(QStringLiteral("path:"), Qt::CaseInsensitive)) {
+            value = raw.mid(5);
+            if (!value.isEmpty())
+                term.scope = SearchTerm::Scope::Path;
+        } else if (raw.startsWith(QStringLiteral("title:"), Qt::CaseInsensitive)) {
+            value = raw.mid(6);
+            if (!value.isEmpty())
+                term.scope = SearchTerm::Scope::Title;
+        }
+        // Unscoped (including unknown "foo:bar" and empty operators) keeps
+        // the token itself, minus any negation '-'.
+        term.needle = term.scope == SearchTerm::Scope::Any ? raw : value;
+        (term.negated ? negativeTerms : positiveTerms).append(term);
+    }
+
+    struct TermResult {
+        bool matches = false;
+        int score = 0;
+        QString field;
+        bool titleMatch = false;
+        // The needle occurs in the body even when the term's scope does not
+        // count a body hit toward matching; used only for the snippet.
+        bool snippetBodyMatch = false;
+    };
+    const auto evaluateTerm = [](const PageEntry &entry, const SearchTerm &term, bool wantSnippetBody) {
+        TermResult result;
+        bool titleMatch = false;
+        bool tagMatch = false;
+        bool pathMatch = false;
+        bool bodyMatch = false;
+        const bool scoped = term.scope != SearchTerm::Scope::Any;
+        if (!scoped || term.scope == SearchTerm::Scope::Title)
+            titleMatch = foldedContains(entry.title, term.needle)
+                || foldedContains(entry.name, term.needle);
+        if (!scoped || term.scope == SearchTerm::Scope::Tag) {
+            for (const QString &tag : entry.tags) {
+                if (foldedContains(tag, term.needle)
+                        || foldedContains(QLatin1Char('#') + tag, term.needle)) {
+                    tagMatch = true;
+                    break;
+                }
+            }
+        }
+        if (!scoped || term.scope == SearchTerm::Scope::Path)
+            pathMatch = foldedContains(entry.path, term.needle)
+                || foldedContains(entry.collection, term.needle);
+        if (!scoped)
+            bodyMatch = foldedContains(entry.body, term.needle);
+        result.titleMatch = titleMatch;
+        result.snippetBodyMatch = bodyMatch
+            || (wantSnippetBody && scoped && foldedContains(entry.body, term.needle));
+        result.matches = titleMatch || tagMatch || pathMatch || bodyMatch;
+        if (!result.matches)
+            return result;
+        if (titleMatch) {
+            result.score = 40;
+            result.field = QStringLiteral("title");
+        } else if (tagMatch) {
+            result.score = 30;
+            result.field = QStringLiteral("tag");
+        } else if (pathMatch) {
+            result.score = 20;
+            result.field = QStringLiteral("path");
+        } else {
+            result.score = 10;
+            result.field = QStringLiteral("body");
+        }
+        return result;
+    };
+
     struct ScoredEntry {
         const PageEntry *entry;
         int score;
         QString matchedIn;
-        QString snippet;
+        // First body-matching term; the snippet text is built from it only
+        // for entries that survive the 200-result cap below.
+        QString snippetTerm;
+        bool anyTitleMatch = false;
     };
     QList<ScoredEntry> scored;
     for (const PageEntry &entry : m_pageIndex) {
-        const bool titleMatch = entry.title.contains(q, Qt::CaseInsensitive)
-            || entry.name.contains(q, Qt::CaseInsensitive);
-        bool tagMatch = false;
-        for (const QString &tag : entry.tags) {
-            if (tag.contains(q, Qt::CaseInsensitive)
-                    || (QLatin1Char('#') + tag).contains(q, Qt::CaseInsensitive)) {
-                tagMatch = true;
+        bool excluded = false;
+        for (const SearchTerm &term : negativeTerms) {
+            if (evaluateTerm(entry, term, false).matches) {
+                excluded = true;
                 break;
             }
         }
-        const bool pathMatch = entry.path.contains(q, Qt::CaseInsensitive)
-            || entry.collection.contains(q, Qt::CaseInsensitive);
-        const bool bodyMatch = entry.body.contains(q, Qt::CaseInsensitive);
-        if (!titleMatch && !tagMatch && !pathMatch && !bodyMatch)
+        if (excluded)
             continue;
-        ScoredEntry scoredEntry{&entry, 0, QString(), QString()};
-        if (titleMatch) {
-            scoredEntry.score = 40;
-            scoredEntry.matchedIn = QStringLiteral("title");
-        } else if (tagMatch) {
-            scoredEntry.score = 30;
-            scoredEntry.matchedIn = QStringLiteral("tag");
-        } else if (pathMatch) {
-            scoredEntry.score = 20;
-            scoredEntry.matchedIn = QStringLiteral("path");
-        } else {
-            scoredEntry.score = 10;
-            scoredEntry.matchedIn = QStringLiteral("body");
+
+        int score = 0;
+        int bestScore = -1;
+        QString matchedIn;
+        QString snippetTerm;
+        bool haveSnippetTerm = false;
+        bool anyTitleMatch = false;
+        bool allMatch = true;
+        for (const SearchTerm &term : positiveTerms) {
+            const TermResult termResult = evaluateTerm(entry, term, true);
+            if (!termResult.matches) {
+                allMatch = false;
+                break;
+            }
+            score += termResult.score;
+            if (termResult.score > bestScore) {
+                bestScore = termResult.score;
+                matchedIn = termResult.field;
+            }
+            anyTitleMatch = anyTitleMatch || termResult.titleMatch;
+            if (!haveSnippetTerm && termResult.snippetBodyMatch) {
+                snippetTerm = term.needle;
+                haveSnippetTerm = true;
+            }
         }
-        scoredEntry.snippet = bodyMatch ? searchSnippet(entry.body, q)
-            : (titleMatch ? entry.title : QString());
-        scored.append(scoredEntry);
+        if (!allMatch)
+            continue;
+        scored.append(ScoredEntry{&entry, score, matchedIn, snippetTerm, anyTitleMatch});
     }
     std::sort(scored.begin(), scored.end(), [](const ScoredEntry &a, const ScoredEntry &b) {
         if (a.score != b.score)
@@ -519,8 +789,18 @@ QVariantList VaultManager::searchPages(const QString &query) {
         return a.entry->title.compare(b.entry->title, Qt::CaseInsensitive) < 0;
     });
     for (const ScoredEntry &scoredEntry : scored) {
+        if (result.size() >= 200)
+            break;
+        // Snippets only for post-cap winners. No body term keeps the old
+        // title fallback; a body term whose snippet comes back empty does
+        // not (snippetTerm records that a body term matched).
+        QString snippet;
+        if (!scoredEntry.snippetTerm.isEmpty())
+            snippet = searchSnippet(scoredEntry.entry->body, scoredEntry.snippetTerm);
+        else if (scoredEntry.anyTitleMatch)
+            snippet = scoredEntry.entry->title;
         QVariantMap page = pageMapFor(*scoredEntry.entry);
-        page.insert(QStringLiteral("snippet"), scoredEntry.snippet);
+        page.insert(QStringLiteral("snippet"), snippet);
         page.insert(QStringLiteral("matchedIn"), scoredEntry.matchedIn);
         result.append(page);
     }
@@ -530,29 +810,44 @@ QVariantList VaultManager::searchPages(const QString &query) {
 QVariantList VaultManager::tags() const {
     ensureIndexFresh();
     // Lowercase keys with the first-seen casing kept for display; counts
-    // track pages per tag, not mentions.
-    QStringList displayNames;
-    QList<int> counts;
+    // track pages per tag, not mentions. Hash-accumulated: the old linear
+    // display-name scan was O(pages x tags^2).
+    QHash<QString, QPair<QString, int>> byLower;
     for (const PageEntry &entry : m_pageIndex) {
+        // Nested tags roll up into their parents: #project/x counts toward
+        // #project (and #a/b/c toward #a/b and #a). Each page counts once
+        // per name, so #project plus #project/x on one page still counts 1
+        // toward #project. Parents share the lowered map key with a real
+        // tag of the same name, merging counts and keeping first casing.
+        QSet<QString> countedThisPage;
+        const auto addCountedName = [&countedThisPage, &byLower](const QString &name) {
+            const QString key = name.toLower();
+            if (countedThisPage.contains(key))
+                return;
+            countedThisPage.insert(key);
+            auto it = byLower.find(key);
+            if (it == byLower.end())
+                byLower.insert(key, {name, 1});
+            else
+                it.value().second += 1;
+        };
         for (const QString &tag : entry.tags) {
-            int at = -1;
-            for (int i = 0; i < displayNames.size(); ++i) {
-                if (displayNames.at(i).compare(tag, Qt::CaseInsensitive) == 0) {
-                    at = i;
-                    break;
-                }
-            }
-            if (at < 0) {
-                displayNames.append(tag);
-                counts.append(1);
-            } else {
-                counts[at] += 1;
+            // The tag itself, spelled as extracted, plus each ancestor cut
+            // at a '/' boundary. Cutting the original string (rather than
+            // rejoining segments) keeps spellings like "a//b" intact; a
+            // '//' boundary contributes no ancestor of its own.
+            addCountedName(tag);
+            for (qsizetype slash = tag.indexOf(QLatin1Char('/')); slash > 0;
+                 slash = tag.indexOf(QLatin1Char('/'), slash + 1)) {
+                if (tag.at(slash - 1) == QLatin1Char('/'))
+                    continue;
+                addCountedName(tag.left(slash));
             }
         }
     }
     QList<QPair<QString, int>> pairs;
-    for (int i = 0; i < displayNames.size(); ++i)
-        pairs.append({displayNames.at(i), counts.at(i)});
+    for (auto it = byLower.constBegin(); it != byLower.constEnd(); ++it)
+        pairs.append(it.value());
     std::sort(pairs.begin(), pairs.end(), [](const QPair<QString, int> &a, const QPair<QString, int> &b) {
         if (a.second != b.second)
             return a.second > b.second;
@@ -574,14 +869,21 @@ QVariantList VaultManager::pagesForTag(const QString &tag) {
     QString wanted = tag.trimmed();
     if (wanted.startsWith(QLatin1Char('#')))
         wanted = wanted.mid(1);
+    while (wanted.endsWith(QLatin1Char('/')))
+        wanted = wanted.left(wanted.size() - 1);
     wanted = wanted.toLower();
     QVariantList result;
     if (wanted.isEmpty())
         return result;
+    const QString wantedPrefix = wanted + QLatin1Char('/');
     for (const PageEntry &entry : m_pageIndex) {
         bool hasTag = false;
         for (const QString &candidate : entry.tags) {
-            if (candidate.toLower() == wanted) {
+            // Exact leaf tags match as before; a parent name also matches
+            // nested tags below it, on a '/' segment boundary only, so
+            // "project" finds #project/x but "proj" finds neither.
+            const QString lowered = candidate.toLower();
+            if (lowered == wanted || lowered.startsWith(wantedPrefix)) {
                 hasTag = true;
                 break;
             }
@@ -605,44 +907,72 @@ QString VaultManager::resolveLinkTarget(const QString &rawTarget, const PageEntr
         if (url.isLocalFile())
             raw = url.toLocalFile();
     }
-    const QString vaultAbs = QDir(m_vaultDir).absolutePath();
+    const QString &vaultAbs = m_vaultAbsPath;
     if (QFileInfo(raw).isAbsolute() && raw.startsWith(vaultAbs + QLatin1Char('/'), Qt::CaseInsensitive))
         raw = raw.mid(vaultAbs.size() + 1);
     QString target = cleanLinkTarget(raw);
     if (target.isEmpty())
         return {};
+    const QString targetLower = target.toLower();
     const QString targetNoExt = withoutMdSuffix(target).toLower();
     const QString targetBase = withoutMdSuffix(QFileInfo(target).fileName()).toLower();
 
-    const auto matchesPath = [&target, &targetNoExt](const QString &candidate) {
-        const QString lowered = candidate.toLower();
-        return lowered == target.toLower() || lowered == targetNoExt + QStringLiteral(".md")
-            || withoutMdSuffix(candidate).toLower() == targetNoExt;
+    const auto matchesLowered = [&targetLower, &targetNoExt](const PageEntry &entry) {
+        return entry.lowerPath == targetLower || entry.lowerPath == targetNoExt + QStringLiteral(".md")
+               || entry.lowerNoExt == targetNoExt;
     };
-    for (const PageEntry &entry : m_pageIndex) {
-        if (matchesPath(entry.path))
-            return entry.path;
-    }
-    if (source && !source->collection.isEmpty()) {
-        const QString inCollection = QDir::cleanPath(source->collection + QLatin1Char('/') + target);
+    if (!m_linkIndexesDirty) {
+        if (const auto it = m_pathIndex.constFind(targetLower); it != m_pathIndex.constEnd())
+            return m_pageIndex.at(it.value()).path;
+        if (const auto it = m_pathIndex.constFind(targetNoExt + QStringLiteral(".md"));
+            it != m_pathIndex.constEnd())
+            return m_pageIndex.at(it.value()).path;
+        if (const auto it = m_pathIndex.constFind(targetNoExt); it != m_pathIndex.constEnd())
+            return m_pageIndex.at(it.value()).path;
+    } else {
         for (const PageEntry &entry : m_pageIndex) {
-            if (matchesPath(entry.path)
-                    && withoutMdSuffix(entry.path).toLower() == withoutMdSuffix(inCollection).toLower())
+            if (matchesLowered(entry))
                 return entry.path;
         }
-        // The collection-relative candidate missed as a full path; a bare
-        // name in the source's own collection still wins over other folders.
-        if (!target.contains(QLatin1Char('/'))) {
+    }
+    if (source && !source->collection.isEmpty()) {
+        const QString inCollectionLower = withoutMdSuffix(
+            QDir::cleanPath(source->collection + QLatin1Char('/') + target)).toLower();
+        if (!m_linkIndexesDirty) {
+            if (const auto it = m_pathIndex.constFind(inCollectionLower);
+                it != m_pathIndex.constEnd())
+                return m_pageIndex.at(it.value()).path;
+            if (!target.contains(QLatin1Char('/'))) {
+                const QString key = source->collection.toLower() + QLatin1Char('/') + targetBase;
+                if (const auto it = m_collectionNameIndex.constFind(key);
+                    it != m_collectionNameIndex.constEnd())
+                    return m_pageIndex.at(it.value()).path;
+            }
+        } else {
             for (const PageEntry &entry : m_pageIndex) {
                 if (entry.collection.compare(source->collection, Qt::CaseInsensitive) == 0
-                        && withoutMdSuffix(entry.name).toLower() == targetBase)
+                        && entry.lowerNoExt == inCollectionLower)
                     return entry.path;
+            }
+            // The collection-relative candidate missed as a full path; a bare
+            // name in the source's own collection still wins over other folders.
+            if (!target.contains(QLatin1Char('/'))) {
+                for (const PageEntry &entry : m_pageIndex) {
+                    if (entry.collection.compare(source->collection, Qt::CaseInsensitive) == 0
+                            && entry.lowerNameNoExt == targetBase)
+                        return entry.path;
+                }
             }
         }
     }
-    for (const PageEntry &entry : m_pageIndex) {
-        if (withoutMdSuffix(entry.name).toLower() == targetBase)
-            return entry.path;
+    if (!m_linkIndexesDirty) {
+        if (const auto it = m_nameIndex.constFind(targetBase); it != m_nameIndex.constEnd())
+            return m_pageIndex.at(it.value()).path;
+    } else {
+        for (const PageEntry &entry : m_pageIndex) {
+            if (entry.lowerNameNoExt == targetBase)
+                return entry.path;
+        }
     }
     return {};
 }
@@ -658,19 +988,58 @@ const VaultManager::PageEntry *VaultManager::findEntryForPath(const QString &pat
         return nullptr;
     // An absolute path inside the vault names the page by its relative path;
     // anything else is treated as a vault-relative path or bare page name.
-    const QString vaultAbs = QDir(m_vaultDir).absolutePath();
+    const QString &vaultAbs = m_vaultAbsPath;
     QString relative = cleaned;
     if (QFileInfo(cleaned).isAbsolute() && cleaned.startsWith(vaultAbs + QLatin1Char('/'), Qt::CaseInsensitive))
         relative = cleaned.mid(vaultAbs.size() + 1);
     relative = cleanLinkTarget(relative);
     const QString relativeNoExt = withoutMdSuffix(relative).toLower();
+
+    // Hash fast path (indexes built first, as the link queries do): exact
+    // path, then no-extension path. A hit is verified against the
+    // precomputed lowered fields before returning; any doubt falls
+    // through to the linear scan (now allocation-free via lowerNoExt),
+    // then the bare-name hash, keeping the old scan-before-name
+    // precedence. The linear scan also stays as the fallback for
+    // pathological duplicates the first-wins hash cannot represent.
+    ensureLinkIndexes();
+    const auto entryAt = [this](int idx) -> const PageEntry * {
+        return (idx >= 0 && idx < m_pageIndex.size()) ? &m_pageIndex.at(idx) : nullptr;
+    };
+    const auto pathHit = m_pathIndex.constFind(relative.toLower());
+    if (pathHit != m_pathIndex.constEnd()) {
+        if (const PageEntry *entry = entryAt(pathHit.value());
+            entry && entry->path.compare(relative, Qt::CaseInsensitive) == 0)
+            return entry;
+    }
+    const auto noExtHit = m_pathIndex.constFind(relativeNoExt);
+    if (noExtHit != m_pathIndex.constEnd()) {
+        if (const PageEntry *entry = entryAt(noExtHit.value());
+            entry && entry->lowerNoExt == relativeNoExt)
+            return entry;
+    }
     for (const PageEntry &entry : m_pageIndex) {
         if (entry.path.compare(relative, Qt::CaseInsensitive) == 0
-                || withoutMdSuffix(entry.path).toLower() == relativeNoExt)
+                || entry.lowerNoExt == relativeNoExt)
             return &entry;
+    }
+    // Bare-name lookup, after the path scan exactly as the old
+    // resolveLinkTarget fallback below ordered it.
+    const QString nameKey = withoutMdSuffix(QFileInfo(relative).fileName()).toLower();
+    const auto nameHit = m_nameIndex.constFind(nameKey);
+    if (nameHit != m_nameIndex.constEnd()) {
+        if (const PageEntry *entry = entryAt(nameHit.value());
+            entry && entry->lowerNameNoExt == nameKey)
+            return entry;
     }
     const QString resolved = resolveLinkTarget(cleaned, nullptr);
     if (!resolved.isEmpty()) {
+        const auto resolvedHit = m_pathIndex.constFind(resolved.toLower());
+        if (resolvedHit != m_pathIndex.constEnd()) {
+            if (const PageEntry *entry = entryAt(resolvedHit.value());
+                entry && entry->path == resolved)
+                return entry;
+        }
         for (const PageEntry &entry : m_pageIndex) {
             if (entry.path == resolved)
                 return &entry;
@@ -679,62 +1048,223 @@ const VaultManager::PageEntry *VaultManager::findEntryForPath(const QString &pat
     return nullptr;
 }
 
+void VaultManager::rebuildLinkIndexes() const {
+    m_pathIndex.clear();
+    m_nameIndex.clear();
+    for (int i = 0; i < m_pageIndex.size(); ++i) {
+        const PageEntry &entry = m_pageIndex.at(i);
+        if (!m_pathIndex.contains(entry.lowerPath))
+            m_pathIndex.insert(entry.lowerPath, i);
+        if (!m_pathIndex.contains(entry.lowerNoExt))
+            m_pathIndex.insert(entry.lowerNoExt, i);
+        if (!entry.lowerNameNoExt.isEmpty() && !m_nameIndex.contains(entry.lowerNameNoExt))
+            m_nameIndex.insert(entry.lowerNameNoExt, i);
+    }
+    m_collectionNameIndex.clear();
+    for (int i = 0; i < m_pageIndex.size(); ++i) {
+        const PageEntry &entry = m_pageIndex.at(i);
+        const QString key = entry.collection.toLower() + QLatin1Char('/') + entry.lowerNameNoExt;
+        if (!m_collectionNameIndex.contains(key))
+            m_collectionNameIndex.insert(key, i);
+    }
+    // Maps are usable from here on: clear the dirty flag BEFORE resolving
+    // so resolveLinkTarget takes its hash branches during the rebuild too.
+    m_linkIndexesDirty = false;
+    // Resolve every link once against the path maps above; queries after
+    // this are map lookups instead of O(pages x links x pages) scans.
+    for (int i = 0; i < m_pageIndex.size(); ++i) {
+        PageEntry &entry = m_pageIndex[i];
+        entry.resolvedLinks.clear();
+        entry.resolvedLinks.reserve(entry.linkTargets.size());
+        for (const QString &raw : entry.linkTargets)
+            entry.resolvedLinks.append(resolveLinkTarget(raw, &entry));
+    }
+    m_backlinkIndex.clear();
+    for (int i = 0; i < m_pageIndex.size(); ++i) {
+        const PageEntry &entry = m_pageIndex.at(i);
+        QSet<QString> seen;
+        for (const QString &resolved : entry.resolvedLinks) {
+            if (resolved.isEmpty() || resolved == entry.path || seen.contains(resolved))
+                continue;
+            seen.insert(resolved);
+            m_backlinkIndex[resolved].append(i);
+        }
+    }
+    m_linkIndexesDirty = false;
+}
+
+void VaultManager::ensureLinkIndexes() const {
+    if (m_linkIndexesDirty)
+        rebuildLinkIndexes();
+}
+
+void VaultManager::incrementalRefresh() {
+    // Fast path: the file set is unchanged, so only revalidate entries whose
+    // files moved (mtime/size) instead of re-reading the whole vault.
+    QDir root(m_vaultDir);
+    if (!root.exists()) {
+        refresh();
+        return;
+    }
+    QSet<QString> knownPaths;
+    QSet<QString> knownCollections;
+    for (const PageEntry &entry : m_pageIndex) {
+        knownPaths.insert(entry.path);
+        knownCollections.insert(entry.collection);
+    }
+    QSet<QString> diskPaths;
+    QSet<QString> diskCollections;
+    const QFileInfoList subdirs = root.entryInfoList(
+        QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase);
+    for (const QFileInfo &dirInfo : subdirs) {
+        if (dirInfo.fileName().startsWith(QLatin1Char('.')))
+            continue;
+        diskCollections.insert(dirInfo.fileName());
+        const QFileInfoList files = QDir(dirInfo.absoluteFilePath()).entryInfoList(
+            {QStringLiteral("*.md")}, QDir::Files | QDir::NoDotAndDotDot);
+        for (const QFileInfo &fi : files) {
+            if (!fi.fileName().startsWith(QLatin1Char('.')))
+                diskPaths.insert(dirInfo.fileName() + QLatin1Char('/') + fi.fileName());
+        }
+    }
+    if (knownPaths != diskPaths || knownCollections != diskCollections) {
+        refresh();
+        return;
+    }
+    // ensureIndexFresh maintains the link indexes in place for content
+    // edits and sets the dirty flag itself when it cannot (deletions), so
+    // a changed entry no longer forces a full-graph rebuild here.
+    ensureIndexFresh();
+    QList<const PageEntry *> entries;
+    for (const PageEntry &entry : m_pageIndex)
+        entries.append(&entry);
+    std::sort(entries.begin(), entries.end(), [](const PageEntry *a, const PageEntry *b) {
+        if (a->collection != b->collection)
+            return a->collection.compare(b->collection, Qt::CaseInsensitive) < 0;
+        return a->updatedAtMs > b->updatedAtMs;
+    });
+    QVariantList result;
+    QString currentCollection;
+    QVariantList pages;
+    const auto flushCollection = [&]() {
+        if (currentCollection.isEmpty())
+            return;
+        result.append(QVariantMap{
+            {QStringLiteral("name"), currentCollection},
+            {QStringLiteral("pages"), pages},
+        });
+        pages.clear();
+    };
+    for (const PageEntry *entry : entries) {
+        if (entry->collection != currentCollection) {
+            flushCollection();
+            currentCollection = entry->collection;
+        }
+        pages.append(pageMapFor(*entry));
+    }
+    flushCollection();
+    m_collections = result;
+    emit vaultChanged();
+}
+
 QVariantList VaultManager::backlinksFor(const QString &path) {
     ensureIndexFresh();
+    ensureLinkIndexes();
     const PageEntry *target = findEntryForPath(path);
     QVariantList result;
     if (!target)
         return result;
-    const QString targetPath = target->path;
-    for (const PageEntry &entry : m_pageIndex) {
-        if (entry.path == targetPath)
+    const int selfIndex = m_pageIndex.isEmpty() ? -1 : int(target - m_pageIndex.constData());
+    const auto it = m_backlinkIndex.constFind(target->path);
+    if (it == m_backlinkIndex.constEnd())
+        return result;
+    for (int idx : it.value()) {
+        if (idx == selfIndex)
             continue;
-        for (const QString &raw : entry.linkTargets) {
-            if (resolveLinkTarget(raw, &entry) == targetPath) {
-                result.append(pageMapFor(entry));
-                break;
-            }
-        }
+        result.append(pageMapFor(m_pageIndex.at(idx)));
     }
     return result;
 }
 
 QVariantList VaultManager::outgoingLinksFor(const QString &path) {
     ensureIndexFresh();
+    ensureLinkIndexes();
     const PageEntry *source = findEntryForPath(path);
     QVariantList result;
     if (!source)
         return result;
     QStringList seen;
-    for (const QString &raw : source->linkTargets) {
-        const QString resolved = resolveLinkTarget(raw, source);
+    for (const QString &resolved : source->resolvedLinks) {
         if (resolved.isEmpty() || resolved == source->path || seen.contains(resolved))
             continue;
         seen.append(resolved);
-        for (const PageEntry &entry : m_pageIndex) {
-            if (entry.path == resolved) {
-                result.append(pageMapFor(entry));
-                break;
-            }
-        }
+        if (const PageEntry *entry = findEntryForPath(resolved))
+            result.append(pageMapFor(*entry));
     }
     return result;
 }
 
 QVariantList VaultManager::outgoingLinkTargetsFor(const QString &path) {
     ensureIndexFresh();
+    ensureLinkIndexes();
     const PageEntry *source = findEntryForPath(path);
     QVariantList result;
     if (!source)
         return result;
-    for (const QString &raw : source->linkTargets) {
-        const QString resolved = resolveLinkTarget(raw, source);
+    for (int i = 0; i < source->linkTargets.size(); ++i) {
+        const QString resolved = i < source->resolvedLinks.size()
+                                   ? source->resolvedLinks.at(i)
+                                   : resolveLinkTarget(source->linkTargets.at(i), source);
         result.append(QVariantMap{
-            {QStringLiteral("target"), raw},
+            {QStringLiteral("target"), source->linkTargets.at(i)},
             {QStringLiteral("path"), resolved},
             {QStringLiteral("resolved"), !resolved.isEmpty()},
         });
     }
+    return result;
+}
+
+// One-element list holding {"nodes": [...], "edges": [...]}; see the header.
+// Nodes follow index order and cover every indexed page. linksOut counts
+// distinct resolved non-self targets (matching the edges emitted from the
+// node), linksIn reuses the backlink index size, which already counts
+// distinct source pages and excludes self-links.
+QVariantList VaultManager::graphData() const {
+    ensureIndexFresh();
+    ensureLinkIndexes();
+
+    QSet<QString> knownPaths;
+    for (const PageEntry &entry : m_pageIndex)
+        knownPaths.insert(entry.path);
+
+    QVariantList nodes;
+    QVariantList edges;
+    for (const PageEntry &entry : m_pageIndex) {
+        QSet<QString> seenTargets;
+        for (const QString &resolved : entry.resolvedLinks) {
+            if (resolved.isEmpty() || resolved == entry.path || !knownPaths.contains(resolved)
+                    || seenTargets.contains(resolved))
+                continue;
+            seenTargets.insert(resolved);
+            edges.append(QVariantMap{
+                {QStringLiteral("source"), entry.path},
+                {QStringLiteral("target"), resolved},
+            });
+        }
+        const auto backlinks = m_backlinkIndex.constFind(entry.path);
+        nodes.append(QVariantMap{
+            {QStringLiteral("path"), entry.path},
+            {QStringLiteral("title"), entry.title},
+            {QStringLiteral("collection"), entry.collection},
+            {QStringLiteral("linksOut"), int(seenTargets.size())},
+            {QStringLiteral("linksIn"), backlinks == m_backlinkIndex.constEnd() ? 0 : int(backlinks.value().size())},
+        });
+    }
+    QVariantList result;
+    result.append(QVariantMap{
+        {QStringLiteral("nodes"), nodes},
+        {QStringLiteral("edges"), edges},
+    });
     return result;
 }
 
@@ -743,12 +1273,16 @@ QVariantList VaultManager::recentPages(int limit) {
     QList<const PageEntry *> entries;
     for (const PageEntry &entry : m_pageIndex)
         entries.append(&entry);
-    std::sort(entries.begin(), entries.end(), [](const PageEntry *a, const PageEntry *b) {
+    const int wanted = limit > 0 ? limit : 10;
+    const auto byRecent = [](const PageEntry *a, const PageEntry *b) {
         if (a->updatedAtMs != b->updatedAtMs)
             return a->updatedAtMs > b->updatedAtMs;
         return a->title.compare(b->title, Qt::CaseInsensitive) < 0;
-    });
-    const int wanted = limit > 0 ? limit : 10;
+    };
+    if (entries.size() > wanted)
+        std::partial_sort(entries.begin(), entries.begin() + wanted, entries.end(), byRecent);
+    else
+        std::sort(entries.begin(), entries.end(), byRecent);
     QVariantList result;
     for (const PageEntry *entry : entries) {
         if (result.size() >= wanted)
@@ -778,22 +1312,92 @@ QRegularExpression versionFileRe()
     return re;
 }
 
-void prunePageHistory(const QDir &dir, int keep = 50) {
-    const QStringList names = dir.entryList({QStringLiteral("*.md")}, QDir::Files);
-    QList<QPair<qint64, QString>> versions;
-    for (const QString &name : names) {
+void prunePageHistory(const QDir &dir) {
+    // Retention mirrors the sync daemon's pruneHistory (sync-daemon/server.ts)
+    // exactly, constants included, so both sides thin the shared history dir
+    // the same way: newest 10 always; then a version is kept only if it is
+    // >=60s older than the last kept newer one within 24h of the newest
+    // version, or >=24h older than it beyond that; hard cap 200/page.
+    constexpr int keepNewest = 10;
+    constexpr qint64 recentWindowMs = 24 * 60 * 60 * 1000LL;
+    constexpr qint64 recentMinGapMs = 60 * 1000LL;
+    constexpr qint64 oldMinGapMs = 24 * 60 * 60 * 1000LL;
+    constexpr int versionLimit = 200;
+    struct VersionEntry {
+        qint64 updatedAtMs;
+        qint64 fileMtimeMs;
+        QString name;
+    };
+    QList<VersionEntry> versions;
+    for (const QString &name : dir.entryList({QStringLiteral("*.md")}, QDir::Files)) {
         const QRegularExpressionMatch match = versionFileRe().match(name);
         if (!match.hasMatch())
             continue;
-        versions.append({match.captured(1).toLongLong(), name});
+        const QFileInfo info(dir.filePath(name));
+        versions.append({match.captured(1).toLongLong(),
+                         info.lastModified().isValid() ? info.lastModified().toMSecsSinceEpoch() : 0,
+                         name});
     }
-    std::sort(versions.begin(), versions.end(), [](const auto &a, const auto &b) {
-        if (a.first != b.first)
-            return a.first > b.first;
-        return a.second > b.second;
+    if (versions.size() <= keepNewest)
+        return;
+    std::sort(versions.begin(), versions.end(), [](const VersionEntry &a, const VersionEntry &b) {
+        if (a.updatedAtMs != b.updatedAtMs)
+            return a.updatedAtMs > b.updatedAtMs;
+        if (a.fileMtimeMs != b.fileMtimeMs)
+            return a.fileMtimeMs > b.fileMtimeMs;
+        return a.name > b.name;
     });
-    for (int i = keep; i < versions.size(); ++i)
-        QFile::remove(dir.filePath(versions.at(i).second));
+    const qint64 newestMs = versions.first().updatedAtMs;
+    QSet<QString> keepNames;
+    qint64 lastKeptMs = 0;
+    bool haveKept = false;
+    for (const VersionEntry &version : versions) {
+        if (keepNames.size() >= versionLimit)
+            break;
+        if (keepNames.size() < keepNewest || !haveKept) {
+            keepNames.insert(version.name);
+            lastKeptMs = version.updatedAtMs;
+            haveKept = true;
+            continue;
+        }
+        const qint64 minGapMs = newestMs - version.updatedAtMs <= recentWindowMs ? recentMinGapMs : oldMinGapMs;
+        if (lastKeptMs - version.updatedAtMs >= minGapMs) {
+            keepNames.insert(version.name);
+            lastKeptMs = version.updatedAtMs;
+        }
+    }
+    for (const VersionEntry &version : versions) {
+        if (!keepNames.contains(version.name))
+            QFile::remove(dir.filePath(version.name));
+    }
+}
+
+// Carry one page's history dir to its new path's, mirroring the daemon's
+// rename merge: rename the dir when the target has none; when both exist,
+// move the non-colliding files (a colliding filename is identical content,
+// timestamp+sha256) and drop the source dir. Best-effort, then pruned with
+// the unified retention above.
+void carryPageHistory(const QString &vaultDir, const QString &fromRel, const QString &toRel) {
+    const QDir historyRoot = QDir(vaultDir).filePath(QStringLiteral(".notesmax-sync/history"));
+    const QString fromName = historyDirName(fromRel);
+    const QString toName = historyDirName(toRel);
+    if (fromName == toName || !QDir(historyRoot.filePath(fromName)).exists())
+        return;
+    if (!QDir(historyRoot.filePath(toName)).exists()) {
+        QDir root = historyRoot;
+        if (root.rename(fromName, toName))
+            prunePageHistory(QDir(historyRoot.filePath(toName)));
+        return;
+    }
+    QDir fromDir(historyRoot.filePath(fromName));
+    const QDir toDir(historyRoot.filePath(toName));
+    for (const QString &name : fromDir.entryList(QDir::Files | QDir::NoDotAndDotDot)) {
+        const QString dest = toDir.filePath(name);
+        if (!QFile::exists(dest))
+            QFile::rename(fromDir.filePath(name), dest);
+    }
+    fromDir.removeRecursively();
+    prunePageHistory(toDir);
 }
 
 } // namespace
@@ -901,6 +1505,94 @@ bool VaultManager::restoreVersion(const QString &relPath, const QString &version
     return true;
 }
 
+QString VaultManager::pageVersionPreview(const QString &relPath, const QString &versionId) {
+    static const QRegularExpression idRe(QStringLiteral("^\\d+-[0-9a-f]{64}$"));
+    if (!idRe.match(versionId).hasMatch())
+        return {};
+    const QString rel = cleanVaultRelPath(relPath);
+    if (rel.isEmpty())
+        return {};
+    const QDir histDir = QDir(m_vaultDir).filePath(
+        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+    QFile file(histDir.filePath(versionId + QStringLiteral(".md")));
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QString::fromUtf8(file.readAll()).left(400);
+}
+
+bool VaultManager::renamePage(const QString &relPath, const QString &newName) {
+    const QString rel = cleanVaultRelPath(relPath);
+    const QString clean = sanitizeSegment(newName);
+    if (rel.isEmpty() || clean.isEmpty())
+        return false;
+    const QStringList parts = rel.split(QLatin1Char('/'));
+    if (parts.size() != 2)
+        return false;
+    const QString fileName = clean.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
+                                 ? clean : clean + QStringLiteral(".md");
+    const QString newRel = parts.first() + QLatin1Char('/') + fileName;
+    if (newRel == rel)
+        return true;
+    const QString absOld = QDir(m_vaultDir).filePath(rel);
+    const QString absNew = QDir(m_vaultDir).filePath(newRel);
+    if (!QFileInfo::exists(absOld) || QFileInfo::exists(absNew))
+        return false;
+
+    snapshotForHistory(rel);
+    if (!QFile::rename(absOld, absNew))
+        return false;
+
+    // History follows the page locally regardless of the daemon call below;
+    // the daemon carries its own copy of the same shared dir when it can.
+    carryPageHistory(m_vaultDir, rel, newRel);
+    notifyDaemonOfRename(rel, newRel);
+
+    // Rewrite [[wikilinks]] that pointed at the old name across the vault.
+    const QString oldNoExt = withoutMdSuffix(rel);
+    const QString newNoExt = withoutMdSuffix(newRel);
+    const QString oldBase = withoutMdSuffix(QFileInfo(rel).fileName());
+    const QString newBase = withoutMdSuffix(QFileInfo(newRel).fileName());
+    ensureIndexFresh();
+    bool baseUnique = true;
+    for (const PageEntry &entry : m_pageIndex) {
+        if (entry.path != rel
+                && withoutMdSuffix(entry.name).compare(oldBase, Qt::CaseInsensitive) == 0)
+            baseUnique = false;
+    }
+    const QList<PageEntry> entries = m_pageIndex;
+    for (const PageEntry &entry : entries) {
+        const QString entryRel = entry.path == rel ? newRel : entry.path;
+        const QString absPath = QDir(m_vaultDir).filePath(entryRel);
+        QFile file(absPath);
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        QString body = QString::fromUtf8(file.readAll());
+        file.close();
+        const QString original = body;
+        const auto rewrite = [&body](const QString &from, const QString &to) {
+            body.replace(QStringLiteral("[[") + from + QStringLiteral("]]"),
+                         QStringLiteral("[[") + to + QStringLiteral("]]"));
+            body.replace(QStringLiteral("[[") + from + QStringLiteral("|"),
+                         QStringLiteral("[[") + to + QStringLiteral("|"));
+            body.replace(QStringLiteral("[[") + from + QStringLiteral("#"),
+                         QStringLiteral("[[") + to + QStringLiteral("#"));
+        };
+        rewrite(oldNoExt, newNoExt);
+        if (baseUnique && oldBase != oldNoExt)
+            rewrite(oldBase, newBase);
+        if (body == original)
+            continue;
+        snapshotForHistory(entryRel);
+        QSaveFile out(absPath);
+        if (out.open(QIODevice::WriteOnly)) {
+            out.write(body.toUtf8());
+            out.commit();
+        }
+    }
+    refresh();
+    return true;
+}
+
 QString VaultManager::resolveWikilink(const QString &target, const QString &sourceRelPath) {
     QString clean = target.trimmed();
     const int hash = clean.indexOf(QLatin1Char('#'));
@@ -908,6 +1600,40 @@ QString VaultManager::resolveWikilink(const QString &target, const QString &sour
         clean = clean.left(hash);
     const PageEntry *source = sourceRelPath.isEmpty() ? nullptr : findEntryForPath(sourceRelPath);
     return resolveLinkTarget(clean, source);
+}
+
+void VaultManager::notifyDaemonOfRename(const QString &fromRel, const QString &toRel) {
+    if (m_syncDeviceToken.isEmpty())
+        return;
+    QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/api/page/rename")));
+    req.setTransferTimeout(localSyncTimeoutMs);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setRawHeader("Authorization", QByteArrayLiteral("Bearer ") + m_syncDeviceToken.toUtf8());
+    const QJsonObject payload{
+        {QStringLiteral("from"), fromRel},
+        {QStringLiteral("to"), toRel},
+        {QStringLiteral("force"), false},
+    };
+    QNetworkReply *reply = m_network.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, toRel]() {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (status >= 200 && status < 300)
+            return;
+        // Never retry a 409 with force: the local rename already landed, so
+        // surface the conflict instead of overwriting the daemon's target.
+        if (status == 409) {
+            m_syncError = QStringLiteral("Sync daemon reported a rename conflict for '%1'; not forced, "
+                                         "the phone copy may differ.").arg(toRel);
+        } else if (status > 0) {
+            m_syncError = QStringLiteral("Sync daemon rejected the rename to '%1' (HTTP %2); "
+                                         "the phone may still show the old name.").arg(toRel).arg(status);
+        } else {
+            m_syncError = QStringLiteral("Sync daemon could not be reached to rename '%1'; "
+                                         "the phone may still show the old name.").arg(toRel);
+        }
+        emit syncChanged();
+    });
 }
 
 void VaultManager::refreshSyncStatus() {
@@ -988,6 +1714,17 @@ void VaultManager::setShareAiOnPair(bool share) {
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     const QJsonObject payload{{QStringLiteral("shareAiOnPair"), share}};
     QNetworkReply *reply = m_network.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        refreshSyncStatus();
+    });
+}
+
+void VaultManager::revokeAllDevices() {
+    QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/devices/revoke-all")));
+    req.setTransferTimeout(localSyncTimeoutMs);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QNetworkReply *reply = m_network.post(req, QByteArrayLiteral("{}"));
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         refreshSyncStatus();

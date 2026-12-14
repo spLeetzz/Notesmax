@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Dialogs
 
 Popup {
     id: picker
@@ -65,7 +66,39 @@ Popup {
                 font.pixelSize: picker.scaledSize(13)
                 font.bold: true
                 anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - backdropChip.width - 6
+                width: parent.width - backdropChip.width - importChip.width - 12
+            }
+
+            Rectangle {
+                id: importChip
+                objectName: "importThemeButton"
+                width: importLabel.implicitWidth + 14
+                height: picker.scaledSize(24)
+                radius: 4
+                color: importMouse.containsMouse
+                    ? Qt.rgba(picker.highlightColor.r, picker.highlightColor.g, picker.highlightColor.b, 0.22)
+                    : "transparent"
+                border.color: importMouse.containsMouse
+                    ? picker.highlightColor
+                    : Qt.rgba(picker.mutedColor.r, picker.mutedColor.g, picker.mutedColor.b, 0.45)
+                border.width: 1
+
+                Label {
+                    id: importLabel
+                    anchors.centerIn: parent
+                    text: qsTr("Import theme…")
+                    color: importMouse.containsMouse ? picker.highlightColor : picker.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: picker.scaledSize(10)
+                }
+
+                MouseArea {
+                    id: importMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: importDialog.open()
+                }
             }
 
             Rectangle {
@@ -166,7 +199,7 @@ Popup {
 
                 readonly property bool selected: modelData.id === picker.currentThemeId
                 width: themeList.width
-                height: picker.scaledSize(36)
+                height: picker.scaledSize(58)
                 leftPadding: 8
                 rightPadding: 8
                 onClicked: picker.themeChosen(modelData.id)
@@ -177,53 +210,133 @@ Popup {
                     opacity: row.selected ? 0.22 : (row.hovered ? 0.12 : 0)
                 }
 
-                contentItem: Row {
-                    spacing: 10
+                contentItem: Column {
+                    width: row.width - row.leftPadding - row.rightPadding
                     anchors.verticalCenter: parent.verticalCenter
+                    spacing: picker.scaledSize(4)
 
-                    Rectangle {
-                        width: picker.scaledSize(24)
-                        height: picker.scaledSize(18)
-                        radius: 4
-                        color: row.modelData.background
-                        border.color: Qt.rgba(picker.mutedColor.r, picker.mutedColor.g, picker.mutedColor.b, 0.45)
-                        border.width: 1
-                        anchors.verticalCenter: parent.verticalCenter
+                    Row {
+                        width: parent.width
+                        spacing: 10
 
                         Rectangle {
-                            width: Math.max(4, Math.round(parent.width * 0.38))
-                            height: parent.height - 4
-                            radius: 2
-                            anchors.right: parent.right
-                            anchors.rightMargin: 2
+                            width: picker.scaledSize(24)
+                            height: picker.scaledSize(18)
+                            radius: 4
+                            color: row.modelData.background || picker.panelColor
+                            border.color: Qt.rgba(picker.mutedColor.r, picker.mutedColor.g, picker.mutedColor.b, 0.45)
+                            border.width: 1
                             anchors.verticalCenter: parent.verticalCenter
-                            color: row.modelData.accent
+
+                            Rectangle {
+                                width: Math.max(4, Math.round(parent.width * 0.38))
+                                height: parent.height - 4
+                                radius: 2
+                                anchors.right: parent.right
+                                anchors.rightMargin: 2
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: row.modelData.accent || picker.highlightColor
+                            }
+                        }
+
+                        Label {
+                            text: row.modelData.name
+                            color: picker.textColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: picker.scaledSize(12)
+                            font.bold: row.selected
+                            elide: Text.ElideRight
+                            width: row.width - picker.scaledSize(24) - badgeLabel.implicitWidth - 42
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Label {
+                            id: badgeLabel
+                            text: (row.selected ? "✓ " : "") + (row.modelData.category === "light"
+                                  ? qsTr("Light")
+                                  : (row.modelData.category === "auto" ? qsTr("Auto") : qsTr("Dark")))
+                                  + (row.modelData.user ? " · " + qsTr("User") : "")
+                            color: row.selected ? picker.highlightColor : picker.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: picker.scaledSize(10)
+                            anchors.verticalCenter: parent.verticalCenter
                         }
                     }
 
-                    Label {
-                        text: row.modelData.name
-                        color: picker.textColor
-                        font.family: "IBM Plex Mono"
-                        font.pixelSize: picker.scaledSize(12)
-                        font.bold: row.selected
-                        elide: Text.ElideRight
-                        width: row.width - picker.scaledSize(24) - badgeLabel.implicitWidth - 42
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
+                    // One line rendered in the theme's own colours, so a
+                    // picker row shows how headings, tags and links will look.
+                    Item {
+                        width: parent.width
+                        height: picker.scaledSize(22)
 
-                    Label {
-                        id: badgeLabel
-                        text: (row.selected ? "✓ " : "") + (row.modelData.category === "light"
-                              ? qsTr("Light")
-                              : (row.modelData.category === "auto" ? qsTr("Auto") : qsTr("Dark")))
-                        color: row.selected ? picker.highlightColor : picker.mutedColor
-                        font.family: "IBM Plex Mono"
-                        font.pixelSize: picker.scaledSize(10)
-                        anchors.verticalCenter: parent.verticalCenter
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.leftMargin: picker.scaledSize(24) + 10
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            radius: 4
+                            color: row.modelData.background || picker.panelColor
+                            border.color: Qt.rgba(picker.mutedColor.r, picker.mutedColor.g, picker.mutedColor.b, 0.45)
+                            border.width: 1
+
+                            Row {
+                                x: picker.scaledSize(6)
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: picker.scaledSize(8)
+
+                                Label {
+                                    text: qsTr("Heading")
+                                    color: row.modelData.foreground || picker.textColor
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: picker.scaledSize(10)
+                                    font.bold: true
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                Rectangle {
+                                    width: tagLabel.implicitWidth + picker.scaledSize(10)
+                                    height: picker.scaledSize(16)
+                                    radius: height / 2
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: row.modelData.accent || picker.highlightColor
+
+                                    Label {
+                                        id: tagLabel
+                                        anchors.centerIn: parent
+                                        text: qsTr("#tag")
+                                        color: row.modelData.background || picker.panelColor
+                                        font.family: "IBM Plex Mono"
+                                        font.pixelSize: picker.scaledSize(9)
+                                        font.bold: true
+                                    }
+                                }
+
+                                Label {
+                                    text: qsTr("link")
+                                    color: row.modelData.accent || picker.highlightColor
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: picker.scaledSize(10)
+                                    font.underline: true
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+
+    FileDialog {
+        id: importDialog
+        objectName: "importThemeDialog"
+        title: qsTr("Import theme")
+        fileMode: FileDialog.OpenFile
+        nameFilters: [qsTr("Theme files (*.json)")]
+        onAccepted: {
+            if (typeof backend !== "undefined" && backend && backend.importTheme)
+                backend.importTheme(selectedFile);
         }
     }
 }

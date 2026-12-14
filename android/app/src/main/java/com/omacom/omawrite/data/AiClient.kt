@@ -17,6 +17,123 @@ import java.util.concurrent.atomic.AtomicReference
 class AiClient(private val prefs: PrefsStore) {
     private val refreshIntervalMs = 30 * 60 * 1000L
 
+    // Latency latch (PC parity) + single-slot negative cache are
+    // process-wide companion state (below): the editor and the
+    // accessibility service each own an AiClient, so per-instance state
+    // would let one surface trip the latch while the other keeps firing.
+    // These instance accessors delegate to the shared state, so existing
+    // call sites (`lastLatencyMs`, `isAutoLatencyLimited()`) are unchanged.
+    // Latch rule: set when recorded latency exceeds LATENCY_LIMIT_MS;
+    // auto suggest() then short-circuits to "" until a manual (or
+    // retry-leg) fast success clears it. See updatedAutoLatencyLimited.
+    // Recorded latency is time-to-first-content-token (first non-blank
+    // cleaned streaming preview) for streamed successes, and total
+    // elapsed for every other outcome (see requestSuggestion).
+    // Negative cache: negativeCacheSignature of the last final
+    // empty/error request; auto suggest() short-circuits on a match.
+    val lastLatencyMs: Long
+        get() = sharedLastLatencyMs
+
+    val autoLatencyLimited: Boolean
+        get() = sharedAutoLatencyLimited
+
+    fun isAutoLatencyLimited(): Boolean = sharedAutoLatencyLimited
+
+    /**
+     * Clear the shared latency latch (PC parity: model/endpoint/effort/
+     * context/enabled changes). Only the latch flag is cleared;
+     * [lastLatencyMs] keeps the last measured value until the next
+     * completed request overwrites it. Companion-backed, so calling this
+     * on either surface's AiClient clears the latch for both. Not called
+     * from inside AiClient; wired at AI-settings save and on the editor
+     * aiEnabled false->true toggle in OmawriteApp.
+     */
+    fun clearLatencyLatch() = AiClient.clearLatencyLatch()
+
+    /** Clear the shared single-slot negative cache for both surfaces. */
+    fun clearNegativeCache() = AiClient.clearNegativeCache()
+
+    // Caller must hold sharedStateLock. Pure latch update, no I/O.
+    private fun applyLatencyLocked(
+        elapsedMs: Long,
+        manual: Boolean,
+        success: Boolean,
+        isRetry: Boolean,
+    ) {
+        sharedLastLatencyMs = elapsedMs
+        sharedAutoLatencyLimited = updatedAutoLatencyLimited(
+            sharedAutoLatencyLimited, elapsedMs, manual, success, isRetry,
+        )
+    }
+
+    private fun recordLatency(
+        elapsedMs: Long,
+        manual: Boolean,
+        success: Boolean,
+        isRetry: Boolean = false,
+    ) {
+        val elapsed = elapsedMs.coerceAtLeast(0L)
+        synchronized(sharedStateLock) {
+            applyLatencyLocked(elapsed, manual, success, isRetry)
+        }
+    }
+
+    // Final empty/error outcome: latch update + negative-cache store in
+    // one locked section, so a concurrent gate check on the other
+    // surface never observes one without the other.
+    private fun recordLatencyAndSetNegativeCache(
+        elapsedMs: Long,
+        manual: Boolean,
+        isRetry: Boolean,
+        signature: String,
+    ) {
+        val elapsed = elapsedMs.coerceAtLeast(0L)
+        synchronized(sharedStateLock) {
+            applyLatencyLocked(elapsed, manual, false, isRetry)
+            sharedNegativeCacheSlot = signature
+        }
+    }
+
+    // Non-empty success: latch update + conditional negative-cache clear
+    // (only when the slot still holds this request's signature) atomically.
+    private fun recordLatencyAndClearNegativeCacheIfMatches(
+        elapsedMs: Long,
+        manual: Boolean,
+        isRetry: Boolean,
+        signature: String,
+    ) {
+        val elapsed = elapsedMs.coerceAtLeast(0L)
+        synchronized(sharedStateLock) {
+            applyLatencyLocked(elapsed, manual, true, isRetry)
+            if (sharedNegativeCacheSlot == signature) sharedNegativeCacheSlot = null
+        }
+    }
+
+    // Auto gate: latch and negative-cache slot read as one consistent
+    // snapshot under the same lock the record* helpers write under. The
+    // signature itself is computed by the caller from its (immutable)
+    // clipped prefix/suffix before this runs.
+    private fun isAutoBlocked(signature: String): Boolean =
+        synchronized(sharedStateLock) {
+            sharedAutoLatencyLimited ||
+                (sharedNegativeCacheSlot != null && sharedNegativeCacheSlot == signature)
+        }
+
+    /** Accumulator for one streamed completion (see processStreamLine). */
+    class StreamState {
+        private val rawBuilder = StringBuilder()
+        val rawText: String get() = rawBuilder.toString()
+        var errorMessage: String = ""
+        var sawDataPayload: Boolean = false
+        var done: Boolean = false
+
+        internal fun appendRawText(text: String) {
+            rawBuilder.append(text)
+        }
+
+        internal fun isRawEmpty(): Boolean = rawBuilder.isEmpty()
+    }
+
     suspend fun refreshModelsIfStale() {
         if (!prefs.isAiConfigured) return
         val now = System.currentTimeMillis()
@@ -73,13 +190,29 @@ class AiClient(private val prefs: PrefsStore) {
             }
         }
 
-    suspend fun suggest(prefix: String, suffix: String = ""): String = withContext(Dispatchers.IO) {
+    suspend fun suggest(
+        prefix: String,
+        suffix: String = "",
+        manual: Boolean = false,
+        onPartial: ((String) -> Unit)? = null,
+    ): String = withContext(Dispatchers.IO) {
         if (!prefs.isAiConfigured) return@withContext ""
         if (prefix.count { !it.isWhitespace() } < 2) return@withContext ""
         val totalChars = prefs.aiContextTokens.coerceIn(50, 4000) * 4
         val maxPrefix = maxOf(120, (totalChars * 85) / 100)
         val maxSuffix = maxOf(40, totalChars - maxPrefix)
-        requestSuggestion(prefix.takeLast(maxPrefix), suffix.take(maxSuffix), allowRetry = true)
+        val clippedPrefix = prefix.takeLast(maxPrefix)
+        val clippedSuffix = suffix.take(maxSuffix)
+        if (!manual && isAutoBlocked(negativeCacheSignature(clippedPrefix, clippedSuffix))) {
+            return@withContext ""
+        }
+        requestSuggestion(
+            clippedPrefix,
+            clippedSuffix,
+            allowRetry = true,
+            manual = manual,
+            onPartial = onPartial,
+        )
     }
 
     private suspend fun requestSuggestion(
@@ -87,7 +220,12 @@ class AiClient(private val prefs: PrefsStore) {
         suffix: String,
         allowRetry: Boolean,
         omitReasoningEffort: Boolean = false,
+        manual: Boolean = false,
+        onPartial: ((String) -> Unit)? = null,
+        isRetry: Boolean = false,
     ): String {
+        val startNs = System.nanoTime()
+        fun elapsedMs(): Long = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
         val base = prefs.aiBaseUrl.trim().trimEnd('/')
         val model = prefs.aiModel.trim()
         val key = prefs.aiApiKey.trim()
@@ -105,21 +243,23 @@ class AiClient(private val prefs: PrefsStore) {
             })
             put(JSONObject().apply {
                 put("role", "user")
-                put("content", "Complete at <CURSOR>:\n$prefix<CURSOR>$suffix")
+                put("content", buildUserContent(prefix, suffix))
             })
         }
 
+        val effort = if (omitReasoningEffort) {
+            ""
+        } else {
+            resolveReasoningEffort(prefs.aiReasoningMode, prefs.getModelReasoningEffort(model))
+        }
+        val hadEffort = effort.isNotBlank()
         val payload = JSONObject().apply {
             put("model", model)
             put("messages", messages)
-            put("stream", false)
-            val effort = if (omitReasoningEffort) {
-                ""
-            } else {
-                resolveReasoningEffort(prefs.aiReasoningMode, prefs.getModelReasoningEffort(model))
-            }
-            if (effort.isNotBlank()) put("reasoning_effort", effort)
+            put("stream", true)
+            if (hadEffort) put("reasoning_effort", effort)
         }
+        val signature = negativeCacheSignature(prefix, suffix)
 
         val connRef = AtomicReference<HttpURLConnection?>()
         val cancelHandler = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
@@ -139,34 +279,118 @@ class AiClient(private val prefs: PrefsStore) {
             }.also { connRef.set(it) }
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } } ?: ""
+
+            if (code !in 200..299) {
+                val body = conn.errorStream?.let {
+                    BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
+                } ?: ""
+                conn.disconnect()
+                val elapsed = elapsedMs()
+                if (shouldRetryOnHttp400(code, body, allowRetry, hadEffort)) {
+                    recordLatency(elapsed, manual, false, isRetry)
+                    return requestSuggestion(
+                        prefix,
+                        suffix,
+                        allowRetry = false,
+                        omitReasoningEffort = true,
+                        manual = manual,
+                        onPartial = onPartial,
+                        isRetry = true,
+                    )
+                }
+                recordLatencyAndSetNegativeCache(elapsed, manual, isRetry, signature)
+                return ""
+            }
+
+            val state = StreamState()
+            val fullBody = StringBuilder()
+            var lastPartial = ""
+            // TTFT: elapsed at the first non-blank cleaned streaming
+            // preview. Stays null when nothing was ever previewed
+            // (plain-JSON fallback / empty / error), where the total
+            // elapsed below remains the recorded latency.
+            var firstContentTokenMs: Long? = null
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    fullBody.append(line).append('\n')
+                    processStreamLine(line, state)
+                    currentCoroutineContext().ensureActive()
+                    if (!state.isRawEmpty()) {
+                        val preview = sanitizeSuggestion(streamingPreviewRaw(state.rawText), prefix, suffix)
+                        if (firstContentTokenMs == null && preview.isNotBlank()) {
+                            firstContentTokenMs = elapsedMs()
+                        }
+                        if (preview.isNotEmpty() && preview != lastPartial) {
+                            lastPartial = preview
+                            runCatching { onPartial?.invoke(preview) }
+                        }
+                    }
+                    if (state.done) break
+                }
+            }
             conn.disconnect()
-
-            if (code !in 200..299) return ""
             currentCoroutineContext().ensureActive()
+            val elapsed = elapsedMs()
 
-            val root = JSONObject(body)
-            val choices = root.optJSONArray("choices") ?: return ""
-            if (choices.length() == 0) return ""
-            val first = choices.getJSONObject(0)
-            val msg = first.optJSONObject("message")
+            // Mid-stream error payload (HTTP 200): content already streamed
+            // wins; with no content this is a failure, retrying once without
+            // reasoning_effort only when the error names it (PC parity).
+            if (state.isRawEmpty() && state.errorMessage.isNotEmpty()) {
+                if (shouldRetryOnStreamError(state.errorMessage, allowRetry, hadEffort)) {
+                    recordLatency(elapsed, manual, false, isRetry)
+                    return requestSuggestion(
+                        prefix,
+                        suffix,
+                        allowRetry = false,
+                        omitReasoningEffort = true,
+                        manual = manual,
+                        onPartial = onPartial,
+                        isRetry = true,
+                    )
+                }
+                recordLatencyAndSetNegativeCache(elapsed, manual, isRetry, signature)
+                return ""
+            }
+
             val raw = when {
-                msg != null && !msg.isNull("content") -> msg.optString("content", "")
-                !first.isNull("text") -> first.optString("text", "")
-                else -> ""
+                !state.isRawEmpty() -> state.rawText
+                state.sawDataPayload -> ""
+                // Provider ignored stream:true: fall back to the plain-JSON
+                // body accumulated over the whole response.
+                else -> extractCompletionText(fullBody.toString())
             }
             val cleaned = sanitizeSuggestion(raw, prefix, suffix)
-            if (cleaned.isEmpty() && allowRetry) {
-                return requestSuggestion(prefix, suffix, allowRetry = false, omitReasoningEffort = true)
+            if (cleaned.isNotEmpty()) {
+                // Streamed success records TTFT (time to first non-blank
+                // cleaned preview), not total stream time; with no preview
+                // token (plain-JSON fallback) this is still the total.
+                // Error/empty outcomes above and below keep total elapsed.
+                val successLatencyMs = firstContentTokenMs ?: elapsed
+                recordLatencyAndClearNegativeCacheIfMatches(successLatencyMs, manual, isRetry, signature)
+                cleaned
+            } else if (shouldRetryCleanedEmpty(allowRetry, hadEffort)) {
+                recordLatency(elapsed, manual, false, isRetry)
+                return requestSuggestion(
+                    prefix,
+                    suffix,
+                    allowRetry = false,
+                    omitReasoningEffort = true,
+                    manual = manual,
+                    onPartial = onPartial,
+                    isRetry = true,
+                )
+            } else {
+                recordLatencyAndSetNegativeCache(elapsed, manual, isRetry, signature)
+                ""
             }
-            cleaned
         } catch (e: CancellationException) {
             connRef.get()?.disconnect()
             throw e
         } catch (_: Exception) {
             connRef.get()?.disconnect()
             currentCoroutineContext().ensureActive()
+            recordLatencyAndSetNegativeCache(elapsedMs(), manual, isRetry, signature)
             ""
         } finally {
             connRef.get()?.disconnect()
@@ -182,11 +406,47 @@ class AiClient(private val prefs: PrefsStore) {
     }.getOrDefault(fallback)
 
     companion object {
+        const val LATENCY_LIMIT_MS: Long = 1500L
+        const val NEGATIVE_CACHE_PREFIX_CHARS: Int = 200
+        const val NEGATIVE_CACHE_SUFFIX_CHARS: Int = 8000
+
+        // Process-wide latch + negative-cache state, shared by every
+        // AiClient instance (editor + accessibility service run in the
+        // same process; no android:process split). @Volatile makes
+        // single-field reads (instance getters, isAutoLatencyLimited())
+        // visible across editor/service coroutines without locking;
+        // every compound read-modify-write (record*, the auto gate,
+        // clears) is synchronized on sharedStateLock.
+        // In-memory only: resets when the process dies, as before.
+        @Volatile private var sharedLastLatencyMs: Long = 0L
+        @Volatile private var sharedAutoLatencyLimited: Boolean = false
+        @Volatile private var sharedNegativeCacheSlot: String? = null
+        private val sharedStateLock = Any()
+
+        /**
+         * Clear the shared latency latch for all AiClient instances.
+         * Call on AI-settings save when model/endpoint/effort/context/
+         * enabled changed (PC parity). Only the latch flag is cleared;
+         * the shared last-latency value is retained until the next
+         * completed request overwrites it.
+         */
+        fun clearLatencyLatch() {
+            synchronized(sharedStateLock) { sharedAutoLatencyLimited = false }
+        }
+
+        /** Clear the shared single-slot negative cache for all instances. */
+        fun clearNegativeCache() {
+            synchronized(sharedStateLock) { sharedNegativeCacheSlot = null }
+        }
+
         private val REASONING_ORDER = listOf("none", "minimal", "low", "medium", "high", "xhigh")
         private val NON_CHAT_TOKENS = listOf(
             "embedding", "tts", "whisper", "moderation", "image", "dall-e",
             "stable-diffusion", "realtime", "audio", "translate",
         )
+
+        fun buildUserContent(prefix: String, suffix: String): String =
+            "Complete at <CURSOR>:\n$prefix<CURSOR>$suffix"
 
         fun isNonChatModelId(id: String): Boolean {
             val lower = id.lowercase()
@@ -196,7 +456,7 @@ class AiClient(private val prefs: PrefsStore) {
         fun resolveReasoningEffort(mode: String, discovered: String): String =
             when (mode.trim().lowercase()) {
                 "none" -> ""
-                "minimal", "low", "medium", "high" -> mode.trim().lowercase()
+                "minimal", "low", "medium", "high", "xhigh" -> mode.trim().lowercase()
                 else -> discovered
             }
 
@@ -300,6 +560,194 @@ class AiClient(private val prefs: PrefsStore) {
             }
             out = out.trimEnd()
             return if (out.isBlank()) "" else out.take(240)
+        }
+
+        /**
+         * Raw text safe to preview mid-stream (PC streamingPreviewRaw): hold
+         * back a trailing fragment that may be a think tag split across
+         * chunks, and truncate at the first unclosed <think> so reasoning
+         * is never shown. Closed think blocks pass through untouched;
+         * sanitizeSuggestion removes them.
+         */
+        fun streamingPreviewRaw(raw: String): String {
+            var out = raw
+            var holdback = 0
+            for (tag in listOf("<think>", "</think>")) {
+                val maxLen = minOf(tag.length - 1, out.length)
+                for (len in maxLen downTo holdback + 1) {
+                    val suffix = out.substring(out.length - len)
+                    if (tag.startsWith(suffix, ignoreCase = true)) {
+                        holdback = len
+                        break
+                    }
+                }
+            }
+            if (holdback > 0) out = out.dropLast(holdback)
+
+            val lower = out.lowercase()
+            var searchFrom = 0
+            while (true) {
+                val open = lower.indexOf("<think>", searchFrom)
+                if (open < 0) break
+                val close = lower.indexOf("</think>", open + 7)
+                if (close < 0) return out.substring(0, open)
+                searchFrom = close + 8
+            }
+            return out
+        }
+
+        /**
+         * Single-slot negative-cache signature over the (clipped) pair a
+         * request was made with: prefix tail + anchor (prefix length) +
+         * suffix head, NUL-separated. Any edit to the tail, the cursor
+         * position, or the head of the suffix changes the signature.
+         */
+        fun negativeCacheSignature(prefix: String, suffix: String): String =
+            prefix.takeLast(NEGATIVE_CACHE_PREFIX_CHARS) + "\u0000" +
+                prefix.length.toString() + "\u0000" +
+                suffix.take(NEGATIVE_CACHE_SUFFIX_CHARS)
+
+        /** Next latch state (PC recordLatency rules, strict inequalities). */
+        fun updatedAutoLatencyLimited(
+            current: Boolean,
+            elapsedMs: Long,
+            manual: Boolean,
+            success: Boolean,
+            isRetry: Boolean,
+        ): Boolean = when {
+            elapsedMs > LATENCY_LIMIT_MS -> true
+            (manual || isRetry) && success && elapsedMs < LATENCY_LIMIT_MS -> false
+            else -> current
+        }
+
+        fun mentionsReasoningEffort(text: String): Boolean = text.contains("reasoning_effort")
+
+        /** Cleaned-empty retry: once, only if the first leg sent an effort. */
+        fun shouldRetryCleanedEmpty(allowRetry: Boolean, hadEffort: Boolean): Boolean =
+            allowRetry && hadEffort
+
+        fun shouldRetryOnHttp400(
+            statusCode: Int,
+            body: String,
+            allowRetry: Boolean,
+            hadEffort: Boolean,
+        ): Boolean =
+            statusCode == 400 && allowRetry && hadEffort && mentionsReasoningEffort(body)
+
+        fun shouldRetryOnStreamError(
+            errorMessage: String,
+            allowRetry: Boolean,
+            hadEffort: Boolean,
+        ): Boolean =
+            allowRetry && hadEffort && mentionsReasoningEffort(errorMessage)
+
+        /**
+         * One SSE line into [state]: comments (":..."), blanks, and
+         * event:/id:/retry: lines carry no content. "data:" payloads are
+         * parsed as streamed chunks; a bare line starting with "{" is
+         * tolerated as an NDJSON payload (never marks sawDataPayload).
+         */
+        fun processStreamLine(line: String, state: AiClient.StreamState) {
+            val stripped = line.trimEnd('\r', '\n')
+            if (stripped.startsWith(":")) return
+            if (stripped.startsWith("data:")) {
+                processStreamPayload(stripped.substring(5), state, fromDataLine = true)
+            } else if (stripped.trim().startsWith("{")) {
+                processStreamPayload(stripped, state, fromDataLine = false)
+            }
+        }
+
+        /**
+         * One payload into [state]. "[DONE]" ends the stream. Only a
+         * successfully parsed object from a data: line sets sawDataPayload.
+         * The first mid-stream error message is recorded. Content
+         * precedence mirrors PC: delta.content (string or array parts),
+         * then delta.text, then choices[0].text, then message.content
+         * (string or array parts). Reasoning fields are never read.
+         * A handled-but-empty chunk appends nothing but still blocks the
+         * fallbacks below it.
+         */
+        fun processStreamPayload(payloadText: String, state: AiClient.StreamState, fromDataLine: Boolean) {
+            val payload = payloadText.trim()
+            if (payload.isEmpty()) return
+            if (payload == "[DONE]") {
+                if (fromDataLine) state.sawDataPayload = true
+                state.done = true
+                return
+            }
+            val root = try {
+                JSONObject(payload)
+            } catch (_: Exception) {
+                return
+            }
+            if (fromDataLine) state.sawDataPayload = true
+            streamErrorMessage(root)?.let { message ->
+                if (state.errorMessage.isEmpty()) state.errorMessage = message
+                return
+            }
+            val choices = root.optJSONArray("choices") ?: return
+            if (choices.length() == 0) return
+            val first = choices.optJSONObject(0) ?: return
+            streamChunkText(first)?.let { state.appendRawText(it) }
+        }
+
+        /**
+         * Plain-JSON (non-streamed) completion body: message.content
+         * (string or array parts) when present, else choices[0].text.
+         * "" on unparseable bodies, missing/empty choices, or error-only
+         * bodies (which carry no choices).
+         */
+        fun extractCompletionText(body: String): String {
+            val root = try {
+                JSONObject(body)
+            } catch (_: Exception) {
+                return ""
+            }
+            val choices = root.optJSONArray("choices") ?: return ""
+            if (choices.length() == 0) return ""
+            val first = choices.optJSONObject(0) ?: return ""
+            first.optJSONObject("message")?.let { message ->
+                streamContentText(message.opt("content"))?.let { return it }
+            }
+            val text = first.opt("text")
+            return if (text is String) text else ""
+        }
+
+        private fun streamErrorMessage(root: JSONObject): String? {
+            if (!root.has("error") || root.isNull("error")) return null
+            return when (val err = root.opt("error")) {
+                is JSONObject -> err.optString("message", "").trim().ifEmpty { "Completion error." }
+                is String -> err.trim().takeIf { it.isNotEmpty() }
+                else -> null
+            }
+        }
+
+        private fun streamChunkText(choice: JSONObject): String? {
+            choice.optJSONObject("delta")?.let { delta ->
+                streamContentText(delta.opt("content"))?.let { return it }
+                val deltaText = delta.opt("text")
+                if (deltaText is String) return deltaText
+            }
+            val choiceText = choice.opt("text")
+            if (choiceText is String) return choiceText
+            choice.optJSONObject("message")?.let { message ->
+                return streamContentText(message.opt("content"))
+            }
+            return null
+        }
+
+        private fun streamContentText(value: Any?): String? = when (value) {
+            is String -> value
+            is JSONArray -> {
+                val sb = StringBuilder()
+                for (i in 0 until value.length()) {
+                    value.optJSONObject(i)?.let { part ->
+                        sb.append(part.optString("text", ""))
+                    }
+                }
+                sb.toString()
+            }
+            else -> null
         }
 
         private val STANDALONE_STARTERS = setOf(

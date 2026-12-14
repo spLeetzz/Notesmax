@@ -33,6 +33,7 @@
 #include <QTextStream>
 #include <QUrl>
 #include <QVariantMap>
+#include <QVector>
 #include <QWindow>
 
 #include <algorithm>
@@ -294,6 +295,9 @@ Backend::Backend(QObject *parent)
     connect(&m_fileWatcher, &QFileSystemWatcher::directoryChanged, &m_fileCheckTimer,
             qOverload<>(&QTimer::start));
 
+    // User themes load before the saved theme is applied, so a saved user
+    // theme (or a user override of a built-in) resolves on startup.
+    loadUserThemes();
     loadOmarchyTheme();
     watchOmarchyTheme();
     // Switching themes touches several watched paths in a row, and the theme
@@ -345,11 +349,16 @@ void Backend::setDarkMode(bool darkMode) {
 }
 
 void Backend::setThemeId(const QString &themeId) {
-    const ThemePreset *preset = findThemePreset(themeId);
-    const QString normalized = preset ? QString::fromLatin1(preset->id) : QStringLiteral("system");
+    ThemeValues theme;
+    const bool found = themeValuesForId(themeId, &theme);
+    const QString normalized = found ? theme.id : QStringLiteral("system");
     QSettings settings;
     settings.setValue(themeIdSetting, normalized);
-    const bool nextWallpaper = preset ? preset->defaultWallpaper : false;
+    // The wallpaper toggle is the user's persistent preference: a preset's
+    // default only applies until the user has ever toggled it themselves.
+    const bool nextWallpaper = settings.contains(themeWallpaperSetting)
+        ? settings.value(themeWallpaperSetting).toBool()
+        : (found ? theme.defaultWallpaper : false);
     settings.setValue(themeWallpaperSetting, nextWallpaper);
     m_themeId = normalized;
     m_themeWallpaper = nextWallpaper;
@@ -365,21 +374,265 @@ void Backend::setThemeWallpaper(bool enabled) {
 }
 
 QVariantList Backend::availableThemes() const {
-    QVariantList list;
-    for (const auto &preset : kThemePresets) {
-        QVariantMap item;
-        item.insert(QStringLiteral("id"), QString::fromLatin1(preset.id));
-        item.insert(QStringLiteral("name"), QString::fromUtf8(preset.name));
-        item.insert(QStringLiteral("category"), QString::fromLatin1(preset.category));
-        item.insert(QStringLiteral("dark"), preset.dark);
-        item.insert(QStringLiteral("background"), QString::fromLatin1(preset.background));
-        item.insert(QStringLiteral("foreground"), QString::fromLatin1(preset.foreground));
-        item.insert(QStringLiteral("accent"), QString::fromLatin1(preset.accent));
-        item.insert(QStringLiteral("panel"), QString::fromLatin1(preset.panel));
-        item.insert(QStringLiteral("defaultWallpaper"), preset.defaultWallpaper);
-        list.append(item);
+    return m_availableThemes;
+}
+
+bool Backend::themeValuesForId(const QString &themeId, ThemeValues *values) const {
+    // A user theme wins over a built-in preset carrying the same id.
+    for (const ThemeValues &theme : m_userThemes) {
+        if (theme.id == themeId) {
+            if (values)
+                *values = theme;
+            return true;
+        }
     }
-    return list;
+
+    const ThemePreset *preset = findThemePreset(themeId);
+    if (!preset)
+        return false;
+    if (values) {
+        values->id = QString::fromLatin1(preset->id);
+        values->name = QString::fromUtf8(preset->name);
+        values->category = QString::fromLatin1(preset->category);
+        values->dark = preset->dark;
+        values->background = QString::fromLatin1(preset->background);
+        values->foreground = QString::fromLatin1(preset->foreground);
+        values->accent = QString::fromLatin1(preset->accent);
+        values->panel = QString::fromLatin1(preset->panel);
+        values->selection = QString::fromLatin1(preset->selection);
+        values->selectionForeground = QString::fromLatin1(preset->selectionForeground);
+        values->defaultWallpaper = preset->defaultWallpaper;
+        values->user = false;
+    }
+    return true;
+}
+
+QString Backend::userThemesDirectory() const {
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    return base.isEmpty() ? QStringLiteral("themes")
+                          : QDir(base).filePath(QStringLiteral("themes"));
+}
+
+bool Backend::parseUserTheme(const QByteArray &contents, ThemeValues *theme) const {
+    const QJsonDocument document = QJsonDocument::fromJson(contents);
+    if (!document.isObject())
+        return false;
+    const QJsonObject object = document.object();
+
+    ThemeValues parsed;
+    parsed.id = object.value(QStringLiteral("id")).toString().trimmed();
+    parsed.name = object.value(QStringLiteral("name")).toString().trimmed();
+    parsed.category = object.value(QStringLiteral("category")).toString().trimmed().toLower();
+    if (parsed.id.isEmpty() || parsed.name.isEmpty()
+        || (parsed.category != QStringLiteral("dark") && parsed.category != QStringLiteral("light")
+            && parsed.category != QStringLiteral("auto")))
+        return false;
+
+    parsed.dark = object.value(QStringLiteral("dark")).isBool()
+        ? object.value(QStringLiteral("dark")).toBool()
+        : parsed.category != QStringLiteral("light");
+
+    // A colour the file omits falls back to the System preset; a colour it
+    // sets must parse, or the whole file is rejected.
+    const ThemePreset *system = findThemePreset(QStringLiteral("system"));
+    if (!system)
+        return false;
+    const auto colour = [&object](const QString &key, const char *fallback, QString &target) {
+        if (!object.contains(key)) {
+            target = QString::fromLatin1(fallback);
+            return true;
+        }
+        if (!object.value(key).isString())
+            return false;
+        const QString value = object.value(key).toString().trimmed();
+        if (!QColor(value).isValid())
+            return false;
+        target = value;
+        return true;
+    };
+    if (!colour(QStringLiteral("background"), system->background, parsed.background)
+        || !colour(QStringLiteral("foreground"), system->foreground, parsed.foreground)
+        || !colour(QStringLiteral("accent"), system->accent, parsed.accent)
+        || !colour(QStringLiteral("panel"), system->panel, parsed.panel)
+        || !colour(QStringLiteral("selection"), system->selection, parsed.selection)
+        || !colour(QStringLiteral("selectionForeground"), system->selectionForeground,
+                   parsed.selectionForeground))
+        return false;
+
+    // The deer backdrop has worn three names; "swirlBuck" is the most
+    // specific, so it wins when a file sets more than one.
+    const QStringList wallpaperKeys{QStringLiteral("defaultWallpaper"), QStringLiteral("wallpaper"),
+                                    QStringLiteral("swirlBuck")};
+    for (const QString &key : wallpaperKeys) {
+        if (object.value(key).isBool())
+            parsed.defaultWallpaper = object.value(key).toBool();
+    }
+
+    parsed.user = true;
+    if (theme)
+        *theme = parsed;
+    return true;
+}
+
+void Backend::loadUserThemes() {
+    QList<ThemeValues> loaded;
+    const QDir directory(userThemesDirectory());
+    const QStringList files =
+        directory.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+    for (const QString &fileName : files) {
+        QFile file(directory.filePath(fileName));
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        ThemeValues theme;
+        // Invalid files are skipped, so one bad theme cannot break the rest.
+        // When two files carry the same id, the first by file name wins.
+        if (!parseUserTheme(file.readAll(), &theme))
+            continue;
+        bool duplicate = false;
+        for (const ThemeValues &existing : loaded) {
+            if (existing.id == theme.id)
+                duplicate = true;
+        }
+        if (!duplicate)
+            loaded.append(theme);
+    }
+
+    m_userThemes = loaded;
+    rebuildAvailableThemes();
+}
+
+void Backend::rebuildAvailableThemes() {
+    QVariantList themes;
+    const auto appendTheme = [&themes](const ThemeValues &theme) {
+        QVariantMap item;
+        item.insert(QStringLiteral("id"), theme.id);
+        item.insert(QStringLiteral("name"), theme.name);
+        item.insert(QStringLiteral("category"), theme.category);
+        item.insert(QStringLiteral("dark"), theme.dark);
+        item.insert(QStringLiteral("background"), theme.background);
+        item.insert(QStringLiteral("foreground"), theme.foreground);
+        item.insert(QStringLiteral("accent"), theme.accent);
+        item.insert(QStringLiteral("panel"), theme.panel);
+        item.insert(QStringLiteral("selection"), theme.selection);
+        item.insert(QStringLiteral("selectionForeground"), theme.selectionForeground);
+        item.insert(QStringLiteral("defaultWallpaper"), theme.defaultWallpaper);
+        item.insert(QStringLiteral("wallpaper"), theme.defaultWallpaper);
+        item.insert(QStringLiteral("swirlBuck"), theme.defaultWallpaper);
+        item.insert(QStringLiteral("user"), theme.user);
+        themes.append(item);
+    };
+
+    // Built-ins keep their order; a user theme with a built-in's id takes
+    // that built-in's place, and the rest follow, sorted by name.
+    QStringList replacedIds;
+    for (const auto &preset : kThemePresets) {
+        ThemeValues theme;
+        themeValuesForId(QString::fromLatin1(preset.id), &theme);
+        appendTheme(theme);
+        if (theme.user)
+            replacedIds.append(theme.id);
+    }
+
+    QList<ThemeValues> extras;
+    for (const ThemeValues &theme : m_userThemes) {
+        if (!replacedIds.contains(theme.id))
+            extras.append(theme);
+    }
+    std::sort(extras.begin(), extras.end(), [](const ThemeValues &a, const ThemeValues &b) {
+        const int byName = a.name.compare(b.name, Qt::CaseInsensitive);
+        return byName != 0 ? byName < 0 : a.id < b.id;
+    });
+    for (const ThemeValues &theme : extras)
+        appendTheme(theme);
+
+    if (themes == m_availableThemes)
+        return;
+    m_availableThemes = themes;
+    emit themesChanged();
+}
+
+void Backend::reloadThemes() {
+    loadUserThemes();
+    // Re-apply the current theme in case a file overrode it (or removed the
+    // theme it named, which loadOmarchyTheme then falls back from).
+    loadOmarchyTheme();
+}
+
+// A file name that is safe to write inside the themes directory: anything
+// outside [A-Za-z0-9._-] becomes an underscore, and the name ends in .json.
+static QString sanitisedThemeFileName(const QString &fileName, const QString &themeId) {
+    const auto clean = [](const QString &value) {
+        QString cleaned;
+        for (const QChar ch : value) {
+            const bool safe = ch.isLetterOrNumber() || ch == QLatin1Char('.')
+                || ch == QLatin1Char('-') || ch == QLatin1Char('_');
+            cleaned += safe ? ch : QLatin1Char('_');
+        }
+        while (cleaned.startsWith(QLatin1Char('.')))
+            cleaned.remove(0, 1);
+        return cleaned;
+    };
+    const auto withSuffix = [](QString name) {
+        if (!name.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive))
+            name += QStringLiteral(".json");
+        return name;
+    };
+
+    QString cleaned = withSuffix(clean(QFileInfo(fileName).fileName()));
+    if (cleaned.size() <= 5)
+        cleaned = withSuffix(clean(themeId));
+    if (cleaned.size() <= 5)
+        cleaned = QStringLiteral("theme.json");
+    return cleaned;
+}
+
+bool Backend::importTheme(const QUrl &url) {
+    const QString sourcePath = url.isLocalFile() ? url.toLocalFile() : QString();
+    const QString displayName =
+        sourcePath.isEmpty() ? url.toString() : QFileInfo(sourcePath).fileName();
+    const QString failure = tr("Could not import theme %1.").arg(displayName);
+
+    QFile source(sourcePath);
+    if (sourcePath.isEmpty() || !source.open(QIODevice::ReadOnly)) {
+        setStatus(failure);
+        return false;
+    }
+    const QByteArray contents = source.readAll();
+    source.close();
+
+    // Validate before copying, so a bad file never reaches the directory.
+    ThemeValues theme;
+    if (!parseUserTheme(contents, &theme)) {
+        setStatus(tr("Could not import theme %1: invalid theme file.").arg(displayName));
+        return false;
+    }
+
+    const QString directoryPath = userThemesDirectory();
+    if (!QDir().mkpath(directoryPath)) {
+        setStatus(failure);
+        return false;
+    }
+    const QString destinationPath =
+        QDir(directoryPath).filePath(sanitisedThemeFileName(sourcePath, theme.id));
+
+    // Importing a file that already lives in the themes directory needs no
+    // copy; anything else is written through a QSaveFile so re-importing
+    // over an existing theme replaces it whole.
+    const QString canonicalSource = QFileInfo(sourcePath).canonicalFilePath();
+    const QString canonicalDestination = QFileInfo(destinationPath).canonicalFilePath();
+    if (canonicalSource.isEmpty() || canonicalSource != canonicalDestination) {
+        QSaveFile destination(destinationPath);
+        if (!destination.open(QIODevice::WriteOnly) || destination.write(contents) != contents.size()
+            || !destination.commit()) {
+            setStatus(failure);
+            return false;
+        }
+    }
+
+    reloadThemes();
+    setThemeId(theme.id);
+    setStatus(tr("Imported theme %1.").arg(theme.name));
+    return true;
 }
 
 void Backend::setDesktopTextScale(qreal textScale) {
@@ -474,6 +727,10 @@ QString Backend::suggestedOpenDirectory() const {
     if (!savedDirectory.isEmpty() && QDir(savedDirectory).exists())
         return savedDirectory;
 
+    const QString vaultDir = m_vault ? m_vault->vaultDir() : QString();
+    if (!vaultDir.isEmpty() && QDir(vaultDir).exists())
+        return vaultDir;
+
     return QDir::homePath();
 }
 
@@ -500,7 +757,7 @@ void Backend::open(const QUrl &url) {
     emit fileOpened();
     clearRecovery();
     setKnownFileContents(decoded.contents, decoded.text);
-    m_autoSaveSuspended = false;
+    setAutoSaveSuspended(false);
     setFileUrl(url);
     watchCurrentFile();
     setModified(false);
@@ -570,6 +827,8 @@ void Backend::openOrStartFile(const QUrl &requestedUrl) {
     // Nothing has been read, so no text counts as saved, and auto-save holds
     // off until an explicit save creates the file (see autoSave()).
     clearKnownFileContents();
+    m_mergeBaseText.clear();
+    m_hasMergeBaseText = false;
     setFileUrl(url);
     watchCurrentFile();
     setModified(false);
@@ -783,6 +1042,8 @@ void Backend::closeTab(int index) {
     loadDocumentText(QString());
     clearRecovery();
     clearKnownFileContents();
+    m_mergeBaseText.clear();
+    m_hasMergeBaseText = false;
     setFileUrl(QUrl());
     watchCurrentFile();
     setModified(false);
@@ -865,7 +1126,7 @@ void Backend::keepExternalVersion() {
         // overwrite it, so auto-save may resume, unless saving would change
         // the file's encoding or line endings. A removed file stays removed
         // until the writer saves it again.
-        m_autoSaveSuspended = !decoded.savesUnchanged;
+        setAutoSaveSuspended(!decoded.savesUnchanged);
     } else {
         clearKnownFileContents();
     }
@@ -874,6 +1135,217 @@ void Backend::keepExternalVersion() {
     scheduleAutoSave();
     watchCurrentFile();
     setStatus(tr("Kept your version"));
+}
+
+// A conservative line-based three-way merge. Lines both sides kept from the
+// base (or changed identically) merge cleanly; a region both sides changed
+// differently is emitted between conflict markers for the writer to resolve.
+// Without a base, or for a document too large for a line diff, the two whole
+// versions are emitted that way instead of guessing.
+QString Backend::mergeExternalText(const QString &base, bool hasBase, const QString &mine,
+                                   const QString &theirs) const {
+    if (mine == theirs)
+        return mine;
+
+    const QString yourVersion = tr("Your version");
+    const QString externalVersion = tr("External version");
+    const auto splitLines = [](const QString &text) {
+        return text.split(QLatin1Char('\n'));
+    };
+
+    QStringList merged;
+    const auto appendConflict = [&](const QStringList &mineLines, const QStringList &theirsLines) {
+        merged.append(QStringLiteral("<<<<<<< ") + yourVersion);
+        merged += mineLines;
+        merged.append(QStringLiteral("======="));
+        merged += theirsLines;
+        merged.append(QStringLiteral(">>>>>>> ") + externalVersion);
+    };
+
+    const QStringList mineLines = splitLines(mine);
+    const QStringList theirsLines = splitLines(theirs);
+    if (!hasBase) {
+        appendConflict(mineLines, theirsLines);
+        return merged.join(QLatin1Char('\n'));
+    }
+
+    const QStringList baseLines = splitLines(base);
+    constexpr qint64 maxDiffCells = 4000000;
+    const auto tooLargeForDiff = [maxDiffCells](int baseCount, int otherCount) {
+        return (qint64(baseCount) + 1) * (qint64(otherCount) + 1) > maxDiffCells;
+    };
+    if (tooLargeForDiff(baseLines.size(), mineLines.size())
+        || tooLargeForDiff(baseLines.size(), theirsLines.size())) {
+        appendConflict(mineLines, theirsLines);
+        return merged.join(QLatin1Char('\n'));
+    }
+
+    // For each base line, where it landed in the other version (-1 when the
+    // other side dropped or rewrote it), from a longest-common-subsequence
+    // alignment of the two line lists.
+    const auto lcsMatches = [](const QStringList &baseList, const QStringList &otherList) {
+        QVector<int> matches(baseList.size(), -1);
+        const int rows = baseList.size();
+        const int cols = otherList.size();
+        const int stride = cols + 1;
+        QVector<int> lengths((rows + 1) * stride, 0);
+        for (int row = rows - 1; row >= 0; --row) {
+            for (int col = cols - 1; col >= 0; --col) {
+                const int index = row * stride + col;
+                lengths[index] = baseList.at(row) == otherList.at(col)
+                    ? lengths[index + stride + 1] + 1
+                    : qMax(lengths[index + stride], lengths[index + 1]);
+            }
+        }
+        int row = 0;
+        int col = 0;
+        while (row < rows && col < cols) {
+            if (baseList.at(row) == otherList.at(col)) {
+                matches[row] = col;
+                ++row;
+                ++col;
+            } else if (lengths[(row + 1) * stride + col] >= lengths[row * stride + col + 1]) {
+                ++row;
+            } else {
+                ++col;
+            }
+        }
+        return matches;
+    };
+
+    const QVector<int> mineMatches = lcsMatches(baseLines, mineLines);
+    const QVector<int> theirsMatches = lcsMatches(baseLines, theirsLines);
+
+    int basePos = 0;
+    int minePos = 0;
+    int theirsPos = 0;
+    const auto resolveRegion = [&](int baseEnd, int mineEnd, int theirsEnd) {
+        const QStringList baseSegment = baseLines.mid(basePos, qMax(0, baseEnd - basePos));
+        const QStringList mineSegment = mineLines.mid(minePos, qMax(0, mineEnd - minePos));
+        const QStringList theirsSegment =
+            theirsLines.mid(theirsPos, qMax(0, theirsEnd - theirsPos));
+        if (mineSegment == theirsSegment) {
+            merged += mineSegment;
+        } else if (mineSegment == baseSegment) {
+            merged += theirsSegment;
+        } else if (theirsSegment == baseSegment) {
+            merged += mineSegment;
+        } else {
+            appendConflict(mineSegment, theirsSegment);
+        }
+    };
+
+    // A line kept by both sides anchors the regions on either side of it.
+    for (int line = 0; line < baseLines.size(); ++line) {
+        if (mineMatches.at(line) < 0 || theirsMatches.at(line) < 0)
+            continue;
+        resolveRegion(line, mineMatches.at(line), theirsMatches.at(line));
+        merged.append(baseLines.at(line));
+        basePos = line + 1;
+        minePos = mineMatches.at(line) + 1;
+        theirsPos = theirsMatches.at(line) + 1;
+    }
+    resolveRegion(baseLines.size(), mineLines.size(), theirsLines.size());
+    return merged.join(QLatin1Char('\n'));
+}
+
+void Backend::applyExternalMerged() {
+    if (!m_document) {
+        setStatus(tr("Could not attach the Markdown renderer."));
+        return;
+    }
+    const QString failure = tr("Could not merge changes into %1.").arg(fileName());
+    if (!m_fileUrl.isLocalFile()) {
+        setStatus(failure);
+        return;
+    }
+
+    QFile file(m_fileUrl.toLocalFile());
+    if (!file.open(QIODevice::ReadOnly)) {
+        setStatus(failure);
+        return;
+    }
+    const DecodedFile decoded = decodeFileContents(file.readAll());
+    if (file.error() != QFileDevice::NoError) {
+        setStatus(failure);
+        return;
+    }
+    file.close();
+
+    // The base is what both versions started from: the known contents while
+    // they are still known, else the copy kept when they were cleared.
+    bool hasBase = false;
+    QString base;
+    if (m_hasKnownFileContents) {
+        base = m_lastKnownFileText;
+        hasBase = true;
+    } else if (m_hasMergeBaseText) {
+        base = m_mergeBaseText;
+        hasBase = true;
+    }
+    const QString merged = mergeExternalText(base, hasBase, currentDocumentText(), decoded.text);
+    const bool hasConflicts = merged.startsWith(QStringLiteral("<<<<<<< "))
+        || merged.contains(QStringLiteral("\n<<<<<<< "));
+
+    // Adopt the disk version as the baseline, as keepExternalVersion does,
+    // so the guarded save below may replace it with the merged text. Saving
+    // also clears the kept merge base.
+    setKnownFileContents(decoded.contents, decoded.text);
+    loadDocumentText(merged);
+    setModified(true);
+    scheduleRecovery();
+    setAutoSaveSuspended(false);
+    saveTo(m_fileUrl);
+    if (!m_modified && hasConflicts)
+        setStatus(tr("Saved %1 with conflicts to resolve.").arg(fileName()));
+}
+
+// A copy of the version on disk, beside the file itself and under a name
+// that does not replace anything already there. The editor, its modified
+// state and the suspended auto-save are left exactly as they were: picking
+// a version is still the writer's next choice.
+void Backend::saveExternalCopy() {
+    const QString failure = tr("Could not save a copy of %1.").arg(fileName());
+    if (!m_fileUrl.isLocalFile()) {
+        setStatus(failure);
+        return;
+    }
+
+    QFile file(m_fileUrl.toLocalFile());
+    if (!file.open(QIODevice::ReadOnly)) {
+        setStatus(failure);
+        return;
+    }
+    const QByteArray contents = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        setStatus(failure);
+        return;
+    }
+    file.close();
+
+    const QFileInfo info(m_fileUrl.toLocalFile());
+    const QString stem =
+        info.completeBaseName().isEmpty() ? info.fileName() : info.completeBaseName();
+    QString copyPath;
+    for (int number = 1;; ++number) {
+        QString name = number == 1
+            ? QStringLiteral("%1 (external copy)").arg(stem)
+            : QStringLiteral("%1 (external copy %2)").arg(stem).arg(number);
+        if (!info.suffix().isEmpty())
+            name += QLatin1Char('.') + info.suffix();
+        copyPath = QDir(info.absolutePath()).filePath(name);
+        if (!QFileInfo::exists(copyPath))
+            break;
+    }
+
+    QSaveFile copy(copyPath);
+    copy.setDirectWriteFallback(true);
+    if (!copy.open(QIODevice::WriteOnly) || copy.write(contents) != contents.size()
+        || !copy.commit()) {
+        setStatus(failure);
+        return;
+    }
+    setStatus(tr("Saved a copy of %1 as %2.").arg(fileName(), QFileInfo(copyPath).fileName()));
 }
 
 QFont Backend::printFont(const QFont &editorFont, qreal screenDpi) {
@@ -935,6 +1407,12 @@ void Backend::copyAsHtml() {
     mimeData->setText(rendered.toPlainText());
     QGuiApplication::clipboard()->setMimeData(mimeData);
     setStatus(tr("Copied as HTML."));
+}
+
+void Backend::copyTextToClipboard(const QString &text) {
+    if (QGuiApplication::clipboard())
+        QGuiApplication::clipboard()->setText(text);
+    setStatus(tr("Copied."));
 }
 
 QString Backend::clipboardUrl() const {
@@ -1141,7 +1619,12 @@ QVariantList Backend::searchMatches(const QString &query) const {
     QVariantList matches;
     if (query.isEmpty())
         return matches;
-    for (const int start : MarkdownHighlighter::findMatches(currentDocumentText(), query))
+    // Matches touching hidden (off-caret marker) spans are excluded so the
+    // count/navigation never lands on invisible characters.
+    const QList<int> starts = m_highlighter
+        ? m_highlighter->visibleSearchMatches(query)
+        : MarkdownHighlighter::findMatches(currentDocumentText(), query);
+    for (const int start : starts)
         matches.append(start);
     return matches;
 }
@@ -1164,7 +1647,9 @@ void Backend::replaceRange(int start, int end, const QString &text) {
 void Backend::replaceAll(const QString &query, const QString &replacement) {
     if (!m_document || query.isEmpty())
         return;
-    const QList<int> matches = MarkdownHighlighter::findMatches(currentDocumentText(), query);
+    const QList<int> matches = m_highlighter
+        ? m_highlighter->visibleSearchMatches(query)
+        : MarkdownHighlighter::findMatches(currentDocumentText(), query);
     if (matches.isEmpty())
         return;
 
@@ -1352,6 +1837,14 @@ void Backend::setModified(bool modified) {
     emit modifiedChanged();
 }
 
+void Backend::setAutoSaveSuspended(bool suspended) {
+    if (m_autoSaveSuspended == suspended)
+        return;
+
+    m_autoSaveSuspended = suspended;
+    emit autoSaveSuspendedChanged();
+}
+
 void Backend::setStatus(const QString &status) {
     if (m_status == status)
         return;
@@ -1368,6 +1861,24 @@ void Backend::saveTo(const QUrl &url) {
     }
 
     const QString targetName = QFileInfo(url.toLocalFile()).fileName();
+
+    // Never write over a version of the current file we have not seen, on an
+    // explicit save any more than on an auto-save: a manual Ctrl+S must not
+    // clobber an outside edit the watcher has not reported yet. A file that
+    // is simply not there yet has nothing to clobber, so a first save (or
+    // recreating a removed one) goes through; a file there with no known
+    // baseline is theirs, unseen. Saving to another path is the writer's
+    // explicit choice and is not guarded this way.
+    if (m_fileUrl.isLocalFile()
+        && normalizedLocalFileUrl(url) == normalizedLocalFileUrl(m_fileUrl)) {
+        const bool exists = QFileInfo::exists(m_fileUrl.toLocalFile());
+        if (m_hasKnownFileContents ? !diskMatchesKnownContents() : exists) {
+            reportExternalChange(!exists);
+            emit saveFailed();
+            return;
+        }
+    }
+
     if (m_vault)
         m_vault->snapshotForFileUrl(url);
     QSaveFile file(url.toLocalFile());
@@ -1398,7 +1909,7 @@ void Backend::saveTo(const QUrl &url) {
     }
 
     setKnownFileContents(contents, text);
-    m_autoSaveSuspended = false;
+    setAutoSaveSuspended(false);
     m_autoSaveTimer.stop();
     setFileUrl(url);
     watchCurrentFile();
@@ -1456,9 +1967,10 @@ void Backend::autoSave() {
 }
 
 void Backend::suspendAutoSave() {
-    // Held until the writer reloads, keeps their version, or saves explicitly.
+    // Held until the writer reloads, keeps their version, merges, or saves
+    // explicitly over a file that still matches what we last read.
     m_autoSaveTimer.stop();
-    m_autoSaveSuspended = true;
+    setAutoSaveSuspended(true);
 }
 
 // Whether the file still holds what we last read or wrote, read as open()
@@ -1474,7 +1986,13 @@ bool Backend::diskMatchesKnownContents() const {
 void Backend::reportExternalChange(bool deleted) {
     // Whatever is on disk now, it is not what we last read, so the baseline is
     // unknown until the writer picks a version. A deletion counts: the old
-    // text is not saved anywhere either.
+    // text is not saved anywhere either. Keep that old text as the merge
+    // base first; clearing the known contents would otherwise lose the one
+    // version both sides started from.
+    if (m_hasKnownFileContents) {
+        m_mergeBaseText = m_lastKnownFileText;
+        m_hasMergeBaseText = true;
+    }
     clearKnownFileContents();
     suspendAutoSave();
     emit externalChangeDetected(deleted, m_modified);
@@ -1484,6 +2002,9 @@ void Backend::setKnownFileContents(const QByteArray &contents, const QString &te
     m_lastKnownFileContents = contents;
     m_hasKnownFileContents = true;
     m_lastKnownFileText = text;
+    // A fresh baseline supersedes any base kept for a merge.
+    m_mergeBaseText.clear();
+    m_hasMergeBaseText = false;
 }
 
 void Backend::clearKnownFileContents() {
@@ -1531,7 +2052,7 @@ void Backend::restoreRecovery() {
     setFileUrl(recoveredUrl);
     // The file may have moved on since this draft was written, and the draft
     // alone cannot tell. Leave overwriting it to an explicit save.
-    m_autoSaveSuspended = recoveredUrl.isLocalFile();
+    setAutoSaveSuspended(recoveredUrl.isLocalFile());
     watchCurrentFile();
     setModified(true);
     setStatus(tr("Recovered unsaved changes"));
@@ -1607,7 +2128,7 @@ void Backend::loadOmarchyTheme() {
 
     QSettings settings;
     const QString savedTheme = settings.value(themeIdSetting).toString().trimmed();
-    const QString effectiveThemeId = (!savedTheme.isEmpty() && findThemePreset(savedTheme))
+    const QString effectiveThemeId = (!savedTheme.isEmpty() && themeValuesForId(savedTheme, nullptr))
         ? savedTheme
         : (hasOmarchyColors ? QStringLiteral("system") : QStringLiteral("swirl-buck"));
 
@@ -1620,20 +2141,24 @@ void Backend::loadOmarchyTheme() {
 
     m_themeId = effectiveThemeId;
 
-    const ThemePreset *preset = findThemePreset(effectiveThemeId);
-    if (preset && effectiveThemeId != QStringLiteral("system")) {
+    ThemeValues theme;
+    const bool hasTheme = themeValuesForId(effectiveThemeId, &theme);
+    // The built-in System theme follows the desktop instead of fixed colours;
+    // a user theme replacing it under the same id applies like any other.
+    if (hasTheme && (theme.user || effectiveThemeId != QStringLiteral("system"))) {
         if (settings.contains(themeWallpaperSetting))
             m_themeWallpaper = settings.value(themeWallpaperSetting).toBool();
         else
-            m_themeWallpaper = preset->defaultWallpaper;
+            m_themeWallpaper = theme.defaultWallpaper;
+        m_themeSwirlBuck = theme.defaultWallpaper;
 
-        m_darkMode = preset->dark;
-        m_themeBackground = QString::fromLatin1(preset->background);
-        m_themeForeground = QString::fromLatin1(preset->foreground);
-        m_themeAccent = QString::fromLatin1(preset->accent);
-        m_themePanelBackground = QString::fromLatin1(preset->panel);
-        m_themeSelection = QString::fromLatin1(preset->selection);
-        m_themeSelectionForeground = QString::fromLatin1(preset->selectionForeground);
+        m_darkMode = theme.dark;
+        m_themeBackground = theme.background;
+        m_themeForeground = theme.foreground;
+        m_themeAccent = theme.accent;
+        m_themePanelBackground = theme.panel;
+        m_themeSelection = theme.selection;
+        m_themeSelectionForeground = theme.selectionForeground;
 
         if (m_highlighter) {
             m_highlighter->setTheme(m_darkMode, m_themeBackground, m_themeForeground,
@@ -1653,6 +2178,7 @@ void Backend::loadOmarchyTheme() {
     m_themeWallpaper = settings.contains(themeWallpaperSetting)
         ? settings.value(themeWallpaperSetting).toBool()
         : false;
+    m_themeSwirlBuck = false;
 
     QString themeMode;
     QString background;
@@ -1784,9 +2310,11 @@ QUrl Backend::suggestedSaveUrl() const {
         return m_fileUrl;
 
     const QString savedDirectory = QSettings().value(lastSaveDirectorySetting).toString();
-    const QDir directory = savedDirectory.isEmpty() || !QDir(savedDirectory).exists()
-        ? QDir::home()
-        : QDir(savedDirectory);
+    const QString vaultDir = m_vault ? m_vault->vaultDir() : QString();
+    const QDir directory =
+        (!savedDirectory.isEmpty() && QDir(savedDirectory).exists())
+            ? QDir(savedDirectory)
+            : (!vaultDir.isEmpty() && QDir(vaultDir).exists() ? QDir(vaultDir) : QDir::home());
     return QUrl::fromLocalFile(
         directory.filePath(suggestedFileName(currentDocumentText())));
 }

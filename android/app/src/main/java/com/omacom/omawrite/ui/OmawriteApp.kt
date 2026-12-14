@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,12 +47,14 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,12 +62,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.omacom.omawrite.data.AiClient
 import com.omacom.omawrite.data.ConflictHelper
 import com.omacom.omawrite.data.NotePage
@@ -254,10 +262,23 @@ fun OmawriteApp() {
                         aiClient = aiClient,
                         aiEnabled = prefs.isAiConfigured,
                         aiConfigured = prefs.isAiConfigurable,
-                        onToggleAi = { prefs.aiEnabled = !prefs.aiEnabled },
+                        onToggleAi = {
+                            val wasEnabled = prefs.aiEnabled
+                            val nowEnabled = !wasEnabled
+                            prefs.aiEnabled = nowEnabled
+                            if (!wasEnabled && nowEnabled) {
+                                aiClient.clearLatencyLatch()
+                                aiClient.clearNegativeCache()
+                            }
+                        },
                         onSave = { newContent ->
+                            // Single-row SQLite persist only: onSave runs
+                            // synchronously on every text change and on
+                            // flush (pause/dispose/back/resolve). The list
+                            // reload and sync push stay debounced on
+                            // onBack/onResolveAndSync, so per-keystroke cost
+                            // is one saveLocalEdit upsert (no list scan).
                             db.saveLocalEdit(openPage.collection, openPage.name, newContent)
-                            reloadNotes()
                         },
                         onResolveAndSync = { resolvedContent ->
                             scope.launch {
@@ -657,6 +678,25 @@ private fun NotesListScreen(
     }
 }
 
+/** Active IME composition range, or null when there is none / it is empty (collapsed). */
+private fun activeCompositionOf(range: TextRange?): TextRange? =
+    range?.takeIf { it.start != it.end }
+
+/**
+ * True when [Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES] lists a
+ * component whose class name is OmawriteAccessibilityService. The
+ * setting is a colon-separated list of flattened component strings
+ * (package/class, class possibly shortened), so matching on the class
+ * name covers both full and shortened forms.
+ */
+private fun isOmawriteAccessibilityServiceEnabled(context: Context): Boolean {
+    val enabled = Settings.Secure.getString(
+        context.contentResolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+    ) ?: return false
+    return enabled.split(':').any { it.contains("OmawriteAccessibilityService") }
+}
+
 @Composable
 private fun PageEditorScreen(
     page: NotePage,
@@ -669,9 +709,18 @@ private fun PageEditorScreen(
     onDelete: () -> Unit,
     onBack: () -> Unit,
 ) {
-    var content by remember(page.path) { mutableStateOf(page.content) }
+    var content by remember(page.path) {
+        mutableStateOf(
+            TextFieldValue(
+                text = page.content,
+                selection = TextRange(page.content.length),
+            )
+        )
+    }
+    var lastSavedText by remember(page.path) { mutableStateOf(page.content) }
     var suggestion by remember(page.path) { mutableStateOf("") }
     var lastBeforeAiAccept by remember(page.path) { mutableStateOf<String?>(null) }
+    var lastAcceptedAfterText by remember(page.path) { mutableStateOf<String?>(null) }
     var loadingAi by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -680,41 +729,225 @@ private fun PageEditorScreen(
     var aiOn by remember(page.path) { mutableStateOf(aiEnabled) }
     LaunchedEffect(aiEnabled) { aiOn = aiEnabled }
 
-    fun scheduleAi(text: String) {
+    // AI generation token: bumped on every schedule/invalidate. A result
+    // or partial is applied only while its generation is still current
+    // AND the full guard snapshot (text + selection start AND end +
+    // active composition) still matches the editor.
+    var aiGeneration by remember(page.path) { mutableIntStateOf(0) }
+    // Provenance of the displayed *final* suggestion (partials never set
+    // this, so Accept stays disabled until a final result arrives).
+    var suggestionGeneration by remember(page.path) { mutableIntStateOf(-1) }
+    var suggestionIsFinal by remember(page.path) { mutableStateOf(false) }
+    var suggestionForText by remember(page.path) { mutableStateOf<String?>(null) }
+    var suggestionForSelStart by remember(page.path) { mutableIntStateOf(-1) }
+    var suggestionForSelEnd by remember(page.path) { mutableIntStateOf(-1) }
+    var suggestionForComposition by remember(page.path) { mutableStateOf<TextRange?>(null) }
+    var aiStatusHint by remember(page.path) { mutableStateOf<String?>(null) }
+
+    fun clearSuggestionProvenance() {
+        suggestionGeneration = -1
+        suggestionIsFinal = false
+        suggestionForText = null
+        suggestionForSelStart = -1
+        suggestionForSelEnd = -1
+        suggestionForComposition = null
+    }
+
+    fun invalidateAi() {
+        aiGeneration += 1
         aiJob?.cancel()
+        aiJob = null
+        loadingAi = false
         suggestion = ""
-        if (!aiOn || text.count { !it.isWhitespace() } < 3) return
-        aiJob = scope.launch {
-            delay(360L)
-            loadingAi = true
-            val s = aiClient.suggest(text, "")
-            loadingAi = false
-            if (text == content && s.isNotBlank()) {
-                suggestion = s
-            }
+        clearSuggestionProvenance()
+    }
+
+    // Latest-value holders so lifecycle/back callbacks registered once
+    // still flush the current text. onSave is a single-row SQLite
+    // upsert (see caller); sync push remains debounced on onBack.
+    val currentContent by rememberUpdatedState(content)
+    val currentLastSavedText by rememberUpdatedState(lastSavedText)
+    val currentOnSave by rememberUpdatedState(onSave)
+
+    fun flushSave(text: String = currentContent.text) {
+        if (text != currentLastSavedText) {
+            currentOnSave(text)
+            lastSavedText = text
         }
     }
 
-    fun acceptSuggestion() {
-        if (suggestion.isBlank()) return
-        lastBeforeAiAccept = content
-        val next = content + suggestion
-        content = next
+    // System back: force-save, then pop to the list (which reloads+syncs).
+    BackHandler {
+        flushSave(content.text)
+        onBack()
+    }
+
+    // Flush on pause (home/switch away) and on dispose, so a typing burst
+    // is never held only in memory waiting for the 600ms debounce.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) flushSave()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            flushSave()
+        }
+    }
+
+    // Debounced save as a safety net for programmatic text changes
+    // (accept/undo already flush synchronously; typing persists per
+    // keystroke in onValueChange). 600ms after the text stops changing.
+    LaunchedEffect(content.text) {
+        val textAtDelay = content.text
+        delay(600)
+        flushSave(textAtDelay)
+    }
+
+    fun scheduleAi(snapshot: TextFieldValue, manual: Boolean = false) {
+        // Bump first so any in-flight partial/result from the previous
+        // request is stale before its cancellation takes effect.
+        aiGeneration += 1
+        val generation = aiGeneration
+        aiJob?.cancel()
         suggestion = ""
-        onSave(next)
-        scheduleAi(next)
+        clearSuggestionProvenance()
+        aiStatusHint = null
+        val requestText = snapshot.text
+        val selStart = snapshot.selection.start.coerceIn(0, requestText.length)
+        val selEnd = snapshot.selection.end.coerceIn(0, requestText.length)
+        if (!aiOn || selStart != selEnd || requestText.count { !it.isWhitespace() } < 3) {
+            loadingAi = false
+            return
+        }
+        val requestSelStart = selStart
+        val requestSelEnd = selEnd
+        val requestComposition = activeCompositionOf(snapshot.composition)
+        val prefix = requestText.substring(0, selStart)
+        val suffix = requestText.substring(selEnd)
+
+        fun snapshotMatchesCurrent(): Boolean =
+            content.text == requestText &&
+                content.selection.start == requestSelStart &&
+                content.selection.end == requestSelEnd &&
+                activeCompositionOf(content.composition) == requestComposition
+
+        val job = scope.launch {
+            delay(360L)
+            if (generation != aiGeneration) return@launch
+            loadingAi = true
+            val s = aiClient.suggest(prefix, suffix, manual = manual, onPartial = { partial ->
+                // Live streamed preview only: same generation + full
+                // snapshot guard, and never marked final/acceptable.
+                if (partial.isNotBlank() && generation == aiGeneration && snapshotMatchesCurrent()) {
+                    suggestion = partial
+                    suggestionIsFinal = false
+                    aiStatusHint = null
+                }
+            })
+            if (generation == aiGeneration && snapshotMatchesCurrent()) {
+                // Final text wins, including "" which retracts any partial.
+                suggestion = s
+                if (s.isNotBlank()) {
+                    suggestionIsFinal = true
+                    suggestionGeneration = generation
+                    suggestionForText = requestText
+                    suggestionForSelStart = requestSelStart
+                    suggestionForSelEnd = requestSelEnd
+                    suggestionForComposition = requestComposition
+                    aiStatusHint = null
+                } else {
+                    clearSuggestionProvenance()
+                    aiStatusHint = null
+                }
+            }
+        }
+        // Cancelled jobs never reach the body's loadingAi=false line;
+        // the completion handler resets it, but only for the still-
+        // current generation so a superseded job cannot clear the
+        // loading state of its replacement (cancellers that bump the
+        // generation set loadingAi=false themselves).
+        job.invokeOnCompletion {
+            if (generation == aiGeneration) loadingAi = false
+        }
+        aiJob = job
+    }
+
+    fun acceptSuggestion() {
+        val currentSuggestion = suggestion
+        // Accept is only valid on the FINAL result of the current
+        // generation; a live partial is preview-only ("Thinking…").
+        if (currentSuggestion.isBlank() || !suggestionIsFinal) {
+            if (currentSuggestion.isNotBlank()) aiStatusHint = "Thinking…"
+            return
+        }
+        val current = content
+        // Never silently terminate an IME composition by replacing the
+        // value under it: refuse (with status) until composing ends.
+        if (activeCompositionOf(current.composition) != null) {
+            aiStatusHint = "Finish composing, then accept"
+            return
+        }
+        // Full snapshot re-check (start AND end + composition): a
+        // selection-only move away from the requested cursor makes the
+        // suggestion stale even though the text is unchanged.
+        if (suggestionGeneration != aiGeneration ||
+            suggestionForText != current.text ||
+            suggestionForSelStart != current.selection.start ||
+            suggestionForSelEnd != current.selection.end ||
+            suggestionForComposition != activeCompositionOf(current.composition)
+        ) {
+            aiStatusHint = "Suggestion is stale — cursor moved"
+            return
+        }
+        val text = current.text
+        val rawStart = current.selection.start.coerceIn(0, text.length)
+        val rawEnd = current.selection.end.coerceIn(0, text.length)
+        val rangeStart = minOf(rawStart, rawEnd)
+        val rangeEnd = maxOf(rawStart, rawEnd)
+        val newText = text.replaceRange(rangeStart, rangeEnd, currentSuggestion)
+        lastBeforeAiAccept = text
+        lastAcceptedAfterText = newText
+        // Composition was verified empty above, so clearing it here is
+        // explicit and does not interrupt an active IME composition.
+        val newValue = TextFieldValue(
+            text = newText,
+            selection = TextRange(rangeStart + currentSuggestion.length),
+            composition = null,
+        )
+        content = newValue
+        suggestion = ""
+        clearSuggestionProvenance()
+        aiStatusHint = null
+        flushSave(newText)
+        scheduleAi(newValue)
     }
 
     fun undoOrDismissSuggestion() {
         val prev = lastBeforeAiAccept
         if (prev != null) {
+            // Freshness gate (mirrors desktop): only restore if the text is
+            // still exactly what the accepted suggestion produced. If the
+            // user has edited since, just clear the suggestion/bindings.
+            val fresh = content.text == lastAcceptedAfterText
             lastBeforeAiAccept = null
-            suggestion = ""
-            aiJob?.cancel()
-            content = prev
-            onSave(prev)
-        } else if (suggestion.isNotBlank()) {
-            suggestion = ""
+            lastAcceptedAfterText = null
+            invalidateAi()
+            aiStatusHint = null
+            if (fresh) {
+                content = TextFieldValue(
+                    text = prev,
+                    selection = TextRange(prev.length),
+                    composition = null,
+                )
+                flushSave(prev)
+            }
+        } else if (suggestion.isNotBlank() || loadingAi) {
+            // Dismiss also bumps the generation, so an in-flight result
+            // cannot resurrect the suggestion right after dismissal.
+            invalidateAi()
+            aiStatusHint = null
         }
     }
 
@@ -731,7 +964,7 @@ private fun PageEditorScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             TextButton(onClick = {
-                onSave(content)
+                flushSave(content.text)
                 onBack()
             }) {
                 Text("← Back", color = TextMain, fontFamily = FontFamily.Monospace)
@@ -747,7 +980,7 @@ private fun PageEditorScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${page.collection}  ·  ${content.trim().split(Regex("\\s+")).count { it.isNotBlank() }} words",
+                    text = "${page.collection}  ·  ${content.text.trim().split(Regex("\\s+")).count { it.isNotBlank() }} words",
                     color = TextMuted,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
@@ -775,7 +1008,16 @@ private fun PageEditorScreen(
                     modifier = Modifier.weight(1f),
                 )
                 Button(
-                    onClick = { onResolveAndSync(content) },
+                    onClick = {
+                        // Force-save the current editor text first, so the
+                        // DB page matches the resolved content even if the
+                        // resolver/sync re-reads it, then pin lastSavedText
+                        // to the resolved content so a still-pending
+                        // debounce cannot re-dirty the resolved page.
+                        flushSave(content.text)
+                        lastSavedText = content.text
+                        onResolveAndSync(content.text)
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = Amber)
                 ) {
                     Text("Resolve", color = Color(0xFF101010), fontFamily = FontFamily.Monospace, fontSize = 11.sp)
@@ -794,9 +1036,22 @@ private fun PageEditorScreen(
             BasicTextField(
                 value = content,
                 onValueChange = { next ->
+                    // Split text vs selection changes: only a text change
+                    // persists + (re)schedules AI. A selection/composition-
+                    // only move keeps any in-flight request alive; the
+                    // arrival and accept guards re-check the full snapshot
+                    // (text + selection start/end + composition), so a
+                    // cursor that moved away simply drops/invalidates it.
+                    val textChanged = next.text != content.text
                     content = next
-                    onSave(next)
-                    scheduleAi(next)
+                    aiStatusHint = null
+                    if (textChanged) {
+                        // Synchronous single-row persist per keystroke:
+                        // a kill mid-burst loses nothing. onSave does not
+                        // trigger sync (that stays debounced on back).
+                        flushSave(next.text)
+                        scheduleAi(next)
+                    }
                 },
                 textStyle = TextStyle(
                     color = TextMain,
@@ -813,6 +1068,17 @@ private fun PageEditorScreen(
         if (aiConfigured) {
             HorizontalDivider(color = BorderSubtle)
             var dragTotal by remember { mutableStateOf(0f) }
+            // Accept is enabled only for the FINAL result of the current
+            // generation whose full snapshot still matches the editor
+            // (text, selection start/end, no active composition).
+            val canAcceptSuggestion = suggestionIsFinal &&
+                suggestion.isNotBlank() &&
+                suggestionGeneration == aiGeneration &&
+                suggestionForText == content.text &&
+                suggestionForSelStart == content.selection.start &&
+                suggestionForSelEnd == content.selection.end &&
+                suggestionForComposition == activeCompositionOf(content.composition) &&
+                activeCompositionOf(content.composition) == null
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -837,7 +1103,9 @@ private fun PageEditorScreen(
                 Text(
                     text = when {
                         !aiOn -> "✦ AI is off"
-                        suggestion.isNotBlank() -> "✦ $suggestion  →"
+                        aiStatusHint != null -> aiStatusHint!!
+                        suggestion.isNotBlank() && suggestionIsFinal -> "✦ $suggestion  →"
+                        suggestion.isNotBlank() -> "✦ $suggestion"
                         loadingAi -> "✦ thinking..."
                         lastBeforeAiAccept != null -> "← Swipe left to undo  ·  Tap to suggest"
                         else -> "✦ Tap to suggest"
@@ -851,15 +1119,20 @@ private fun PageEditorScreen(
                         .weight(1f)
                         .clickable {
                             if (suggestion.isNotBlank()) acceptSuggestion()
-                            else scheduleAi(content)
+                            else scheduleAi(content, manual = true)
                         }
                 )
-                if (suggestion.isNotBlank()) {
+                if (suggestion.isNotBlank() || loadingAi) {
                     Button(
                         onClick = { acceptSuggestion() },
+                        enabled = canAcceptSuggestion,
                         colors = ButtonDefaults.buttonColors(containerColor = Accent)
                     ) {
-                        Text("Accept", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text(
+                            text = if (suggestionIsFinal && suggestion.isNotBlank()) "Accept" else "Thinking…",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
                     }
                 }
                 TextButton(
@@ -867,9 +1140,10 @@ private fun PageEditorScreen(
                         aiOn = !aiOn
                         onToggleAi()
                         if (!aiOn) {
-                            aiJob?.cancel()
-                            suggestion = ""
-                            loadingAi = false
+                            invalidateAi()
+                            aiStatusHint = null
+                        } else {
+                            scheduleAi(content, manual = true)
                         }
                     }
                 ) {
@@ -1310,6 +1584,24 @@ private fun SyncAndSettingsScreen(
         SectionCard("GBOARD FLOATING AI + TEXT VAULT + CLIPBOARD") {
             var pillOn by remember { mutableStateOf(prefs.floatingPillEnabled) }
             var clipOn by remember { mutableStateOf(prefs.clipboardSyncEnabled) }
+            var vaultExcludedText by remember {
+                mutableStateOf(prefs.vaultExcludedPackages.sorted().joinToString(", "))
+            }
+            var accessibilityConnected by remember {
+                mutableStateOf(isOmawriteAccessibilityServiceEnabled(context))
+            }
+            // Re-check on resume: returning from Accessibility settings
+            // after enabling/disabling flips the Connected state below.
+            val accessibilityLifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(accessibilityLifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        accessibilityConnected = isOmawriteAccessibilityServiceEnabled(context)
+                    }
+                }
+                accessibilityLifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { accessibilityLifecycleOwner.lifecycle.removeObserver(observer) }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Floating AI & Restore Pill", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.weight(1f))
                 Switch(checked = pillOn, onCheckedChange = { pillOn = it; prefs.floatingPillEnabled = it })
@@ -1318,9 +1610,34 @@ private fun SyncAndSettingsScreen(
                 Text("Clipboard Sync (Text + Images)", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.weight(1f))
                 Switch(checked = clipOn, onCheckedChange = { clipOn = it; prefs.clipboardSyncEnabled = it })
             }
+            OutlinedButton(
+                onClick = {
+                    BackgroundSyncService.pushClipboardNow(context)
+                    Toast.makeText(context, "Clipboard push requested", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Send clipboard to PC now", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            }
+            Text(
+                text = "Android limits background clipboard reads — pushing from here (app in foreground) always works.",
+                color = TextMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+            )
             Text(
                 text = "Keep using Gboard! Enable Omawrite in Accessibility once for:\n• Swipe → / Tap pill to accept AI\n• Swipe ← pill to undo AI / dismiss\n• 1-tap Restore whenever you delete text\n• Drag ⋮ grip to position right above Gboard",
                 color = TextMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+            )
+            Text(
+                text = if (accessibilityConnected) {
+                    "Accessibility service: Connected"
+                } else {
+                    "Accessibility service: Not connected"
+                },
+                color = if (accessibilityConnected) Accent else Amber,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
             )
@@ -1331,19 +1648,31 @@ private fun SyncAndSettingsScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = Accent),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Enable Omawrite AI & Vault (Accessibility)", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-            }
-            if (prefs.isPaired) {
-                OutlinedButton(
-                    onClick = {
-                        BackgroundSyncService.pushClipboardNow(context)
-                        Toast.makeText(context, "Sending phone clipboard to PC...", Toast.LENGTH_SHORT).show()
+                Text(
+                    text = if (accessibilityConnected) {
+                        "Omawrite AI & Vault connected (Accessibility)"
+                    } else {
+                        "Enable Omawrite AI & Vault (Accessibility)"
                     },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Push Phone Clipboard to PC Now", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                }
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
             }
+            OutlinedTextField(
+                value = vaultExcludedText,
+                onValueChange = { value ->
+                    vaultExcludedText = value
+                    prefs.vaultExcludedPackages = value.split(",")
+                        .map { name -> name.trim().lowercase() }
+                        .filter { name -> name.isNotBlank() }
+                        .toSet()
+                },
+                label = { Text("Excluded apps for vault recording (comma-separated package names)", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+                singleLine = true,
+                textStyle = TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                colors = monoFieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
         }
 
         // Section 3: AI Autocomplete Config (also auto-filled on QR pair!)
@@ -1440,18 +1769,36 @@ private fun SyncAndSettingsScreen(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf("auto", "none", "minimal", "low", "medium", "high").forEach { mode ->
+                listOf("auto", "none", "minimal", "low", "medium", "high", "xhigh").forEach { mode ->
                     MonoChip(mode, selected = aiReasoningMode == mode) { aiReasoningMode = mode }
                 }
             }
             Button(
                 onClick = {
+                    // Capture stored values before writing: clearing the
+                    // latency latch + negative cache on Save is only
+                    // correct when model/baseUrl/reasoning/context/enabled
+                    // actually changed (unchanged saves keep the latch).
+                    val prevEnabled = prefs.aiEnabled
+                    val prevBaseUrl = prefs.aiBaseUrl
+                    val prevModel = prefs.aiModel
+                    val prevReasoningMode = prefs.aiReasoningMode
+                    val prevContextTokens = prefs.aiContextTokens
                     prefs.aiEnabled = aiEnabled
                     prefs.aiContextTokens = aiContextTokens
                     prefs.aiReasoningMode = aiReasoningMode
                     prefs.aiBaseUrl = aiBaseUrl
                     prefs.aiApiKey = aiApiKey
                     prefs.aiModel = aiModel
+                    val aiConfigChanged = aiEnabled != prevEnabled ||
+                        aiBaseUrl.trim().trimEnd('/') != prevBaseUrl.trim().trimEnd('/') ||
+                        aiModel.trim() != prevModel.trim() ||
+                        aiReasoningMode.trim().lowercase() != prevReasoningMode.trim().lowercase() ||
+                        aiContextTokens != prevContextTokens
+                    if (aiConfigChanged) {
+                        aiClient.clearLatencyLatch()
+                        aiClient.clearNegativeCache()
+                    }
                     Toast.makeText(context, "AI settings saved", Toast.LENGTH_SHORT).show()
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = Accent),

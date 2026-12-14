@@ -736,6 +736,9 @@ private slots:
         const QColor other = matchBackground(1);
         QVERIFY(current.isValid() && other.isValid() && current != other);
         QMetaObject::invokeMethod(editor, "remove", Q_ARG(int, 0), Q_ARG(int, 10));
+        // Edits debounce the search refresh; run it caret-preserving
+        // (updateSearch(false)) before asserting follow-state.
+        QMetaObject::invokeMethod(window, "updateSearch", Q_ARG(QVariant, false));
         QCOMPARE(window->property("searchMatches").toList().size(), 2);
         QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         QCOMPARE(matchBackground(0), current);
@@ -743,9 +746,13 @@ private slots:
 
         // Nor does it stay behind when another match moves into its offset.
         editor->setProperty("text", QStringLiteral("foo\nab\nfoo"));
+        // Settle the debounced refresh caret-preserving, as the debounce
+        // elapsing would, so moveSearch advances from the followed match.
+        QMetaObject::invokeMethod(window, "updateSearch", Q_ARG(QVariant, false));
         QMetaObject::invokeMethod(window, "moveSearch", Q_ARG(QVariant, 1));
         QCOMPARE(matchBackground(2), current);
         QMetaObject::invokeMethod(editor, "insert", Q_ARG(int, 0), Q_ARG(QString, QStringLiteral("abcdefg")));
+        QMetaObject::invokeMethod(window, "updateSearch", Q_ARG(QVariant, false));
         QCOMPARE(window->property("searchMatches").toList().first().toInt(), 7);
         QCOMPARE(matchBackground(2), other);
 
@@ -1898,10 +1905,16 @@ private slots:
                                     QStringLiteral("* * *")}) {
             QVERIFY2(MarkdownHighlighter::inlineMarkup(rule).isEmpty(), qPrintable(rule));
             const auto formats = highlightedFormats(rule);
+            // Off-caret breaks collapse to the 1pt hidden-marker format
+            // (no caret in this fixture), never bold heading treatment.
+            bool anyHidden = false;
             for (const QTextCharFormat &format : formats) {
                 QVERIFY(format.fontWeight() != QFont::Bold);
-                QVERIFY(format.fontPointSize() != 1.0);
+                QVERIFY(format.fontPointSize() == 1.0 || format.fontPointSize() < 0);
+                if (format.fontPointSize() == 1.0)
+                    anyHidden = true;
             }
+            QVERIFY(anyHidden);
         }
     }
 
@@ -2461,6 +2474,13 @@ private slots:
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
 
+        // A vault without the seeded Welcome page: first-run auto-open must
+        // not replace the blank untitled document this test saves from.
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+
         Backend backend;
         QQmlEngine engine;
         engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
@@ -2470,8 +2490,9 @@ private slots:
         QVERIFY2(window, qPrintable(component.errorString()));
 
         QVERIFY(window->findChild<QObject *>(QStringLiteral("sourceEditor")));
-        QVERIFY(!window->findChild<QObject *>(QStringLiteral("renderedPreview")));
-        QVERIFY(!window->findChild<QObject *>(QStringLiteral("modeToggle")));
+        QObject *previewView = window->findChild<QObject *>(QStringLiteral("previewView"));
+        QVERIFY(previewView);
+        QVERIFY(!previewView->property("visible").toBool());
 
         QObject *saveButton = window->findChild<QObject *>(QStringLiteral("saveButton"));
         QObject *openButton = window->findChild<QObject *>(QStringLiteral("openButton"));
@@ -3824,7 +3845,9 @@ private slots:
         QSignalSpy fallbackDialogSpy(&fallbackDocument, &Backend::saveDialogRequested);
         fallbackDocument.saveAsDialog();
         const QUrl fallbackUrl = fallbackDialogSpy.takeFirst().constFirst().toUrl();
-        QCOMPARE(QFileInfo(fallbackUrl.toLocalFile()).absolutePath(), QDir::homePath());
+        // Missing last-save directory falls back to the vault, not home.
+        QCOMPARE(QFileInfo(fallbackUrl.toLocalFile()).absolutePath(),
+                 QDir(fallbackDocument.vault()->vaultDir()).absolutePath());
     }
 
     void savesTheCharactersItOpened() {
@@ -3978,9 +4001,14 @@ private slots:
         QTest::qWait(1200);
         QCOMPARE(readFile(path), QByteArray("theirs"));
 
+        // A manual save is refused while the external change is unresolved:
+        // the guard reopens the conflict instead of clobbering "theirs".
         backend.save();
-        QCOMPARE(readFile(path), QByteArray("mine"));
+        QCOMPARE(readFile(path), QByteArray("theirs"));
 
+        // Keeping our version (adopting theirs as the baseline) is the
+        // explicit resolution that resumes auto-save.
+        backend.keepExternalVersion();
         editor->setProperty("text", QStringLiteral("mine, auto-saved again"));
         QVERIFY(backend.editorTextChanged());
         QTRY_COMPARE(readFile(path), QByteArray("mine, auto-saved again"));
@@ -5042,7 +5070,7 @@ private slots:
         // Tags take the accent colour; wikilinks are accent + underlined.
         QCOMPARE(formatAt(2, QStringLiteral("#evergreen")).foreground().color(),
                  QColor(QStringLiteral("#428bca")));
-        const QTextCharFormat wikiFormat = formatAt(2, QStringLiteral("[[Welcome]]"));
+        const QTextCharFormat wikiFormat = formatAt(2, QStringLiteral("Welcome"));
         QCOMPARE(wikiFormat.foreground().color(), QColor(QStringLiteral("#428bca")));
         QVERIFY(wikiFormat.fontUnderline());
 
@@ -5227,11 +5255,12 @@ private slots:
         QCOMPARE(AiCompleter::sanitizeSuggestion(QStringLiteral("\n\nhello world"),
                                                   QStringLiteral("Say "), QString()),
                  QStringLiteral("hello world"));
-        // Unclosed <think>: content after the last blank line survives.
+        // Unclosed <think>: everything from the open tag is dropped, same
+        // as the streaming preview holds back (no tail resurrection).
         QCOMPARE(AiCompleter::sanitizeSuggestion(
                      QStringLiteral("<think>working\n\nactual answer"),
                      QStringLiteral("Say "), QString()),
-                 QStringLiteral("actual answer"));
+                 QStringLiteral());
         QCOMPARE(AiCompleter::sanitizeSuggestion(
                      QStringLiteral("<think>only thinking no answer"),
                      QStringLiteral("Say "), QString()),
@@ -5346,6 +5375,67 @@ private slots:
         ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }
 
+    void aiStreamingGhostPreviewHoldsBackThink() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QString seenBody;
+        bool firstChunkSent = false;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &seenBody, &firstChunkSent]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                const QByteArray body = buf->mid(headerEnd + 4);
+                if (body.size() < contentLength)
+                    return;
+                seenBody = QString::fromUtf8(body);
+                sock->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                sock->write(R"(data: {"choices":[{"delta":{"content":"<thi"}}]})" "\n\n");
+                sock->flush();
+                firstChunkSent = true;
+                QTimer::singleShot(400, sock, [sock]() {
+                    sock->write(R"(data: {"choices":[{"delta":{"content":"nk>secret reasoning</think>real answer"}}]})" "\n\n");
+                    sock->flush();
+                });
+                QTimer::singleShot(700, sock, [sock]() {
+                    sock->write("data: [DONE]\n\n");
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                delete buf;
+            });
+        });
+
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->setDebounceMs(15);
+        ai->configure(true, QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+                      QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+
+        ai->onDocumentEdited(QStringLiteral("Say "), 4, false, true);
+        QTRY_VERIFY(firstChunkSent);
+        // Mid-think (unclosed <think> split across chunks): nothing previews.
+        QTest::qWait(200);
+        QCOMPARE(ai->suggestion(), QString());
+        // After the think closes, the answer streams in as the ghost.
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral("real answer"));
+        QVERIFY(seenBody.contains(QStringLiteral("\"stream\":true")));
+        QVERIFY(!seenBody.contains(QStringLiteral("temperature")));
+        QVERIFY(!seenBody.contains(QStringLiteral("max_tokens")));
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
     void aiTriggersInsideOpenWikilink() {
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost, 0));
@@ -5389,6 +5479,111 @@ private slots:
         QTRY_COMPARE(ai->suggestion(), QStringLiteral("xample"));
 
         ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiTransformSelectionReturnsRewrittenText() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QStringList seenBodies;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &seenBodies]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[{"id":"fast-writer-model"}]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                const QByteArray body = buf->mid(headerEnd + 4);
+                if (body.size() < contentLength)
+                    return;
+                seenBodies << QString::fromUtf8(body);
+                const QByteArray payload =
+                    R"({"choices":[{"message":{"role":"assistant","content":"made it clearer and shorter"}}]})";
+                const QByteArray response =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                sock->write(response);
+                sock->flush();
+                sock->disconnectFromHost();
+                delete buf;
+            });
+        });
+
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->configure(true, QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+                      QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+        QSignalSpy finishedSpy(ai, &AiCompleter::transformFinished);
+
+        ai->transformSelection(QStringLiteral("the text that needs fixing"), QStringLiteral("shorten"));
+
+        QTRY_COMPARE(ai->transformBusy(), false);
+        QCOMPARE(ai->transformResult(), QStringLiteral("made it clearer and shorter"));
+        QCOMPARE(finishedSpy.count(), 1);
+        QVERIFY(finishedSpy.first().at(0).toBool());
+        QCOMPARE(seenBodies.size(), 1);
+        QVERIFY(seenBodies.at(0).contains(QStringLiteral("Shorten"), Qt::CaseInsensitive));
+        QVERIFY(seenBodies.at(0).contains(QStringLiteral("the text that needs fixing")));
+        QVERIFY(!seenBodies.at(0).contains(QStringLiteral("temperature")));
+        QVERIFY(!seenBodies.at(0).contains(QStringLiteral("max_tokens")));
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void wikiCompletionPopupInsertsTitle() {
+        Backend backend;
+        const QUrl pageUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                         QStringLiteral("WikiTestPage"));
+        const QString pagePath = pageUrl.toLocalFile();
+        QVERIFY(!pagePath.isEmpty());
+        backend.vault()->refresh();
+        const auto cleanupPage = qScopeGuard([&pagePath]() { QFile::remove(pagePath); });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        QVERIFY(QMetaObject::invokeMethod(editor, "forceActiveFocus"));
+        QTRY_VERIFY(editor->hasActiveFocus());
+
+        for (const char ch : QByteArray("see [[WikiTestPage"))
+            QTest::keyClick(window, ch);
+
+        auto *popup = window->findChild<QQuickItem *>(QStringLiteral("wikiPopup"));
+        QVERIFY(popup);
+        QTRY_VERIFY(popup->property("visible").toBool());
+
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(backend.documentText(), QStringLiteral("see [[WikiTestPage]]"));
     }
 
 private:

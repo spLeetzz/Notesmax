@@ -99,6 +99,9 @@ class SyncEngine(
                 prefs.deviceToken = deviceToken
                 prefs.deviceId = deviceId
                 prefs.desktopHost = host
+                // A new pairing supersedes any manifest cached for the old one.
+                prefs.vaultManifestJson = ""
+                prefs.vaultEtag = ""
 
                 resp.optJSONObject("aiConfig")?.let { ai ->
                     val bUrl = ai.optString("baseUrl").trim()
@@ -131,16 +134,66 @@ class SyncEngine(
             )
 
         val token = prefs.deviceToken
-        val vaultRes = httpRequest("GET", "$activeBase/api/vault", null, token)
-        if (vaultRes.code != 200) {
-            return@withContext SyncReport(
+        val cachedEtag = prefs.vaultEtag.trim()
+        val cachedManifestJson = prefs.vaultManifestJson.takeIf { it.isNotBlank() }
+        // Unparseable (or missing) cached manifest is a miss: do not send
+        // its ETag, or a 304 would leave us diffing against garbage.
+        val usableCachedEtag = if (
+            cachedEtag.isNotBlank() &&
+            cachedManifestJson != null &&
+            runCatching { JSONObject(cachedManifestJson) }.isSuccess
+        ) {
+            cachedEtag
+        } else {
+            ""
+        }
+        val vaultRes = httpRequest(
+            "GET",
+            "$activeBase/api/vault",
+            null,
+            token,
+            extraHeaders = if (usableCachedEtag.isNotBlank()) {
+                mapOf("If-None-Match" to usableCachedEtag)
+            } else {
+                emptyMap()
+            },
+        )
+        val manifestJson: String = when (vaultRes.code) {
+            200 -> vaultRes.body.also { body ->
+                prefs.vaultManifestJson = body
+                prefs.vaultEtag = vaultRes.etag?.trim().orEmpty()
+            }
+            304 -> {
+                if (
+                    cachedManifestJson != null &&
+                    runCatching { JSONObject(cachedManifestJson) }.isSuccess
+                ) {
+                    vaultRes.etag?.trim()?.takeIf { it.isNotBlank() }?.let { prefs.vaultEtag = it }
+                    cachedManifestJson
+                } else {
+                    // 304 without a usable cached manifest is a miss:
+                    // refetch unconditionally (no If-None-Match).
+                    val retry = httpRequest("GET", "$activeBase/api/vault", null, token)
+                    if (retry.code != 200) {
+                        return@withContext SyncReport(
+                            false,
+                            if (retry.code == 401) "Device token revoked — re-pair with desktop." else "Sync failed (HTTP ${retry.code}).",
+                            activeUrl = activeBase,
+                        )
+                    }
+                    prefs.vaultManifestJson = retry.body
+                    prefs.vaultEtag = retry.etag?.trim().orEmpty()
+                    retry.body
+                }
+            }
+            else -> return@withContext SyncReport(
                 false,
                 if (vaultRes.code == 401) "Device token revoked — re-pair with desktop." else "Sync failed (HTTP ${vaultRes.code}).",
                 activeUrl = activeBase,
             )
         }
 
-        val vaultObj = JSONObject(vaultRes.body)
+        val vaultObj = JSONObject(manifestJson)
         val remoteCols = mutableSetOf<String>()
         vaultObj.optJSONArray("collections")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -216,9 +269,39 @@ class SyncEngine(
                 continue
             }
 
-            // Local deletion -> delete on desktop
+            // Local deletion -> delete on desktop, unless desktop edited since base
             if (local != null && local.deleted) {
-                if (remote != null) {
+                if (remote != null && remote.sha256 != local.baseSha256) {
+                    // Delete-vs-edit: this page was deleted on the phone while
+                    // desktop changed it since the last synced base. Deleting
+                    // blindly would destroy the desktop edits, so convert the
+                    // deletion to a user-visible conflict instead: undelete
+                    // locally (deleted=false, dirty=true) with the pre-delete
+                    // text as the phone side and the current desktop content
+                    // as conflictRemoteContent. Resolver semantics then stay
+                    // usable, though murky for a deletion: Keep Phone re-pushes
+                    // the pre-delete text (undoing the phone deletion), Keep
+                    // Desktop pushes the desktop text back (discarding the
+                    // deletion), and Edit Merged writes a merged text. Either
+                    // way the user decides and no edit is lost silently;
+                    // leaving deleted=true would loop forever or hard-delete.
+                    val fetched = fetchRemotePage(activeBase, token, path)
+                    if (fetched != null) {
+                        db.upsertPage(
+                            local.copy(
+                                deleted = false,
+                                dirty = true,
+                                conflictRemoteContent = fetched.content,
+                                conflictRemoteSha256 = fetched.baseSha256,
+                            )
+                        )
+                    }
+                    // Fetch failed (page vanished, or a transient error we
+                    // cannot distinguish from it here): leave deleted+dirty
+                    // untouched so the next sync retries, rather than deleting
+                    // a remote page that may have changed.
+                    conflicts++
+                } else if (remote != null) {
                     val enc = URLEncoder.encode(path, "UTF-8")
                     val delRes = httpRequest("DELETE", "$activeBase/api/page?path=$enc", null, token)
                     if (delRes.code == 200) {
@@ -247,8 +330,34 @@ class SyncEngine(
                 continue
             }
 
-            // Only exists locally (created offline) -> push
+            // Only exists locally (created offline) -> push, unless tombstoned
             if (local != null && remote == null) {
+                if (tombstoneMs > 0L) {
+                    // Desktop deleted this path. The clean case is handled by
+                    // the remote-deleted branch above (remote==null && !dirty
+                    // && tombstone -> hard-delete), so a tombstone reaching
+                    // here means the local page is dirty (edited/created since
+                    // base): pushing would resurrect a desktop-deleted page.
+                    // Do not push. No deleted-remote marker exists in the local
+                    // schema (hasConflict is conflictRemoteContent != null), so
+                    // keep the page dirty with no conflict content and count a
+                    // conflict on this sync; the same guard re-counts (and
+                    // still does not push) on later syncs until the user
+                    // deletes the page locally (next sync hard-deletes it,
+                    // remote being null) or desktop recreates the path (the
+                    // both-present branch then pushes/pulls/conflicts
+                    // normally). Using conflictRemoteContent="" as a marker
+                    // instead would conflate "deleted" with an empty remote
+                    // file, break Keep Desktop (it would push "" and recreate
+                    // an empty page), and strand the page in the resolver even
+                    // after desktop recreates it.
+                    if (local.dirty) {
+                        conflicts++
+                    } else {
+                        db.hardDeletePage(path)
+                    }
+                    continue
+                }
                 val pushResult = pushLocalPage(activeBase, token, local, force = false)
                 when (pushResult) {
                     PushOutcome.PUSHED -> pushed++
@@ -306,19 +415,9 @@ class SyncEngine(
             }
         }
 
-        // Refresh shared AI config if available
-        val aiRes = httpRequest("GET", "$activeBase/api/ai-config", null, token)
-        if (aiRes.code == 200) {
-            val aiObj = JSONObject(aiRes.body).optJSONObject("aiConfig")
-            if (aiObj != null && prefs.aiApiKey.isBlank()) {
-                val bUrl = aiObj.optString("baseUrl").trim()
-                val model = aiObj.optString("model").trim()
-                val key = aiObj.optString("apiKey").trim()
-                if (bUrl.isNotBlank()) prefs.aiBaseUrl = bUrl
-                if (model.isNotBlank()) prefs.aiModel = model
-                if (key.isNotBlank()) prefs.aiApiKey = key
-            }
-        }
+        // AI config arrives once, in the pair response. There is deliberately
+        // no polling endpoint: a paired token must not be able to re-read the
+        // desktop key forever.
 
         prefs.lastSyncMs = System.currentTimeMillis()
         val summary = buildString {
@@ -425,7 +524,7 @@ class SyncEngine(
         return null
     }
 
-    private data class HttpRes(val code: Int, val body: String)
+    private data class HttpRes(val code: Int, val body: String, val etag: String? = null)
 
     private fun httpRequest(
         method: String,
@@ -433,6 +532,7 @@ class SyncEngine(
         jsonBody: String?,
         token: String?,
         timeoutMs: Int = 8000,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): HttpRes {
         return try {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -444,19 +544,29 @@ class SyncEngine(
                 if (!token.isNullOrBlank()) {
                     setRequestProperty("Authorization", "Bearer $token")
                 }
+                for ((name, value) in extraHeaders) {
+                    if (name.isNotBlank() && value.isNotBlank()) {
+                        setRequestProperty(name, value)
+                    }
+                }
                 if (jsonBody != null) {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setFixedLengthStreamingMode(jsonBody.toByteArray(Charsets.UTF_8).size)
                 }
             }
             if (jsonBody != null) {
                 conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
             }
             val code = conn.responseCode
+            val etag = conn.headerFields.entries
+                .firstOrNull { it.key?.equals("ETag", ignoreCase = true) == true }
+                ?.value
+                ?.firstOrNull()
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } } ?: ""
             conn.disconnect()
-            HttpRes(code, text)
+            HttpRes(code, text, etag)
         } catch (e: Exception) {
             HttpRes(0, e.message ?: "Network error")
         }

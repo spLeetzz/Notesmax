@@ -18,9 +18,21 @@ Dialog {
     property real textScale: 1
     property int containerWidth: 1280
     property int containerHeight: 820
+    property string armedRevokeId: ""
 
     function scaled(px) {
         return Math.max(1, Math.round(px * textScale));
+    }
+
+    function disarmRevoke() {
+        armedRevokeId = "";
+        revokeArmTimer.stop();
+    }
+
+    Timer {
+        id: revokeArmTimer
+        interval: 4000
+        onTriggered: root.armedRevokeId = ""
     }
 
     title: qsTr("Phone Sync & Pairing")
@@ -36,6 +48,7 @@ Dialog {
     padding: 0
 
     onAboutToShow: {
+        disarmRevoke();
         if (vault) {
             vault.refreshSyncStatus();
             vault.generatePairQr();
@@ -229,6 +242,7 @@ Dialog {
                         activeLabelColor: root.activeButtonLabelColor
                         labelColor: root.strongTextColor
                         onClicked: {
+                            root.disarmRevoke();
                             if (root.vault)
                                 root.vault.generatePairQr();
                         }
@@ -295,6 +309,7 @@ Dialog {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
+                            root.disarmRevoke();
                             if (root.vault)
                                 root.vault.setShareAiOnPair(!root.vault.shareAiOnPair);
                         }
@@ -329,6 +344,7 @@ Dialog {
                     Rectangle {
                         id: devRow
                         required property var modelData
+                        readonly property bool revokeArmed: root.armedRevokeId === modelData.id
                         Layout.fillWidth: true
                         implicitHeight: root.scaled(34)
                         color: root.darkMode ? "#121212" : "#ffffff"
@@ -351,15 +367,22 @@ Dialog {
                             }
 
                             Label {
-                                text: qsTr("Revoke")
+                                text: devRow.revokeArmed ? qsTr("Click again to revoke") : qsTr("Revoke")
                                 color: root.darkMode ? "#e57373" : "#c62828"
                                 font.family: "IBM Plex Mono"
                                 font.pixelSize: root.scaled(11)
+                                font.bold: devRow.revokeArmed
 
                                 MouseArea {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: {
+                                        if (!devRow.revokeArmed) {
+                                            root.armedRevokeId = devRow.modelData.id;
+                                            revokeArmTimer.restart();
+                                            return;
+                                        }
+                                        root.disarmRevoke();
                                         if (root.vault)
                                             root.vault.revokeDevice(devRow.modelData.id);
                                     }
@@ -383,6 +406,29 @@ Dialog {
             anchors.top: parent.top
             height: 1
             color: root.darkMode ? "#2a2a2a" : "#e2e2e2"
+        }
+
+        SquareDialogButton {
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: 24
+            visible: root.vault && root.vault.pairedDevices.length > 0
+            text: root.armedRevokeId === "__all__"
+                ? qsTr("Click again to revoke all") : qsTr("Revoke all devices")
+            darkMode: root.darkMode
+            textScale: root.textScale
+            activeColor: root.activeButtonColor
+            activeLabelColor: root.activeButtonLabelColor
+            onClicked: {
+                if (root.armedRevokeId !== "__all__") {
+                    root.armedRevokeId = "__all__";
+                    revokeArmTimer.restart();
+                    return;
+                }
+                root.disarmRevoke();
+                if (root.vault)
+                    root.vault.revokeAllDevices();
+            }
         }
 
         SquareDialogButton {

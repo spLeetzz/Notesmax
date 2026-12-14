@@ -35,7 +35,10 @@ class AiCompleter : public QObject {
     Q_PROPERTY(QString suggestion READ suggestion NOTIFY suggestionChanged)
     Q_PROPERTY(int suggestionAnchor READ suggestionAnchor NOTIFY suggestionChanged)
     Q_PROPERTY(bool hasSuggestion READ hasSuggestion NOTIFY suggestionChanged)
+    Q_PROPERTY(bool provisional READ provisional NOTIFY provisionalChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
+    Q_PROPERTY(QString transformResult READ transformResult WRITE setTransformResult NOTIFY transformChanged)
+    Q_PROPERTY(bool transformBusy READ transformBusy NOTIFY transformChanged)
     Q_PROPERTY(QVariantList baseUrlPresets READ baseUrlPresets CONSTANT)
 
 public:
@@ -66,7 +69,11 @@ public:
     QString suggestion() const { return m_suggestion; }
     int suggestionAnchor() const { return m_suggestionAnchor; }
     bool hasSuggestion() const { return !m_suggestion.isEmpty(); }
+    bool provisional() const { return m_provisional; }
     QString lastError() const { return m_lastError; }
+    QString transformResult() const { return m_transformResult; }
+    void setTransformResult(const QString &result);
+    bool transformBusy() const { return m_transformBusy; }
     QVariantList baseUrlPresets() const;
 
     void setDebounceMs(int ms);
@@ -82,10 +89,13 @@ public:
     Q_INVOKABLE void triggerNow(const QString &text, int cursorPosition,
                                 bool hasSelection);
     Q_INVOKABLE void dismiss();
+    Q_INVOKABLE bool isProvisional() const { return m_provisional; }
     Q_INVOKABLE QString takeFullSuggestion();
     Q_INVOKABLE QString takeNextWord();
     Q_INVOKABLE void finishAccept(const QString &text, int cursorPosition,
                                   bool hasSelection, bool hasFocus);
+    Q_INVOKABLE void transformSelection(const QString &selectedText, const QString &preset);
+    Q_INVOKABLE void cancelTransform();
     Q_INVOKABLE QVariantMap splitInlinePreview(const QString &text, const QFont &font,
                                                qreal firstLineMaxWidth) const;
 
@@ -106,18 +116,23 @@ signals:
     void fetchStatusChanged();
     void loadingChanged();
     void suggestionChanged();
+    void provisionalChanged();
     void lastErrorChanged();
     void latencyChanged();
+    void transformChanged();
+    void transformFinished(bool ok);
 
 private:
     void loadSettings();
     void saveSettings();
     void setSuggestion(const QString &text, int anchor);
+    void setProvisional(bool provisional);
     void clearSuggestion();
     void setLoading(bool loading);
     void setLastError(const QString &error);
     void abortCompletionRequest();
     void abortModelsRequest();
+    void abortTransformRequest();
     void sendPendingCompletion(bool allowRetry = true, bool manual = false,
                                bool omitReasoningEffort = false, bool isRetry = false);
     bool canTriggerAt(const QString &text, int cursorPosition, bool hasSelection,
@@ -133,6 +148,7 @@ private:
     QNetworkAccessManager m_network;
     QPointer<QNetworkReply> m_completionReply;
     QPointer<QNetworkReply> m_modelsReply;
+    QPointer<QNetworkReply> m_transformReply;
     QTimer m_debounceTimer;
     QTimer m_modelsRefreshTimer;
 
@@ -157,7 +173,11 @@ private:
     bool m_loading = false;
     QString m_suggestion;
     int m_suggestionAnchor = -1;
+    bool m_provisional = false;
     QString m_lastError;
+    QString m_transformResult;
+    bool m_transformBusy = false;
+    quint64 m_transformGeneration = 0;
 
     // State captured for debounced / in-flight completion requests.
     QString m_pendingText;

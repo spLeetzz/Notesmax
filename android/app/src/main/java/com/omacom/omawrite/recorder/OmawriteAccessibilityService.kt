@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -86,8 +87,37 @@ class OmawriteAccessibilityService : AccessibilityService() {
     private val excludedPackageFragments =
         listOf("bank", "otp", "pass", "password", "vault", "keepass", "bitwarden")
 
+    /**
+     * FINAL AI suggestion text for the current generation. Only this state
+     * is acceptable (tap/swipe); streamed partials live in
+     * [currentAiPreview] and are preview-only.
+     */
     private var currentAiSuggestion: String = ""
+
+    /** Live streamed partial for the current generation (preview only, never acceptable). */
+    private var currentAiPreview: String = ""
+
     private var loadingAi: Boolean = false
+
+    /**
+     * Monotonic AI request generation. Every new request (and every cancel)
+     * increments it; callbacks captured with an older generation — streamed
+     * partials posted to [mainHandler], final results, completion handlers —
+     * token-check against it inside the handler/continuation and drop
+     * themselves when stale. This closes cancel+relaunch-at-same-text races
+     * that a plain text-equality check cannot distinguish.
+     */
+    @Volatile
+    private var aiGeneration: Long = 0L
+
+    /** Generation that produced [currentAiSuggestion]; accept requires it == [aiGeneration]. */
+    private var aiFinalGeneration: Long = -1L
+
+    /** Request-time binding for the pending suggestion: field + full selection snapshot. */
+    private var aiSuggestionFieldId: String = ""
+    private var aiSuggestionSelStart: Int = -1
+    private var aiSuggestionSelEnd: Int = -1
+
     private var lastDeletedSnippet: String = ""
 
     /** Field the pending restore snippet came from; restore is bound to it. */
@@ -95,9 +125,31 @@ class OmawriteAccessibilityService : AccessibilityService() {
     private var lastAcceptedBeforeText: String? = null
     private var lastAcceptedAfterText: String? = null
 
+    /**
+     * Range of the accepted insertion inside [lastAcceptedAfterText], in
+     * after-text coordinates ([lastAcceptedSelStart] is the request-time
+     * caret, [lastAcceptedSelEnd] = caret + inserted length). Undo prefers
+     * an inverse splice of exactly this range. -1 = unknown (whole-field
+     * fallback).
+     */
+    private var lastAcceptedSelStart: Int = -1
+    private var lastAcceptedSelEnd: Int = -1
+
     /** Field the last accepted AI suggestion landed in; undo is bound to it. */
     private var lastAcceptedFieldId: String = ""
     private var lastAcceptedAtMs: Long = 0L
+
+    /** Vault entry id armed for cross-package two-tap confirm (-1 = none). */
+    private var armedDrawerEntryId: Long = -1L
+
+    /**
+     * Prior primary clip captured before a paste-fallback write, awaiting
+     * restore once the target app has consumed the paste. Null text = no
+     * paste restore pending.
+     */
+    private var pendingPasteRestoreClip: ClipData? = null
+    private var pendingPasteRestoreText: String = ""
+    private var lastClipPushAttemptMs: Long = 0L
 
     private var drawerExpanded: Boolean = false
     private var drawerDeletedOnly: Boolean = false
@@ -182,6 +234,8 @@ class OmawriteAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(flushRunnable)
+        // Invalidate any queued partial handlers before cancelling.
+        aiGeneration++
         aiJob?.cancel()
         if (::recorder.isInitialized) recorder.flush(System.currentTimeMillis())
         removeOverlayView()
@@ -220,14 +274,18 @@ class OmawriteAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 val title = event.text?.firstOrNull()?.toString()?.trim().orEmpty()
                 val newTitle = title.take(64)
-                val titleChanged = newTitle.isNotBlank() && newTitle != currentScreenTitle
-                if (titleChanged) currentScreenTitle = newTitle
                 val pkgChanged = pkg != currentAppPkg
                 if (pkgChanged) {
                     currentAppPkg = pkg
+                    // The previous app's screen title is meaningless here and
+                    // must not leak into the new app's field ids (the same
+                    // title string in two apps is not the same screen).
+                    currentScreenTitle = ""
                     drawerExpanded = false
                     setOverlayVisible(false)
                 }
+                val titleChanged = newTitle.isNotBlank() && newTitle != currentScreenTitle
+                if (titleChanged) currentScreenTitle = newTitle
                 if (pkgChanged || titleChanged) {
                     // Field ids embed package + screen title, so a package or
                     // screen-title change is a different field context: a
@@ -236,8 +294,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     currentFieldId = ""
                     clearDeletedBinding()
                     clearUndoBinding()
-                    currentAiSuggestion = ""
-                    aiJob?.cancel()
+                    cancelAiRequest()
                     if (!pkgChanged) refreshPillUi()
                 }
             }
@@ -264,9 +321,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     currentAppPkg = pkg
                     focusedNode = src
                     activeFieldText = ""
-                    currentAiSuggestion = ""
-                    loadingAi = false
-                    aiJob?.cancel()
+                    cancelAiRequest()
                     clearDeletedBinding()
                     clearUndoBinding()
                     setOverlayVisible(false)
@@ -300,6 +355,13 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     if (prefs.floatingPillEnabled) {
                         refreshPillUi()
                         setOverlayVisible(true)
+                        // Unknown selection (null) refuses auto-suggest inside.
+                        scheduleAiSuggestion(
+                            activeFieldText,
+                            knownSelectionRange(src, activeFieldText.length),
+                            newFieldId,
+                            immediate = false,
+                        )
                     }
                 } else {
                     // User tapped outside editable fields
@@ -337,6 +399,14 @@ class OmawriteAccessibilityService : AccessibilityService() {
                             clearDeletedBinding()
                         }
                         scheduleRecorderFlush()
+                        if (prefs.floatingPillEnabled) {
+                            scheduleAiSuggestion(
+                                text,
+                                knownSelectionRange(node, text.length),
+                                fieldId,
+                                immediate = false,
+                            )
+                        }
                     }
                 }
                 }
@@ -399,6 +469,12 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 }
                 scheduleRecorderFlush()
 
+                val now = System.currentTimeMillis()
+                if (now - lastClipPushAttemptMs > 5000) {
+                    lastClipPushAttemptMs = now
+                    BackgroundSyncService.pushClipboardNow(this)
+                }
+
                 // Clear undo record if user moved on and edited text differently
                 if (lastAcceptedAfterText != null && text != lastAcceptedAfterText) {
                     lastAcceptedBeforeText = null
@@ -409,7 +485,12 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 if (prefs.floatingPillEnabled) {
                     mainHandler.removeCallbacks(hideOverlayRunnable)
                     setOverlayVisible(true)
-                    scheduleAiSuggestion(text, immediate = false)
+                    scheduleAiSuggestion(
+                        text,
+                        knownSelectionRange(src, text.length),
+                        fieldId,
+                        immediate = false,
+                    )
                 }
             }
         }
@@ -476,6 +557,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
         overlayRoot?.visibility = if (visible && prefs.floatingPillEnabled) View.VISIBLE else View.GONE
         if (!visible) {
             drawerExpanded = false
+            armedDrawerEntryId = -1L
             vaultDrawer?.visibility = View.GONE
         }
     }
@@ -497,6 +579,32 @@ class OmawriteAccessibilityService : AccessibilityService() {
         lastAcceptedAfterText = null
         lastAcceptedFieldId = ""
         lastAcceptedAtMs = 0L
+        lastAcceptedSelStart = -1
+        lastAcceptedSelEnd = -1
+    }
+
+    /** Drops the pending suggestion binding (final + preview + request-time snapshot). */
+    private fun clearAiSuggestionBinding() {
+        currentAiSuggestion = ""
+        currentAiPreview = ""
+        aiFinalGeneration = -1L
+        aiSuggestionFieldId = ""
+        aiSuggestionSelStart = -1
+        aiSuggestionSelEnd = -1
+    }
+
+    /**
+     * Cancels the in-flight AI request and invalidates its generation, so
+     * partials already queued on [mainHandler] and late completions drop
+     * themselves instead of resurrecting a stale suggestion. Also resets
+     * [loadingAi] immediately — cancelled jobs must never strand it true.
+     */
+    private fun cancelAiRequest() {
+        aiGeneration++
+        aiJob?.cancel()
+        aiJob = null
+        loadingAi = false
+        clearAiSuggestionBinding()
     }
 
     private fun canUndoAiAccept(): Boolean {
@@ -515,22 +623,31 @@ class OmawriteAccessibilityService : AccessibilityService() {
 
         // 2. Main AI / Undo gesture chip (Tap or Swipe → to accept, Swipe ← to undo/dismiss)
         if (prefs.isAiConfigured) {
+            // Acceptable state = FINAL result of the current generation.
+            // A live partial is preview-only (no arrow, tap/swipe-right do
+            // not accept it) until the final value lands.
+            val hasFinalSuggestion =
+                currentAiSuggestion.isNotBlank() && aiFinalGeneration == aiGeneration
             val aiLabel = when {
-                currentAiSuggestion.isNotBlank() -> {
+                hasFinalSuggestion -> {
                     val preview = currentAiSuggestion.take(28) + if (currentAiSuggestion.length > 28) "…" else ""
                     "✦ $preview →"
+                }
+                currentAiPreview.isNotBlank() -> {
+                    val preview = currentAiPreview.take(28) + if (currentAiPreview.length > 28) "…" else ""
+                    "✦ $preview …"
                 }
                 canUndoAiAccept() -> "← Swipe left to undo"
                 loadingAi -> "✦ …"
                 else -> "✦ AI"
             }
             val aiBg = when {
-                currentAiSuggestion.isNotBlank() -> "#183047"
+                hasFinalSuggestion -> "#183047"
                 canUndoAiAccept() -> "#252525"
                 else -> "#1C1C1C"
             }
-            val aiBorder = if (currentAiSuggestion.isNotBlank()) "#428BCA" else "#353535"
-            val aiTextColor = if (currentAiSuggestion.isNotBlank()) "#EAF4FF" else "#A8BACD"
+            val aiBorder = if (hasFinalSuggestion) "#428BCA" else "#353535"
+            val aiTextColor = if (hasFinalSuggestion) "#EAF4FF" else "#A8BACD"
 
             row.addView(
                 makeGestureChip(
@@ -539,22 +656,27 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     borderHex = aiBorder,
                     textHex = aiTextColor,
                     onTap = {
-                        if (currentAiSuggestion.isNotBlank()) {
-                            acceptAiSuggestion()
-                        } else {
-                            scheduleAiSuggestion(activeFieldText, immediate = true)
+                        when {
+                            hasFinalSuggestion -> acceptAiSuggestion()
+                            // Preview-only / still loading: accepting is
+                            // disabled until the final result arrives, and a
+                            // duplicate manual request would only churn.
+                            loadingAi || currentAiPreview.isNotBlank() -> Unit
+                            else -> scheduleAiSuggestionForActiveField(immediate = true, manual = true)
                         }
                     },
                     onSwipeRight = {
-                        if (currentAiSuggestion.isNotBlank()) {
+                        if (hasFinalSuggestion) {
                             acceptAiSuggestion()
                         }
                     },
                     onSwipeLeft = {
                         when {
                             canUndoAiAccept() -> undoLastAiAccept()
-                            currentAiSuggestion.isNotBlank() -> {
-                                currentAiSuggestion = ""
+                            hasFinalSuggestion || currentAiPreview.isNotBlank() || loadingAi -> {
+                                // Dismiss: cancel + invalidate the generation
+                                // so a late partial cannot resurrect it.
+                                cancelAiRequest()
                                 refreshPillUi()
                             }
                             lastDeletedSnippet.isNotBlank() -> restoreLastDeleted()
@@ -576,13 +698,11 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 ) {
                     prefs.aiEnabled = !on
                     if (!prefs.aiEnabled) {
-                        aiJob?.cancel()
-                        currentAiSuggestion = ""
-                        loadingAi = false
+                        cancelAiRequest()
                         refreshPillUi()
                     } else {
                         refreshPillUi()
-                        scheduleAiSuggestion(activeFieldText, immediate = false)
+                        scheduleAiSuggestionForActiveField(immediate = false, manual = true)
                     }
                 }
             )
@@ -613,6 +733,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 textHex = if (drawerExpanded) "#FFFFFF" else "#D0D0D0",
             ) {
                 drawerExpanded = !drawerExpanded
+                if (!drawerExpanded) armedDrawerEntryId = -1L
                 vaultDrawer?.visibility = if (drawerExpanded) View.VISIBLE else View.GONE
                 if (drawerExpanded) rebuildVaultDrawer()
                 refreshPillUi()
@@ -681,12 +802,28 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 setPadding(dp(8), dp(16), dp(8), dp(16))
             })
         } else {
+            val drawerFocusedPkg = focusedPackage()
             for (entry in entries) {
+                // Cross-package inserts need a two-tap confirm: the first
+                // tap arms this card ("Tap again to insert from <pkg>"), only
+                // the second tap actually inserts. Same-package entries
+                // insert on the first tap as before.
+                val armed = entry.id == armedDrawerEntryId &&
+                    entry.appPackage != drawerFocusedPkg
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = GradientDrawable().apply {
                         setColor(Color.parseColor(if (entry.isDeleted) "#231B11" else "#1B1B1B"))
-                        setStroke(1, Color.parseColor(if (entry.isDeleted) "#7A571D" else "#2F2F2F"))
+                        setStroke(
+                            if (armed) dp(2) else dp(1),
+                            Color.parseColor(
+                                when {
+                                    armed -> "#D99B26"
+                                    entry.isDeleted -> "#7A571D"
+                                    else -> "#2F2F2F"
+                                }
+                            )
+                        )
                         cornerRadius = dp(6).toFloat()
                     }
                     setPadding(dp(8), dp(6), dp(8), dp(6))
@@ -696,7 +833,18 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     ).apply { bottomMargin = dp(5) }
                     setOnClickListener {
                         it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        appendIntoFocusedField(entry.text)
+                        val samePackage = entry.appPackage.isNotEmpty() &&
+                            entry.appPackage == focusedPackage()
+                        if (!samePackage && armedDrawerEntryId != entry.id) {
+                            // First tap on a cross-package entry: arm inline.
+                            armedDrawerEntryId = entry.id
+                            rebuildVaultDrawer()
+                            return@setOnClickListener
+                        }
+                        armedDrawerEntryId = -1L
+                        // Vault inserts are not AI accepts: if the insert
+                        // landed, don't leave it bound as an undoable suggestion.
+                        if (appendIntoFocusedField(entry.text)) clearUndoBinding()
                         drawerExpanded = false
                         vaultDrawer?.visibility = View.GONE
                         refreshPillUi()
@@ -708,8 +856,12 @@ class OmawriteAccessibilityService : AccessibilityService() {
                         entry.isCleared -> "CLEARED · "
                         else -> ""
                     }
-                    text = "$kindPrefix${entry.appLabel}"
-                    setTextColor(Color.parseColor(if (entry.isDeleted) "#F5C469" else "#8E9095"))
+                    text = if (armed) {
+                        "⚠ Tap again to insert from ${entry.appPackage}"
+                    } else {
+                        "$kindPrefix${entry.appLabel}"
+                    }
+                    setTextColor(Color.parseColor(if (armed || entry.isDeleted) "#F5C469" else "#8E9095"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                     typeface = Typeface.MONOSPACE
                     maxLines = 1
@@ -731,57 +883,282 @@ class OmawriteAccessibilityService : AccessibilityService() {
         drawer.addView(scroll)
     }
 
-    private fun scheduleAiSuggestion(textSnapshot: String, immediate: Boolean) {
+    /**
+     * Node selection clamped to [0, textLength], or null when the selection
+     * is UNKNOWN: null node, either bound reporting -1 (unset — common in
+     * WebViews/Compose), or a stale/recycled node throwing on read. Unknown
+     * must never be silently treated as end-of-text for AI suggestions:
+     * [scheduleAiSuggestion] refuses to request (and accept refuses to
+     * splice) without a known snapshot range. Reversed ranges are
+     * normalised. The explicit user-initiated restore/vault append path is
+     * the only remaining end-of-text fallback (see [appendIntoFocusedField]).
+     */
+    private fun knownSelectionRange(node: AccessibilityNodeInfo?, textLength: Int): Pair<Int, Int>? {
+        if (node == null) return null
+        val start = runCatching { node.textSelectionStart }.getOrDefault(-1)
+        val end = runCatching { node.textSelectionEnd }.getOrDefault(-1)
+        if (start < 0 || end < 0) return null
+        val clampedStart = start.coerceIn(0, textLength)
+        val clampedEnd = end.coerceIn(0, textLength)
+        return if (clampedStart <= clampedEnd) clampedStart to clampedEnd else clampedEnd to clampedStart
+    }
+
+    /**
+     * Live focused node iff it is still the snapshot field (same non-empty
+     * fieldId) with exactly the snapshot selection; null otherwise. Used by
+     * partial/final arrival checks and by accept. [expectedText], when
+     * given, additionally requires the cached field text to be unchanged.
+     */
+    private fun liveNodeForSnapshot(
+        snapshotFieldId: String,
+        selStart: Int,
+        selEnd: Int,
+        expectedText: String? = null,
+    ): AccessibilityNodeInfo? {
+        // Empty bound ids never match ("" == "" must not pass anywhere).
+        if (snapshotFieldId.isEmpty() || snapshotFieldId != currentFieldId) return null
+        if (expectedText != null && expectedText != activeFieldText) return null
+        val node = findActiveEditableNode() ?: return null
+        val nodePkg = node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: currentAppPkg
+        val liveFieldId = computeFieldId(nodePkg, node)
+        if (liveFieldId.isEmpty() || liveFieldId != snapshotFieldId) return null
+        val liveSel = knownSelectionRange(node, readNodeText(node).length) ?: return null
+        if (liveSel.first != selStart || liveSel.second != selEnd) return null
+        return node
+    }
+
+    /** Package of the currently focused editable node (live), else the last observed package. */
+    private fun focusedPackage(): String {
+        val livePkg = findActiveEditableNode()?.packageName?.toString()
+        return livePkg?.takeIf { it.isNotBlank() } ?: currentAppPkg
+    }
+
+    private fun scheduleAiSuggestionForActiveField(immediate: Boolean, manual: Boolean = false) {
+        val node = findActiveEditableNode() ?: focusedNode
+        val fieldId = if (node != null) {
+            val nodePkg = node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: currentAppPkg
+            computeFieldId(nodePkg, node)
+        } else {
+            currentFieldId
+        }
+        // Null (unknown selection) refuses the request inside.
+        scheduleAiSuggestion(
+            activeFieldText,
+            knownSelectionRange(node, activeFieldText.length),
+            fieldId,
+            immediate = immediate,
+            manual = manual,
+        )
+    }
+
+    private fun scheduleAiSuggestion(
+        fullText: String,
+        selection: Pair<Int, Int>?,
+        fieldId: String,
+        immediate: Boolean = false,
+        manual: Boolean = false,
+    ) {
+        // Every call supersedes the previous request: invalidate its
+        // generation FIRST so queued partials/completions of the old job
+        // drop themselves even when the new request refuses to launch.
         aiJob?.cancel()
-        currentAiSuggestion = ""
-        if (!prefs.isAiConfigured || textSnapshot.count { !it.isWhitespace() } < 3) {
-            loadingAi = false
+        aiJob = null
+        val gen = ++aiGeneration
+        clearAiSuggestionBinding()
+        loadingAi = false
+
+        // Unknown selection refuses auto-suggest outright (never assume
+        // end-of-text), as do non-caret selections, unknown fields, and
+        // the pre-existing too-short/unconfigured guards.
+        val sel = selection
+        if (!prefs.isAiConfigured || sel == null || fieldId.isEmpty() ||
+            fullText.count { !it.isWhitespace() } < 3 || sel.first != sel.second
+        ) {
             refreshPillUi()
             return
         }
-        aiJob = scope.launch {
-            if (!immediate) delay(480L)
-            loadingAi = true
+        // Defensive clamp against the captured text (callers clamp to the
+        // same text via knownSelectionRange; keep the snapshot in-bounds).
+        val capturedSelStart = sel.first.coerceIn(0, fullText.length)
+        val capturedSelEnd = sel.second.coerceIn(0, fullText.length)
+        if (capturedSelStart != capturedSelEnd) {
             refreshPillUi()
-            val suggestion = aiClient.suggest(textSnapshot, "")
-            loadingAi = false
-            if (textSnapshot == activeFieldText && suggestion.isNotBlank()) {
-                currentAiSuggestion = suggestion
+            return
+        }
+        // Request-time snapshot binding: suggestion belongs to this field
+        // at this exact selection over this exact text.
+        aiSuggestionFieldId = fieldId
+        aiSuggestionSelStart = capturedSelStart
+        aiSuggestionSelEnd = capturedSelEnd
+
+        val prefix = fullText.take(capturedSelStart)
+        val suffix = fullText.drop(capturedSelStart)
+        val job = scope.launch {
+            try {
+                if (!immediate) delay(480L)
+                if (gen != aiGeneration) return@launch
+                loadingAi = true
+                refreshPillUi()
+                val suggestion = aiClient.suggest(prefix, suffix, manual = manual, onPartial = { partial ->
+                    // Live streamed preview: suggest() calls back off the
+                    // main thread, so hop to the handler before touching
+                    // pill views. The generation token is re-checked INSIDE
+                    // the posted runnable: a partial queued by a cancelled
+                    // job must drop even if a relaunched job happens to be
+                    // at the identical text/selection.
+                    mainHandler.post {
+                        if (gen != aiGeneration) return@post
+                        if (aiFinalGeneration == gen) return@post
+                        if (partial.isBlank()) return@post
+                        if (liveNodeForSnapshot(
+                                fieldId, capturedSelStart, capturedSelEnd, expectedText = fullText
+                            ) == null
+                        ) {
+                            return@post
+                        }
+                        currentAiPreview = partial
+                        refreshPillUi()
+                    }
+                })
+                if (gen != aiGeneration) return@launch
+                if (liveNodeForSnapshot(
+                        fieldId, capturedSelStart, capturedSelEnd, expectedText = fullText
+                    ) != null
+                ) {
+                    // Final wins for this generation, including "" retracting
+                    // any live partial this request showed.
+                    currentAiSuggestion = suggestion
+                    currentAiPreview = ""
+                    aiFinalGeneration = gen
+                } else {
+                    // Stale for the current field/selection: retract the
+                    // partial this request showed; nothing becomes acceptable.
+                    currentAiSuggestion = ""
+                    currentAiPreview = ""
+                }
+                refreshPillUi()
+            } finally {
+                // Cancelled jobs (delay or suggest) unwind through here:
+                // never strand loadingAi. Token-checked so a superseded
+                // job cannot clear the newer job's loading state.
+                if (gen == aiGeneration) {
+                    loadingAi = false
+                    if (aiFinalGeneration != gen) currentAiPreview = ""
+                }
             }
-            refreshPillUi()
+        }
+        aiJob = job
+        // Belt-and-braces alongside the finally: completion of the CURRENT
+        // generation always resets loadingAi on the main thread.
+        job.invokeOnCompletion {
+            if (gen == aiGeneration) {
+                mainHandler.post {
+                    if (gen == aiGeneration) {
+                        loadingAi = false
+                        refreshPillUi()
+                    }
+                }
+            }
         }
     }
 
     private fun acceptAiSuggestion() {
+        // Preview-only partials are never acceptable.
+        if (aiFinalGeneration != aiGeneration) return
         val chunk = currentAiSuggestion
         if (chunk.isBlank()) return
-        val before = activeFieldText
-        currentAiSuggestion = ""
-        if (appendIntoFocusedField(chunk)) {
+        val snapFieldId = aiSuggestionFieldId
+        val snapStart = aiSuggestionSelStart
+        val snapEnd = aiSuggestionSelEnd
+        // Verify the live focused node is still the snapshot field with
+        // exactly the snapshot selection; splice into THAT range against
+        // the CURRENT node text (never the live selection smeared over a
+        // cached before-text). Any drift drops the suggestion.
+        val node = liveNodeForSnapshot(snapFieldId, snapStart, snapEnd)
+        if (node == null) {
+            cancelAiRequest()
+            refreshPillUi()
+            return
+        }
+        val before = readNodeText(node)
+        if (snapStart < 0 || snapEnd < snapStart || snapEnd > before.length) {
+            cancelAiRequest()
+            refreshPillUi()
+            return
+        }
+        clearAiSuggestionBinding()
+        if (spliceRangeIntoNode(node, chunk, snapStart, snapEnd)) {
             lastAcceptedBeforeText = before
             lastAcceptedAfterText = activeFieldText
-            lastAcceptedFieldId = currentFieldId
+            lastAcceptedFieldId = snapFieldId
             lastAcceptedAtMs = System.currentTimeMillis()
+            lastAcceptedSelStart = snapStart
+            lastAcceptedSelEnd = snapStart + chunk.length
             refreshPillUi()
-            scheduleAiSuggestion(activeFieldText, immediate = false)
+            scheduleAiSuggestionForActiveField(immediate = false)
         }
     }
 
     private fun undoLastAiAccept() {
-        val prev = lastAcceptedBeforeText ?: return
-        // Empty bound ids never match ("" == "" must not pass anywhere).
-        val fieldMatches = lastAcceptedFieldId.isNotEmpty() && currentFieldId == lastAcceptedFieldId
-        clearUndoBinding()
-        currentAiSuggestion = ""
-        aiJob?.cancel()
-        // Undo is bound to the field the suggestion was accepted into:
-        // in any other field it no-ops (record already cleared above)
-        // instead of rewriting unrelated text.
-        if (!fieldMatches) {
+        // Re-check the full acceptability window (field binding + 8s) at
+        // execution time: the pill label that routed this gesture may be
+        // older than the window, and expiry must no-op, never rewrite.
+        if (!canUndoAiAccept()) {
+            clearUndoBinding()
             refreshPillUi()
             return
         }
-        setFocusedFieldText(prev)
+        val prev = lastAcceptedBeforeText ?: return
+        val acceptedAfter = lastAcceptedAfterText
+        val snapStart = lastAcceptedSelStart
+        val snapEnd = lastAcceptedSelEnd
+        // Freshness gate: the focused field must still hold exactly what
+        // the accepted suggestion produced. Re-read the node (not just the
+        // cached activeFieldText) so edits since the accept block undo.
+        val node = findActiveEditableNode()
+        val nodeText = node?.let { readNodeText(it) }
+        val fresh = acceptedAfter != null && nodeText == acceptedAfter
+        clearUndoBinding()
+        cancelAiRequest()
+        // Undo is bound to the field the suggestion was accepted into:
+        // in any other field, or after the user edited since, it no-ops
+        // (record already cleared above) instead of rewriting unrelated text.
+        if (!fresh || node == null || nodeText == null) {
+            refreshPillUi()
+            return
+        }
+        // Freshness implies acceptedAfter was non-null; bind it for the
+        // inverse-range arithmetic below.
+        val afterText = acceptedAfter ?: run {
+            refreshPillUi()
+            return
+        }
+        // Prefer the inverse-range splice: replace exactly the inserted
+        // range in the still-current after-text with what it replaced.
+        // Caret accepts replaced an empty range, so the inverse text is
+        // before[snapStart .. snapStart+replacedLen]; validate the splice
+        // reproduces `prev` exactly before applying, else fall back to the
+        // whole-field set (still gated by the freshness check above).
+        val replacedLen = (snapEnd - snapStart) - (afterText.length - prev.length)
+        val inverseText = if (
+            snapStart >= 0 && snapEnd >= snapStart && replacedLen >= 0 &&
+            snapStart + replacedLen <= prev.length &&
+            snapEnd <= nodeText.length &&
+            nodeText.replaceRange(snapStart, snapEnd, prev.substring(snapStart, snapStart + replacedLen)) == prev
+        ) {
+            prev.substring(snapStart, snapStart + replacedLen)
+        } else {
+            null
+        }
+        val undone = if (inverseText != null) {
+            spliceRangeIntoNode(node, inverseText, snapStart, snapEnd) ||
+                setFocusedFieldText(prev)
+        } else {
+            setFocusedFieldText(prev)
+        }
+        if (!undone) {
+            // Both splice paths failed (node refused writes): leave field as-is.
+        }
         refreshPillUi()
     }
 
@@ -798,24 +1175,117 @@ class OmawriteAccessibilityService : AccessibilityService() {
             refreshPillUi()
             return
         }
-        appendIntoFocusedField(snippet)
+        // Restores are not AI accepts: if the restore landed, don't leave
+        // it bound as an undoable AI suggestion.
+        if (appendIntoFocusedField(snippet)) clearUndoBinding()
         refreshPillUi()
     }
 
+    /**
+     * User-initiated insert (restore / vault) at the live selection. Falls
+     * back to end-of-text only when the selection is unknown — restore and
+     * vault inserts are explicit user taps, unlike auto-suggest accepts,
+     * which require a known snapshot range (see [acceptAiSuggestion]).
+     * AI accepts must use [spliceRangeIntoNode] with their snapshot range.
+     */
     private fun appendIntoFocusedField(addition: String): Boolean {
         val node = findActiveEditableNode() ?: return false
         val current = readNodeText(node)
-        val combined = current + addition
-        if (setNodeText(node, combined)) {
+        val (selStart, selEnd) =
+            knownSelectionRange(node, current.length) ?: (current.length to current.length)
+        val ok = spliceRangeIntoNode(node, addition, selStart, selEnd)
+        if (ok) lastAcceptedAfterText = activeFieldText
+        return ok
+    }
+
+    /**
+     * Splices [addition] into [node] replacing exactly [selStart, selEnd]
+     * of the node's CURRENT text. Tries ACTION_SET_TEXT with the spliced
+     * full text first; falls back to selection-assert + ACTION_PASTE for
+     * custom WebViews that refuse SET_TEXT. The paste fallback preserves
+     * the user's prior primary clip and restores it after the paste.
+     */
+    private fun spliceRangeIntoNode(
+        node: AccessibilityNodeInfo,
+        addition: String,
+        selStart: Int,
+        selEnd: Int,
+    ): Boolean {
+        val current = readNodeText(node)
+        if (selStart < 0 || selEnd < selStart || selEnd > current.length) return false
+        val combined = current.replaceRange(selStart, selEnd, addition)
+        val cursorAfter = selStart + addition.length
+        if (setNodeText(node, combined, cursorAfter)) {
             activeFieldText = combined
             return true
         }
-        // Fallback for custom WebViews: copy addition & perform ACTION_PASTE
+        // Fallback for custom WebViews: copy addition & perform ACTION_PASTE.
+        // Paste replaces the current selection, so re-asserting the target
+        // range first keeps the result the same splice (not an append).
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Omawrite", addition))
+        // Capture the user's clip BEFORE overwriting it. If a previous
+        // paste restore is still pending and the primary clip is still our
+        // own temp clip, the clip to restore is that pending prior clip,
+        // not our temp text. Best-effort: background clipboard reads may
+        // return null where the platform restricts them.
+        val priorClip = if (
+            pendingPasteRestoreClip != null && primaryClipText(cm) == pendingPasteRestoreText
+        ) {
+            pendingPasteRestoreClip
+        } else {
+            runCatching { cm.primaryClip }.getOrNull()
+        }
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, selStart)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, selEnd)
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        writeSelfClip(cm, ClipData.newPlainText("Omawrite", addition))
+        pendingPasteRestoreClip = priorClip
+        pendingPasteRestoreText = addition
         val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        if (pasted) activeFieldText = combined
+        if (pasted) {
+            activeFieldText = combined
+        }
+        // Restore the user's prior clip once the target app has had a
+        // moment to consume the paste; on failure restore immediately.
+        // The restore re-checks that our temp clip is still primary, so a
+        // fresh user copy in the window is never clobbered.
+        val restore = Runnable {
+            val clipNow = runCatching { cm.primaryClip }.getOrNull()
+            val stillOurs = runCatching {
+                clipNow?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+            }.getOrNull() == addition
+            if (stillOurs) {
+                priorClip?.let { writeSelfClip(cm, it) }
+            }
+            if (pendingPasteRestoreText == addition) {
+                pendingPasteRestoreClip = null
+                pendingPasteRestoreText = ""
+            }
+        }
+        if (pasted) {
+            mainHandler.postDelayed(restore, PASTE_RESTORE_DELAY_MS)
+        } else {
+            mainHandler.post(restore)
+        }
         return pasted
+    }
+
+    /** Plain-text content of the primary clip, or null (unreadable / non-text). */
+    private fun primaryClipText(cm: ClipboardManager): String? = runCatching {
+        cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+    }.getOrNull()
+
+    /**
+     * Writes a clip this service inflicted on itself (paste temp or prior-clip
+     * restore) and stamps [lastSelfClipboardWriteMs] FIRST, so the clipboard
+     * listener in BackgroundSyncService (wired by the lead — see the
+     * companion contract) can suppress the echo push of our own writes.
+     */
+    private fun writeSelfClip(cm: ClipboardManager, clip: ClipData) {
+        lastSelfClipboardWriteMs = System.currentTimeMillis()
+        cm.setPrimaryClip(clip)
     }
 
     private fun setFocusedFieldText(newText: String): Boolean {
@@ -827,15 +1297,20 @@ class OmawriteAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun setNodeText(node: AccessibilityNodeInfo, fullText: String): Boolean {
+    private fun setNodeText(
+        node: AccessibilityNodeInfo,
+        fullText: String,
+        selectionStart: Int = fullText.length,
+    ): Boolean {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, fullText)
         }
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok) {
+            val clamped = selectionStart.coerceIn(0, fullText.length)
             val sel = Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, fullText.length)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, fullText.length)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, clamped)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, clamped)
             }
             node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
         }
@@ -987,24 +1462,87 @@ class OmawriteAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Stable field identity v2:
-     * `package|windowId|viewIdResourceName|className|screenTitle`.
-     * Deliberately no screen bounds: keyboard resize/scroll moves a box
-     * without changing the field, so bounds split one field into many.
+     * Stable field identity (v3):
+     * `package|windowId|viewIdResourceName|className|screenTitle|disambiguator`.
      * Screen title separates the same compose box in different
      * chats/screens of the same app and window. A null node (event-text
      * fallback) yields "" — an unknown field the recorder treats
      * fail-closed (no diffing against the previous field's text).
+     *
+     * WebView/Compose fields commonly report a null viewIdResourceName and
+     * would all collapse to `pkg|window||class|title`. For those, the
+     * trailing disambiguator prefers stable node extras — hint text, then
+     * content description (per-field placeholders/labels that survive
+     * typing, keyboard resize and scroll) — and only as a last resort a
+     * coarsely quantized bounds bucket (200px cells over the screen-space
+     * center/size), which separates distinct stacked fields while
+     * tolerating small shifts. Fields WITH a viewId keep the empty
+     * disambiguator (bounds there would only split one field into many as
+     * the keyboard resizes). Every accessor is runCatching-guarded: a
+     * stale/recycled node throws on read and must degrade, not crash.
      */
     private fun computeFieldId(pkg: String, node: AccessibilityNodeInfo?): String {
         if (node == null) return ""
+        val viewId = runCatching { node.viewIdResourceName }.getOrNull().orEmpty()
+        val disambiguator = if (viewId.isNotEmpty()) {
+            ""
+        } else {
+            val hint = runCatching { node.hintText?.toString()?.trim() }
+                .getOrNull().orEmpty().take(48).replace("|", "/")
+            val desc = runCatching { node.contentDescription?.toString()?.trim() }
+                .getOrNull().orEmpty().take(48).replace("|", "/")
+            when {
+                hint.isNotEmpty() || desc.isNotEmpty() -> "x:$hint|$desc"
+                else -> {
+                    val rect = Rect()
+                    val hasBounds = runCatching { node.getBoundsInScreen(rect) }.getOrDefault(false)
+                    if (hasBounds && (rect.right > rect.left || rect.bottom > rect.top)) {
+                        val bucket = 200
+                        val centerX = ((rect.left + rect.right) / 2) / bucket
+                        val centerY = ((rect.top + rect.bottom) / 2) / bucket
+                        val widthBucket = (rect.right - rect.left) / bucket
+                        val heightBucket = (rect.bottom - rect.top) / bucket
+                        "b:$centerX,$centerY,$widthBucket,$heightBucket"
+                    } else {
+                        ""
+                    }
+                }
+            }
+        }
         return listOf(
             pkg,
-            node.windowId.toString(),
-            node.viewIdResourceName.orEmpty(),
-            node.className?.toString().orEmpty(),
+            runCatching { node.windowId }.getOrDefault(-1).toString(),
+            viewId,
+            runCatching { node.className?.toString() }.getOrNull().orEmpty(),
             currentScreenTitle,
+            disambiguator,
         ).joinToString("|")
+    }
+
+    companion object {
+        /**
+         * Wall-clock ms of the last clipboard write inflicted by this
+         * service itself (paste-fallback temp clip and prior-clip restore
+         * in [spliceRangeIntoNode]).
+         *
+         * SUPPRESSION CONTRACT for the lead / clipboard-sync owner: the
+         * primary-clip listener lives in BackgroundSyncService (not this
+         * file), so echo suppression is wired there by checking this
+         * timestamp: ignore a clip-push (and treat the pending push as
+         * already handled) while
+         * `now - lastSelfClipboardWriteMs < SELF_CLIPBOARD_SUPPRESSION_WINDOW_MS`.
+         * The stamp is refreshed on the restore write too, so the window
+         * covers temp-write -> paste -> restore. Without the wire-up, the
+         * temp/restored clip would be pushed to the PC as a user copy.
+         */
+        @Volatile
+        var lastSelfClipboardWriteMs: Long = 0L
+
+        /** Lead: suppression window companion to [lastSelfClipboardWriteMs]. */
+        const val SELF_CLIPBOARD_SUPPRESSION_WINDOW_MS: Long = 3_000L
+
+        /** Delay before restoring the user's prior clip after a paste. */
+        private const val PASTE_RESTORE_DELAY_MS: Long = 400L
     }
 
     private fun resolveAppLabel(pkg: String): String = runCatching {

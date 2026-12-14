@@ -23,7 +23,7 @@ Dialog {
     property bool draftMouseFlickAccept: true
     property int draftContextTokens: 400
     property string draftReasoningMode: "auto"
-    readonly property var reasoningModes: ["auto", "none", "minimal", "low", "medium", "high"]
+    readonly property var reasoningModes: ["auto", "none", "minimal", "low", "medium", "high", "xhigh"]
     property string draftBaseUrl: ""
     property string draftApiKey: ""
     property string draftModel: ""
@@ -65,7 +65,7 @@ Dialog {
     title: qsTr("AI Autocomplete")
     modal: true
     focus: true
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: Popup.CloseOnEscape
     implicitWidth: Math.round(640 * textScale)
     implicitHeight: Math.round(720 * textScale)
     width: Math.max(0, Math.min(implicitWidth, containerWidth - 32))
@@ -204,20 +204,25 @@ Dialog {
         }
     }
 
-    contentItem: ColumnLayout {
+    contentItem: Flickable {
         objectName: "aiDialogContent"
-        LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
-        LayoutMirroring.childrenInherit: true
         clip: true
-        spacing: 0
+        contentWidth: width
+        contentHeight: bodyCol.height + 30
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
         ColumnLayout {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            Layout.leftMargin: 24
-            Layout.rightMargin: 24
-            Layout.topMargin: 16
-            Layout.bottomMargin: 14
+            id: bodyCol
+            width: parent.width - 48
+            x: 24
+            y: 16
+            // No height binding to the Flickable: the dialog's own height
+            // derives from contentHeight, so parent.height here loops.
+            // The column takes its implicit height and the Flickable
+            // scrolls when that exceeds the dialog.
+            LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
+            LayoutMirroring.childrenInherit: true
             spacing: 12
 
             // Provider presets
@@ -691,8 +696,12 @@ Dialog {
 
                 Label {
                     Layout.fillWidth: true
-                    visible: ai && ai.activeReasoningEffort.length > 0
-                    text: qsTr("Effective effort: %1").arg(ai ? ai.activeReasoningEffort : "")
+                    visible: !!ai
+                    text: qsTr("Effective effort: %1").arg(root.draftReasoningMode === "auto"
+                                                           ? (ai && ai.activeReasoningEffort.length > 0
+                                                              ? ai.activeReasoningEffort
+                                                              : qsTr("provider default"))
+                                                           : root.draftReasoningMode)
                     color: root.mutedColor
                     font.family: "IBM Plex Mono"
                     font.pixelSize: root.scaledSize(10)
@@ -711,7 +720,7 @@ Dialog {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Tab / Right / Mouse →: accept  ·  Mouse ←: undo / dismiss  ·  Ctrl+Right: next word")
+                text: qsTr("Tab / Right (at line end) / Mouse →: accept  ·  Mouse ←: undo / dismiss  ·  Ctrl+Right: next word")
                 color: root.mutedColor
                 opacity: 0.8
                 wrapMode: Text.Wrap

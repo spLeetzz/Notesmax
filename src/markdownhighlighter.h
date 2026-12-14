@@ -48,6 +48,7 @@ public:
     // Inline code spans, backticks included.
     static QList<Span> codeSpans(const QString &text);
     static int openingFenceLength(const QString &text);
+    bool isCaretBlock() const;
     static bool isThematicBreak(const QString &text);
     static bool closesFence(const QString &text, int openingLength,
                             QChar marker = QLatin1Char('`'));
@@ -58,6 +59,13 @@ public:
     // as one. Folding keeps one UTF-16 unit per unit, so offsets and lengths
     // are the text's own.
     static QList<int> findMatches(const QString &text, const QString &query);
+
+    // The document's matches for query, minus any that touch a character
+    // currently hidden as an off-caret marker: paint skips those, so
+    // counting them would navigate to text that is not shown. Unlike the
+    // static matcher this reads the painted formats, so a match on the
+    // caret block, whose markers are shown, still counts.
+    QList<int> visibleSearchMatches(const QString &query) const;
 
 protected:
     void highlightBlock(const QString &text) override;
@@ -77,6 +85,7 @@ private:
     void rehighlightAll();
     void highlightMarkers(const QString &text);
     void highlightInline(const QString &text);
+    void highlightTable(const QString &text);
     void highlightSearch(const QString &text);
 
     bool m_darkMode = true;
@@ -90,10 +99,15 @@ private:
     QTextCharFormat m_heading1Format;
     QTextCharFormat m_heading2Format;
     QTextCharFormat m_heading3Format;
+    QTextCharFormat m_heading4Format;
+    QTextCharFormat m_heading5Format;
+    QTextCharFormat m_heading6Format;
     QTextCharFormat m_boldFormat;
     QTextCharFormat m_italicFormat;
     QTextCharFormat m_codeFormat;
     QTextCharFormat m_fenceFormat;
+    QTextCharFormat m_fadedFenceFormat;
+    QTextCharFormat m_tableHeaderFormat;
     QTextCharFormat m_quoteFormat;
     QTextCharFormat m_linkFormat;
     QTextCharFormat m_tagFormat;

@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 import QtQuick.Window
+import Qt.labs.settings
 import "EditorMutations.js" as EditorMutations
 
 ApplicationWindow {
@@ -31,6 +32,17 @@ ApplicationWindow {
     readonly property int editorFontPixelSize: scaledSize(20)
     readonly property int footerHeight: scaledSize(32)
     property bool sidebarOpen: false
+    property bool previewOpen: false
+    // Alias for previewOpen, for readers that ask for the mode by name.
+    readonly property bool previewMode: previewOpen
+    onPreviewOpenChanged: {
+        // Focus follows visibility once the swap settles; the source
+        // editor keeps its caret and selection untouched while hidden.
+        if (previewOpen)
+            Qt.callLater(function() { previewView.forceActiveFocus(); });
+        else
+            Qt.callLater(function() { editor.forceActiveFocus(); });
+    }
     readonly property int sidebarWidth: sidebarOpen
         ? Math.min(scaledSize(250), Math.round(width * 0.35))
         : 0
@@ -83,6 +95,7 @@ ApplicationWindow {
     }
 
     function requestOpen(url) {
+        saveTabCaret();
         if (!backend.modified) {
             backend.open(url);
             return;
@@ -113,16 +126,41 @@ ApplicationWindow {
     function activateTabAt(index) {
         if (index < 0 || index >= backend.openTabs.length || index === backend.activeTabIndex)
             return;
-        if (backend.modified)
+        // Filed documents auto-save through Backend's switch guard; only
+        // unsaved untitled work needs the modal first.
+        if (backend.modified && backend.fileUrl.toString().length === 0)
             requestOpen(backend.openTabs[index].url);
-        else
+        else {
+            saveTabCaret();
             backend.activateTab(index);
+        }
+    }
+
+    property var tabCaretMap: ({})
+    property var tabScrollMap: ({})
+
+    function saveTabCaret() {
+        var key = backend.fileUrl.toString();
+        if (key.length === 0)
+            return;
+        tabCaretMap[key] = editor.cursorPosition;
+        tabScrollMap[key] = editorFlick.contentY;
     }
 
     function closeTabAt(index) {
         if (index < 0 || index >= backend.openTabs.length)
             return;
-        if (index === backend.activeTabIndex && backend.modified) {
+        // A closed tab keeps no caret or scroll to restore on a later open;
+        // pruned here so the pending-discard path in completePendingAction,
+        // which closes through Backend directly, is covered too.
+        var closingTab = backend.openTabs[index];
+        var closingKey = closingTab && closingTab.url ? closingTab.url.toString() : "";
+        if (closingKey.length > 0) {
+            delete tabCaretMap[closingKey];
+            delete tabScrollMap[closingKey];
+        }
+        if (index === backend.activeTabIndex && backend.modified
+                && backend.fileUrl.toString().length === 0) {
             var nextUrl = "";
             if (index + 1 < backend.openTabs.length)
                 nextUrl = backend.openTabs[index + 1].url;
@@ -133,9 +171,27 @@ ApplicationWindow {
             pendingAction = "closeTab";
             unsavedChangesDialog.open();
         } else {
+            saveTabCaret();
+            // Saving above just re-filed the active tab's caret; a tab that
+            // is closing keeps neither entry.
+            if (closingKey.length > 0) {
+                delete tabCaretMap[closingKey];
+                delete tabScrollMap[closingKey];
+            }
             backend.closeTab(index);
         }
     }
+
+    // Sidebar visibility rides the same QSettings file as the window
+    // geometry Backend restores (the window/* keys); an absent key leaves
+    // the sidebar closed, as it was before this was persisted.
+    Settings {
+        id: appSettings
+        category: "window"
+        property bool sidebarOpen: false
+    }
+
+    onSidebarOpenChanged: appSettings.sidebarOpen = sidebarOpen
 
     FontMetrics {
         id: writerFontMetrics
@@ -152,6 +208,42 @@ ApplicationWindow {
         win.visibility = win.visibility === Window.FullScreen
             ? Window.Windowed
             : Window.FullScreen;
+    }
+
+    function togglePreview() {
+        previewOpen = !previewOpen;
+    }
+
+    // External links leave the app; a relative .md link names a vault page.
+    function openPreviewLink(link) {
+        var destination = link.toString();
+        if (destination.length === 0 || destination.charAt(0) === "#")
+            return;
+        if (/^(https?|mailto):/i.test(destination)) {
+            Qt.openUrlExternally(destination);
+            return;
+        }
+        if (destination.startsWith("file://")) {
+            win.requestOpen(destination);
+            return;
+        }
+        if (/^[a-z][a-z0-9+.-]*:/i.test(destination)) {
+            Qt.openUrlExternally(destination);
+            return;
+        }
+        var clean = destination.split("#")[0].split("?")[0];
+        try { clean = decodeURIComponent(clean); } catch (e) {}
+        // Relative links resolve through the vault resolver below, same as
+        // editor wikilinks (collection-aware, hash-indexed in C++).
+        var rel = "";
+        if (backend.activeTabIndex >= 0 && backend.activeTabIndex < backend.openTabs.length)
+            rel = backend.openTabs[backend.activeTabIndex].path || "";
+        var resolved = backend.vault ? backend.vault.resolveWikilink(clean, rel) : "";
+        if (resolved) {
+            win.requestOpen("file://" + encodeURI(backend.vault.vaultDir + "/" + resolved));
+            return;
+        }
+        backend.setStatus(qsTr("Page not found: %1").arg(clean.split("/").pop()));
     }
 
     // Only the search field and the next and previous controls select a
@@ -293,7 +385,20 @@ ApplicationWindow {
             if (win.sidebarOpen) {
                 backend.vault.refresh();
                 backend.vault.refreshSyncStatus();
+                vaultSidebar.focusFilter();
             }
+        }
+    }
+
+    // Quick switcher: Ctrl+O is the OS file picker, so this opens the
+    // collections sidebar with its filter already focused.
+    Shortcut {
+        sequence: "Ctrl+Shift+O"
+        context: Qt.WindowShortcut
+        onActivated: {
+            win.sidebarOpen = true;
+            backend.vault.refresh();
+            vaultSidebar.focusFilter();
         }
     }
 
@@ -321,6 +426,17 @@ ApplicationWindow {
         }
     }
 
+    Repeater {
+        model: 9
+
+        Shortcut {
+            required property int index
+            sequence: "Ctrl+" + (index + 1)
+            context: Qt.WindowShortcut
+            onActivated: win.activateTabAt(index)
+        }
+    }
+
     Shortcut {
         sequence: "Ctrl+W"
         context: Qt.WindowShortcut
@@ -330,19 +446,28 @@ ApplicationWindow {
     Shortcut {
         sequence: "Alt+Left"
         context: Qt.WindowShortcut
-        onActivated: backend.goBack()
+        onActivated: {
+            win.saveTabCaret();
+            backend.goBack();
+        }
     }
 
     Shortcut {
         sequence: "Alt+Right"
         context: Qt.WindowShortcut
-        onActivated: backend.goForward()
+        onActivated: {
+            win.saveTabCaret();
+            backend.goForward();
+        }
     }
 
     Shortcut {
         sequence: "Ctrl+Alt+Z"
         context: Qt.WindowShortcut
-        onActivated: editor.undoLastAiAccept()
+        onActivated: {
+            if (!editor.undoLastAiAccept())
+                editor.undo();
+        }
     }
 
     Shortcut {
@@ -380,6 +505,12 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+P"
         onActivated: backend.printDocument()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+P"
+        context: Qt.WindowShortcut
+        onActivated: win.togglePreview()
     }
 
     Shortcut {
@@ -443,11 +574,15 @@ ApplicationWindow {
                 win.completePendingAction();
         }
 
-        // Inserting the file leaves the caret at its end; start at the top.
+        // Inserting the file leaves the caret at its end; restore this
+        // file's saved caret/scroll from when it was last open, else top.
         function onFileOpened() {
             backend.ai.dismiss();
-            editor.cursorPosition = 0;
-            editorFlick.scrollTo(0);
+            var key = backend.fileUrl.toString();
+            var savedCaret = win.tabCaretMap[key];
+            var savedScroll = win.tabScrollMap[key];
+            editor.cursorPosition = savedCaret !== undefined ? savedCaret : 0;
+            editorFlick.scrollTo(savedScroll !== undefined ? savedScroll : 0);
             if (win.searchOpen) {
                 win.searchMatchIndex = -1;
                 win.updateSearch(false);
@@ -540,6 +675,8 @@ ApplicationWindow {
 
         onKeepRequested: backend.keepExternalVersion()
         onReloadRequested: backend.reloadFromDisk()
+        onMergeRequested: backend.applyExternalMerged()
+        onCopyRequested: backend.saveExternalCopy()
     }
 
     ShortcutsDialog {
@@ -607,14 +744,14 @@ ApplicationWindow {
             objectName: "themeBackdrop"
             anchors.fill: parent
             clip: true
-            visible: backend.themeWallpaper
+            visible: backend.themeWallpaper && backend.themeSwirlBuck
             z: 0
 
             Image {
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.max(parent.width * 1.38, parent.height * 2.357)
                 height: Math.max(parent.height, width / 2.357)
-                x: -Math.min(width - parent.width, width * 0.22)
+                x: -Math.min(width - parent.width, width * 0.45)
                 source: "assets/swirl-buck.jpg"
                 fillMode: Image.PreserveAspectCrop
                 smooth: true
@@ -651,13 +788,7 @@ ApplicationWindow {
             accentColor: backend.themeAccent
             textScale: win.textScale
             onOpenPageRequested: function(pageUrl) {
-                if (backend.modified) {
-                    win.pendingOpenUrl = pageUrl;
-                    unsavedChangesDialog.open();
-                } else {
-                    backend.open(pageUrl);
-                    editor.forceActiveFocus();
-                }
+                win.requestOpen(pageUrl);
             }
             activeDocumentText: editor.text
             onHeadingJumpRequested: function(position) {
@@ -703,7 +834,10 @@ ApplicationWindow {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: backend.goBack()
+                        onClicked: {
+                            win.saveTabCaret();
+                            backend.goBack();
+                        }
                     }
                 }
 
@@ -717,7 +851,10 @@ ApplicationWindow {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: backend.goForward()
+                        onClicked: {
+                            win.saveTabCaret();
+                            backend.goForward();
+                        }
                     }
                 }
 
@@ -760,7 +897,8 @@ ApplicationWindow {
                                     Label {
                                         id: tabTitle
                                         Layout.maximumWidth: win.scaledSize(180)
-                                        text: tabDelegate.modelData.title
+                                        text: (tabDelegate.isActive && backend.modified ? "● " : "")
+                                              + tabDelegate.modelData.title
                                         elide: Text.ElideRight
                                         color: win.textColor
                                         font.family: "IBM Plex Mono"
@@ -819,7 +957,8 @@ ApplicationWindow {
             anchors.bottomMargin: win.footerHeight
             clip: true
             contentWidth: width
-            contentHeight: Math.max(height, editor.y + editor.implicitHeight + 220)
+            contentHeight: Math.max(height, editor.y
+                + (win.previewOpen ? previewView.implicitHeight : editor.implicitHeight) + 220)
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar {
                 policy: ScrollBar.AsNeeded
@@ -1035,6 +1174,7 @@ ApplicationWindow {
             TextEdit {
                 id: editor
                 objectName: "sourceEditor"
+                visible: !win.previewOpen
                 x: Math.round((editorFlick.width - width) / 2)
                 // The resting position counts from the window's top edge, so
                 // take back the top inset the Flickable already adds.
@@ -1066,8 +1206,14 @@ ApplicationWindow {
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
                 onCursorPositionChanged: {
                     backend.setCaretPosition(cursorPosition);
-                    backend.ai.onCursorMoved(rawText(), cursorPosition,
-                                             selectionStart !== selectionEnd);
+                    if (backend.ai.hasSuggestion || backend.ai.loading)
+                        backend.ai.onCursorMoved(rawText(), cursorPosition,
+                                                 selectionStart !== selectionEnd);
+                    updateWikiPopup();
+                }
+                onActiveFocusChanged: {
+                    if (!activeFocus)
+                        hideWikiPopup();
                 }
                 onSelectedTextChanged: {
                     if (selectedText.length > 0)
@@ -1492,18 +1638,45 @@ ApplicationWindow {
                     var noMod = !(event.modifiers
                         & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier));
 
-                    if (noMod && event.key === Qt.Key_Tab && backend.ai.hasSuggestion) {
+                    if (wikiPopup.popupVisible) {
+                        if (event.key === Qt.Key_Down) {
+                            wikiPopup.popupIndex = Math.min(wikiPopup.popupItems.length - 1,
+                                                             wikiPopup.popupIndex + 1);
+                            event.accepted = true;
+                            return;
+                        }
+                        if (event.key === Qt.Key_Up) {
+                            wikiPopup.popupIndex = Math.max(0, wikiPopup.popupIndex - 1);
+                            event.accepted = true;
+                            return;
+                        }
+                        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                             || event.key === Qt.Key_Tab) && acceptWikiPopup(wikiPopup.popupIndex)) {
+                            event.accepted = true;
+                            return;
+                        }
+                        if (event.key === Qt.Key_Escape) {
+                            hideWikiPopup();
+                            event.accepted = true;
+                            return;
+                        }
+                    }
+
+                    if (noMod && event.key === Qt.Key_Tab && backend.ai.hasSuggestion
+                            && !wikiPopup.popupVisible) {
                         if (acceptAiFull()) {
                             event.accepted = true;
                             return;
                         }
                     } else if (noMod && event.key === Qt.Key_Right
-                               && backend.ai.hasSuggestion && aiGhostLayer.atLineEnd) {
+                               && backend.ai.hasSuggestion && aiGhostLayer.atLineEnd
+                               && !wikiPopup.popupVisible) {
                         if (acceptAiFull()) {
                             event.accepted = true;
                             return;
                         }
-                    } else if (pureCtrl && event.key === Qt.Key_Right && backend.ai.hasSuggestion) {
+                    } else if (pureCtrl && event.key === Qt.Key_Right && backend.ai.hasSuggestion
+                               && !wikiPopup.popupVisible) {
                         if (acceptAiNextWord()) {
                             event.accepted = true;
                             return;
@@ -1570,13 +1743,14 @@ ApplicationWindow {
                     if (win.searchUpdating)
                         return;
                     var contentChanged = backend.editorTextChanged();
-                    if (contentChanged && !win.searchReplacing) {
+                    if (contentChanged && !win.searchReplacing && backend.ai.active) {
                         backend.ai.onDocumentEdited(rawText(), cursorPosition,
                                                     selectionStart !== selectionEnd,
                                                     activeFocus);
                     }
                     if (win.searchOpen && contentChanged && !win.searchReplacing)
-                        win.updateSearch(false);
+                        searchDelay.restart();
+                    updateWikiPopup();
                 }
 
                 Item {
@@ -1588,6 +1762,7 @@ ApplicationWindow {
                         && editor.activeFocus
                         && editor.selectionStart === editor.selectionEnd
                         && editor.cursorPosition === backend.ai.suggestionAnchor
+                        && !wikiPopup.popupVisible
                     readonly property string currentDoc: activeGhost ? editor.text : ""
                     readonly property int lineEndIdx: activeGhost
                         ? currentDoc.indexOf("\n", editor.cursorPosition)
@@ -1711,7 +1886,8 @@ ApplicationWindow {
                             }
 
                             Text {
-                                text: aiGhostLayer.atLineEnd ? qsTr("Tab / →") : qsTr("Tab / Ctrl+→")
+                                text: backend.ai.provisional ? qsTr("Streaming…")
+                                    : (aiGhostLayer.atLineEnd ? qsTr("Tab / →") : qsTr("Tab / Ctrl+→"))
                                 color: backend.themeAccent
                                 opacity: 0.85
                                 font.family: "IBM Plex Mono"
@@ -1739,7 +1915,7 @@ ApplicationWindow {
                     anchors.left: parent.left
                     anchors.top: parent.top
                     text: "# " + qsTr("Start writing")
-                    visible: editor.length === 0 && !editor.activeFocus
+                    visible: editor.length === 0
                     color: win.mutedColor
                     font.family: editor.font.family
                     font.pixelSize: editor.font.pixelSize
@@ -1841,9 +2017,9 @@ ApplicationWindow {
                     if (hit.kind === "task") {
                         var caret = cursorPosition;
                         var cur = getText(hit.checkPos, hit.checkPos + 1);
-                        replace(hit.checkPos, hit.checkPos + 1,
-                                (cur === "x" || cur === "X") ? " " : "x");
-                        cursorPosition = Math.min(caret, length);
+                        EditorMutations.replaceRange(editor, hit.checkPos, hit.checkPos + 1,
+                                                     (cur === "x" || cur === "X") ? " " : "x",
+                                                     caret - hit.checkPos, caret - hit.checkPos);
                         return true;
                     }
                     if (hit.kind === "wiki") {
@@ -1853,9 +2029,66 @@ ApplicationWindow {
                     if (hit.kind === "tag") {
                         win.sidebarOpen = true;
                         vaultSidebar.applyTagFilter(hit.target);
+                        vaultSidebar.focusFilter();
                         return true;
                     }
                     return false;
+                }
+
+                function updateWikiPopup() {
+                    if (!activeFocus || !backend.vault) {
+                        hideWikiPopup();
+                        return;
+                    }
+                    var pos = cursorPosition;
+                    var winStart = Math.max(0, pos - 300);
+                    var before = getText(winStart, pos);
+                    var nl = before.lastIndexOf("\n");
+                    var lineBefore = nl >= 0 ? before.substring(nl + 1) : before;
+                    var open = lineBefore.lastIndexOf("[[");
+                    if (open < 0) {
+                        hideWikiPopup();
+                        return;
+                    }
+                    var query = lineBefore.substring(open + 2);
+                    if (query.indexOf("]]") >= 0 || query.indexOf("[") >= 0 || query.indexOf("]") >= 0) {
+                        hideWikiPopup();
+                        return;
+                    }
+                    var items = [];
+                    var q = query.trim().toLocaleLowerCase();
+                    var cols = backend.vault.collections || [];
+                    for (var i = 0; i < cols.length && items.length < 8; ++i) {
+                        var pages = cols[i].pages || [];
+                        for (var j = 0; j < pages.length && items.length < 8; ++j) {
+                            if (q.length === 0
+                                    || (pages[j].title || "").toLocaleLowerCase().indexOf(q) >= 0)
+                                items.push({title: pages[j].title, fileUrl: pages[j].fileUrl});
+                        }
+                    }
+                    if (items.length === 0) {
+                        hideWikiPopup();
+                        return;
+                    }
+                    wikiPopup.popupStart = pos - query.length - 2;
+                    wikiPopup.popupItems = items;
+                    wikiPopup.popupIndex = 0;
+                    wikiPopup.popupVisible = true;
+                }
+
+                function hideWikiPopup() {
+                    wikiPopup.popupVisible = false;
+                    wikiPopup.popupItems = [];
+                    wikiPopup.popupIndex = 0;
+                }
+
+                function acceptWikiPopup(idx) {
+                    if (!wikiPopup.popupVisible || idx < 0 || idx >= wikiPopup.popupItems.length)
+                        return false;
+                    var inserted = "[[" + wikiPopup.popupItems[idx].title + "]]";
+                    EditorMutations.replaceRange(editor, wikiPopup.popupStart, cursorPosition, inserted);
+                    hideWikiPopup();
+                    return true;
                 }
 
                 MouseArea {
@@ -1914,11 +2147,381 @@ ApplicationWindow {
                     width: Math.min(implicitWidth, win.width - 32)
                 }
 
+                Rectangle {
+                    id: quickAskPalette
+                    objectName: "quickAskPalette"
+                    property string capturedText: ""
+                    property int capturedStart: -1
+                    property int capturedEnd: -1
+                    property string dispatchedKey: ""
+                    property string paletteError: ""
+                    property string dismissedKey: ""
+                    readonly property bool selectionActive: editor.selectionStart !== editor.selectionEnd
+                    readonly property string selectionKey: selectionActive
+                        ? (editor.selectedText + "@" + editor.selectionStart + ":" + editor.selectionEnd) : ""
+                    readonly property var anchorRect: selectionActive
+                        ? editor.positionToRectangle(editor.selectionStart) : editor.cursorRectangle
+                    visible: selectionActive && selectionKey !== dismissedKey
+                             && (editor.activeFocus || quickAskCustom.activeFocus)
+                    x: Math.max(0, Math.min(anchorRect.x, editor.width - width - 8))
+                    y: Math.max(0, anchorRect.y - height - 8)
+                    z: 3
+                    width: Math.min(editor.width - 16, quickAskColumn.implicitWidth + 24)
+                    implicitHeight: quickAskColumn.implicitHeight + 16
+                    color: win.panelColor
+                    border.color: win.darkMode ? "#383838" : "#c8c8c8"
+                    border.width: 1
+                    radius: 6
+
+                    onSelectionKeyChanged: {
+                        if (backend.ai.transformBusy) {
+                            // Selection moved mid-flight: cancel rather than
+                            // let the result land on the new selection, and
+                            // recapture so the next dispatch targets THIS
+                            // selection, not the cancelled one.
+                            backend.ai.cancelTransform();
+                            paletteError = "";
+                            if (selectionActive) {
+                                capturedText = editor.selectedText;
+                                capturedStart = editor.selectionStart;
+                                capturedEnd = editor.selectionEnd;
+                                dispatchedKey = "";
+                                backend.ai.transformResult = "";
+                            }
+                            return;
+                        }
+                        if (selectionActive) {
+                            capturedText = editor.selectedText;
+                            capturedStart = editor.selectionStart;
+                            capturedEnd = editor.selectionEnd;
+                            dispatchedKey = "";
+                            paletteError = "";
+                            backend.ai.transformResult = "";
+                        }
+                    }
+
+                    Connections {
+                        target: backend.ai
+                        function onTransformFinished(ok) {
+                            if (!ok)
+                                quickAskPalette.paletteError = backend.ai.lastError;
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: quickAskColumn
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Repeater {
+                                model: [qsTr("Rewrite"), qsTr("Shorten"), qsTr("Expand"), qsTr("Fix")]
+
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    required property int index
+                                    implicitWidth: qaPresetLabel.implicitWidth + 16
+                                    implicitHeight: win.scaledSize(22)
+                                    radius: 4
+                                    color: qaPresetMouse.containsMouse
+                                        ? Qt.rgba(backend.themeAccent.r, backend.themeAccent.g, backend.themeAccent.b, 0.22)
+                                        : "transparent"
+                                    border.color: win.darkMode ? "#383838" : "#c8c8c8"
+                                    border.width: 1
+
+                                    Label {
+                                        id: qaPresetLabel
+                                        anchors.centerIn: parent
+                                        text: modelData
+                                        color: win.textColor
+                                        font.family: "IBM Plex Mono"
+                                        font.pixelSize: win.scaledSize(10)
+                                    }
+
+                                    MouseArea {
+                                        id: qaPresetMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        enabled: !backend.ai.transformBusy
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            var presets = ["rewrite", "shorten", "expand", "fix"];
+                                            quickAskPalette.dispatchedKey = quickAskPalette.selectionKey;
+                                            quickAskPalette.paletteError = "";
+                                            backend.ai.transformSelection(quickAskPalette.capturedText,
+                                                                          presets[index]);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Label {
+                                text: qsTr("Ask:")
+                                color: win.mutedColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: win.scaledSize(10)
+                            }
+
+                            TextInput {
+                                id: quickAskCustom
+                                objectName: "quickAskCustom"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: win.scaledSize(120)
+                                color: win.textColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: win.scaledSize(11)
+                                clip: true
+                                enabled: !backend.ai.transformBusy
+                                Keys.onReturnPressed: {
+                                    if (text.trim().length === 0)
+                                        return;
+                                    quickAskPalette.dispatchedKey = quickAskPalette.selectionKey;
+                                    quickAskPalette.paletteError = "";
+                                    backend.ai.transformSelection(quickAskPalette.capturedText,
+                                                                  "custom:" + text.trim());
+                                }
+                                Keys.onEscapePressed: {
+                                    if (backend.ai.transformBusy)
+                                        backend.ai.cancelTransform();
+                                    quickAskPalette.dismissedKey = quickAskPalette.selectionKey;
+                                    editor.forceActiveFocus();
+                                }
+                            }
+
+                            Label {
+                                text: "\u00d7"
+                                color: win.mutedColor
+                                font.pixelSize: win.scaledSize(14)
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (backend.ai.transformBusy)
+                                            backend.ai.cancelTransform();
+                                        quickAskPalette.dismissedKey = quickAskPalette.selectionKey;
+                                        editor.forceActiveFocus();
+                                    }
+                                }
+                            }
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            visible: backend.ai.transformBusy
+                            text: qsTr("Thinking…")
+                            color: win.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: win.scaledSize(10)
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            visible: !backend.ai.transformBusy && backend.ai.transformResult.length > 0
+                            text: backend.ai.transformResult
+                            color: win.textColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: win.scaledSize(11)
+                            wrapMode: Text.Wrap
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            visible: !backend.ai.transformBusy && backend.ai.transformResult.length === 0
+                                     && quickAskPalette.paletteError.length > 0
+                            text: quickAskPalette.paletteError
+                            color: win.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: win.scaledSize(10)
+                            wrapMode: Text.Wrap
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            visible: !backend.ai.transformBusy && backend.ai.transformResult.length > 0
+
+                            Repeater {
+                                model: [qsTr("Replace"), qsTr("Insert"), qsTr("Copy")]
+
+                                delegate: Label {
+                                    required property var modelData
+                                    required property int index
+                                    text: modelData
+                                    color: backend.themeAccent
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: win.scaledSize(11)
+                                    font.bold: true
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            var result = backend.ai.transformResult;
+                                            var p = quickAskPalette;
+                                            if (index === 2) {
+                                                backend.copyTextToClipboard(result);
+                                                return;
+                                            }
+                                            if (editor.getText(p.capturedStart, p.capturedEnd) !== p.capturedText) {
+                                                backend.setStatus(qsTr("Selection changed — result not applied."));
+                                                return;
+                                            }
+                                            if (index === 0)
+                                                EditorMutations.replaceRange(editor, p.capturedStart, p.capturedEnd, result);
+                                            else
+                                                EditorMutations.replaceRange(editor, p.capturedEnd, p.capturedEnd, result);
+                                            editor.forceActiveFocus();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    id: wikiPopupFrame
+                    visible: wikiPopup.popupVisible && wikiPopup.popupItems.length > 0 && editor.activeFocus
+                    x: Math.max(0, Math.min(editor.cursorRectangle.x, editor.width - width))
+                    y: editor.cursorRectangle.y + editor.cursorRectangle.height + 4
+                    width: Math.min(editor.width - 16, win.scaledSize(280))
+                    height: Math.min(wikiPopup.contentHeight, win.scaledSize(224))
+                    z: 4
+                    color: win.panelColor
+                    border.color: win.darkMode ? "#383838" : "#c8c8c8"
+                    border.width: 1
+                    radius: 6
+                    clip: true
+
+                ListView {
+                    id: wikiPopup
+                    objectName: "wikiPopup"
+                    property bool popupVisible: false
+                    property var popupItems: []
+                    property int popupIndex: 0
+                    property int popupStart: -1
+                    anchors.fill: parent
+                    clip: true
+                    model: popupItems
+                    currentIndex: popupIndex
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        width: ListView.view.width
+                        implicitHeight: win.scaledSize(28)
+                        color: ListView.isCurrentItem
+                            ? Qt.rgba(backend.themeAccent.r, backend.themeAccent.g, backend.themeAccent.b, 0.22)
+                            : "transparent"
+
+                        Label {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            verticalAlignment: Text.AlignVCenter
+                            text: modelData.title
+                            elide: Text.ElideRight
+                            color: win.textColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: win.scaledSize(11)
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: editor.acceptWikiPopup(index)
+                        }
+                    }
+
+                    }
+                }
+
                 Component.onCompleted: {
                     backend.attachDocument(textDocument);
                     forceActiveFocus();
                     if (backend.fileUrl.toString().length === 0 && backend.activeTabIndex >= 0)
                         backend.activateTab(backend.activeTabIndex);
+                }
+            }
+
+            // Rendered sibling of the source editor: same geometry inside
+            // the same Flickable, fed live from the editor's text and
+            // rendering Qt's markdown subset in place of the raw source.
+            TextEdit {
+                id: previewView
+                objectName: "previewView"
+                visible: win.previewOpen
+                readOnly: true
+                x: editor.x
+                y: editor.y
+                width: editor.width
+                height: Math.max(editorFlick.height - y - 96, implicitHeight + 20)
+                text: editor.text
+                textFormat: TextEdit.MarkdownText
+                wrapMode: TextEdit.Wrap
+                selectByMouse: true
+                activeFocusOnPress: true
+                color: win.textColor
+                selectedTextColor: win.selectionTextColor
+                selectionColor: win.selectionFill
+                font.family: backend.editorFont
+                font.pixelSize: win.editorFontPixelSize
+                font.weight: Font.Normal
+                renderType: Screen.devicePixelRatio % 1 === 0 ? TextEdit.NativeRendering : TextEdit.QtRendering
+                onLinkActivated: function(link) { win.openPreviewLink(link); }
+            }
+        }
+
+        Rectangle {
+            id: autoSaveBanner
+            objectName: "autoSaveBanner"
+            visible: backend.autoSaveSuspended === true
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: win.sidebarWidth + 12
+            anchors.rightMargin: 12
+            anchors.bottomMargin: win.footerHeight + win.scaledSize(4)
+            height: autoSaveBannerRow.implicitHeight + win.scaledSize(16)
+            color: win.panelColor
+            border.color: win.darkMode ? "#383838" : "#c8c8c8"
+            border.width: 1
+            radius: 4
+
+            RowLayout {
+                id: autoSaveBannerRow
+                anchors.fill: parent
+                anchors.margins: win.scaledSize(8)
+                spacing: 8
+
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Auto-save paused — file changed outside Notesmax")
+                    color: win.textColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(11)
+                    wrapMode: Text.Wrap
+                }
+
+                Label {
+                    objectName: "autoSaveReviewButton"
+                    text: qsTr("Review")
+                    color: backend.themeAccent
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(11)
+                    font.bold: true
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: externalChangeDialog.open()
+                    }
                 }
             }
         }
@@ -1946,6 +2549,7 @@ ApplicationWindow {
                     if (win.sidebarOpen) {
                         backend.vault.refresh();
                         backend.vault.refreshSyncStatus();
+                        vaultSidebar.focusFilter();
                     }
                 }
             }
@@ -2051,7 +2655,7 @@ ApplicationWindow {
                 Label {
                     id: aiQuickLabel
                     anchors.centerIn: parent
-                    text: backend.ai.enabled ? qsTr("AI On") : qsTr("AI Off")
+                    text: backend.ai.active ? qsTr("AI On") : qsTr("AI Off")
                     color: backend.ai.active ? backend.themeAccent : win.mutedColor
                     font.family: "IBM Plex Mono"
                     font.pixelSize: win.scaledSize(9)
@@ -2072,12 +2676,51 @@ ApplicationWindow {
                 }
             }
 
+            Rectangle {
+                id: previewToggle
+                objectName: "previewToggle"
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: previewLabel.implicitWidth + 12
+                implicitHeight: win.scaledSize(18)
+                color: win.previewOpen
+                    ? Qt.rgba(backend.themeAccent.r, backend.themeAccent.g, backend.themeAccent.b, 0.22)
+                    : "transparent"
+                border.color: win.previewOpen
+                    ? backend.themeAccent
+                    : (win.darkMode ? "#383838" : "#c8c8c8")
+                border.width: 1
+                radius: 3
+
+                Label {
+                    id: previewLabel
+                    anchors.centerIn: parent
+                    text: qsTr("Preview")
+                    color: win.previewOpen ? backend.themeAccent : win.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(9)
+                    font.bold: win.previewOpen
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: win.togglePreview()
+                }
+            }
+
             Label {
                 visible: backend.ai.autoLatencyLimited
                 text: qsTr("AI paused — slow model")
                 color: backend.themeAccent
                 font.family: "IBM Plex Mono"
                 font.pixelSize: win.scaledSize(10)
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: backend.ai.triggerNow(editor.rawText(), editor.cursorPosition,
+                                                     editor.selectionStart !== editor.selectionEnd)
+                }
             }
 
             FooterIconButton {
@@ -2353,6 +2996,23 @@ ApplicationWindow {
         width = geometry.width;
         height = geometry.height;
         if (geometry.maximized) showMaximized();
+        sidebarOpen = appSettings.sidebarOpen;
+        // First run in a brand-new vault: land on the seeded Welcome page
+        // instead of a blank untitled buffer.
+        if (backend.openTabs.length === 0 && backend.vault) {
+            var cols = backend.vault.collections || [];
+            var welcomeFound = false;
+            for (var c = 0; c < cols.length && !welcomeFound; ++c) {
+                var pages = cols[c].pages || [];
+                for (var p = 0; p < pages.length; ++p) {
+                    if (pages[p].path === "Inbox/Welcome.md") {
+                        win.requestOpen("file://" + encodeURI(backend.vault.vaultDir + "/Inbox/Welcome.md"));
+                        welcomeFound = true;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     Component.onDestruction: {

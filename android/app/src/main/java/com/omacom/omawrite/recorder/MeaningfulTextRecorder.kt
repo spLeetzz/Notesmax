@@ -13,10 +13,11 @@ package com.omacom.omawrite.recorder
  *   text as a CLEARED entry — never as a deletion, and never offered for
  *   restore into the focused field.
  *
- * Fields are identified by a caller-supplied `fieldId` (identity v2:
- * package + windowId + viewIdResourceName + className + screenTitle, built
- * by the accessibility service — deliberately no screen bounds, so a
- * keyboard resize or scroll that moves the box does not split one field).
+ * Fields are identified by a caller-supplied `fieldId` (built by the
+ * accessibility service from package + windowId + viewIdResourceName +
+ * className + screenTitle, with a stable-extras/bounds disambiguator only
+ * where viewIdResourceName is null — real bounds would split one field
+ * into many as the keyboard resizes).
  * A different non-empty fieldId flushes the previous field and resets field
  * state, on top of the existing app/screen-title switches, so text from
  * different fields in the same app/screen no longer diffs against each
@@ -180,11 +181,35 @@ class MeaningfulTextRecorder(
         if (unknownField) {
             // Fail closed: unknown field — never diff against the previous
             // field's text and never extract a deletion span across it.
-            // Flush whatever came before under its own context/identity,
-            // drop the baseline, and keep this text as its own burst to be
-            // emitted as a snapshot on the next flush/tick. lastEmittedText
-            // is preserved across the reset so a repeated identical unknown
-            // text does not duplicate the snapshot just flushed.
+            val alreadyUnknownBurst = currentFieldId.isEmpty() &&
+                appPackage == newAppPackage &&
+                screenTitle == newScreenTitle &&
+                lastActivityMs > 0L &&
+                nowMs - lastActivityMs <= sessionGapMs &&
+                (pendingText != null || lastText.isNotEmpty())
+            if (alreadyUnknownBurst) {
+                // Continuation of the same unknown-field burst: coalesce
+                // exactly like a known field (buffer as pendingText; the
+                // service's flushRunnable / tick emits it after the burst
+                // pause) instead of flushing a snapshot per keystroke.
+                // Still no diffing and no deletion extraction.
+                if (currentText == lastText) {
+                    lastActivityMs = nowMs
+                    return
+                }
+                pendingText = currentText.takeIf { it.trim().isNotEmpty() }
+                pendingSinceMs = nowMs
+                lastText = currentText
+                noteObservedText(currentText)
+                lastActivityMs = nowMs
+                return
+            }
+            // Transition INTO the unknown field (from a known field or a
+            // different context): flush what came before under its own
+            // context/identity, drop the baseline, and keep this text as
+            // its own burst. lastEmittedText is preserved across the reset
+            // so a repeated identical unknown text does not duplicate the
+            // snapshot just flushed.
             flush(nowMs)
             val emitted = lastEmittedText
             appPackage = newAppPackage
@@ -227,10 +252,15 @@ class MeaningfulTextRecorder(
         when {
             prev.length > currentText.length -> {
                 val lost = extractRemovedSpan(prev, currentText)
-                if (currentText.isBlank() && prev.trim().isNotEmpty()) {
-                    // Entire field cleared (or message sent): keep the whole
-                    // text as CLEARED, not DELETED — it is not restorable
-                    // deletion text.
+                if (currentText.isBlank() && prev.trim().isNotEmpty() && deletedBuffer.isEmpty()) {
+                    // Entire field cleared in ONE step (buffer empty: no
+                    // backspace burst in flight) — or message sent: keep the
+                    // whole text as CLEARED, not DELETED. When the buffer is
+                    // non-empty the empty landing is the last step of a
+                    // gradual backspace-to-empty burst, so it falls through
+                    // to the deletion branch below and lands as DELETED (whole
+                    // word restored), not as a CLEARED fragment of the last
+                    // character(s).
                     flushDeleted(nowMs)
                     emitCleared(prev.trim(), nowMs)
                     pendingText = null
@@ -271,7 +301,14 @@ class MeaningfulTextRecorder(
         lastActivityMs = nowMs
     }
 
-    /** Called when the user commits text from a keyboard (kept for tests/IME use). */
+    /**
+     * Called when the user commits text from a keyboard (kept for tests/IME use).
+     * Field-blind by signature: any deletion it buffers is emitted bound to
+     * [currentFieldId] at emit time — "" while the field is unknown, so it
+     * can never arm a restore for the wrong field. The accessibility
+     * service does not call this API (it reports observed text with an
+     * explicit fieldId via [onFieldTextObserved]).
+     */
     @Synchronized
     fun onKeyboardCommitted(fullFieldText: String, nowMs: Long) {
         if (appPackage.isEmpty()) return
@@ -295,7 +332,12 @@ class MeaningfulTextRecorder(
         lastActivityMs = nowMs
     }
 
-    /** Called when a keyboard reports a deletion chunk (kept for tests/IME use). */
+    /**
+     * Called when a keyboard reports a deletion chunk (kept for tests/IME use).
+     * Field-blind by signature, with the same emit-time [currentFieldId]
+     * binding as [onKeyboardCommitted]; gradual deletion to empty through
+     * this API buffers (never CLEARED), matching backspace semantics.
+     */
     @Synchronized
     fun onKeyboardDeleted(deletedChunk: String, remainingText: String, nowMs: Long) {
         if (appPackage.isEmpty() || deletedChunk.isEmpty()) return

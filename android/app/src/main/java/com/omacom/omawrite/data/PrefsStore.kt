@@ -36,6 +36,16 @@ class PrefsStore(context: Context) {
         get() = prefs.getLong("last_sync_ms", 0L)
         set(value) = prefs.edit().putLong("last_sync_ms", value).apply()
 
+    /** Raw body of the last 200 GET /api/vault response, verbatim. */
+    var vaultManifestJson: String
+        get() = prefs.getString("vault_manifest_json", "") ?: ""
+        set(value) = prefs.edit().putString("vault_manifest_json", value).apply()
+
+    /** ETag returned with that vault response; sent back as If-None-Match. */
+    var vaultEtag: String
+        get() = prefs.getString("vault_etag", "") ?: ""
+        set(value) = prefs.edit().putString("vault_etag", value.trim()).apply()
+
     var aiEnabled: Boolean
         get() = prefs.getBoolean("ai_enabled", true)
         set(value) = prefs.edit().putBoolean("ai_enabled", value).apply()
@@ -64,13 +74,13 @@ class PrefsStore(context: Context) {
         get() {
             val raw = (prefs.getString("ai_reasoning_mode", "auto") ?: "auto").trim().lowercase()
             return when (raw) {
-                "none", "minimal", "low", "medium", "high" -> raw
+                "none", "minimal", "low", "medium", "high", "xhigh" -> raw
                 else -> "auto"
             }
         }
         set(value) {
             val normalized = when (value.trim().lowercase()) {
-                "none", "minimal", "low", "medium", "high" -> value.trim().lowercase()
+                "none", "minimal", "low", "medium", "high", "xhigh" -> value.trim().lowercase()
                 else -> "auto"
             }
             prefs.edit().putString("ai_reasoning_mode", normalized).apply()
@@ -148,6 +158,8 @@ class PrefsStore(context: Context) {
             .remove("device_id")
             .remove("desktop_host")
             .remove("last_sync_ms")
+            .remove("vault_manifest_json")
+            .remove("vault_etag")
             .apply()
     }
 }

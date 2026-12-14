@@ -14,6 +14,7 @@
 #include <QSet>
 #include <QSettings>
 #include <QUrl>
+#include <memory>
 
 namespace {
 
@@ -60,8 +61,51 @@ QString buildUserPrompt(const QString &prefix, const QString &suffix, int contex
         ? suffix.left(maxSuffixChars)
         : suffix;
 
+    // Document/section context from the clipped prefix: first H1 and the
+    // last heading before the cursor. Lines inside ``` fences are ignored.
+    QString documentTitle;
+    QString lastHeading;
+    bool inFence = false;
+    const QStringList lines = prefix.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QStringLiteral("```"))) {
+            inFence = !inFence;
+            continue;
+        }
+        if (inFence)
+            continue;
+        int hashCount = 0;
+        while (hashCount < trimmed.size() && trimmed.at(hashCount) == QLatin1Char('#'))
+            ++hashCount;
+        if (hashCount < 1 || hashCount > 6)
+            continue;
+        if (hashCount < trimmed.size() && !trimmed.at(hashCount).isSpace())
+            continue;
+        QString headingText = trimmed.mid(hashCount).trimmed();
+        // Strip an optional ATX closing hash run preceded by whitespace.
+        while (headingText.endsWith(QLatin1Char('#'))) {
+            int prefixEnd = headingText.size() - 1;
+            while (prefixEnd >= 0 && headingText.at(prefixEnd) == QLatin1Char('#'))
+                --prefixEnd;
+            if (prefixEnd < 0 || !headingText.at(prefixEnd).isSpace())
+                break;
+            headingText = headingText.left(prefixEnd).trimmed();
+        }
+        if (headingText.isEmpty())
+            continue;
+        if (hashCount == 1 && documentTitle.isEmpty())
+            documentTitle = headingText;
+        lastHeading = headingText;
+    }
+
     QString prompt;
-    prompt.reserve(clippedPrefix.size() + clippedSuffix.size() + 32);
+    prompt.reserve(clippedPrefix.size() + clippedSuffix.size() + documentTitle.size()
+                   + lastHeading.size() + 64);
+    if (!documentTitle.isEmpty())
+        prompt += QStringLiteral("Document: %1\n").arg(documentTitle);
+    if (!lastHeading.isEmpty() && lastHeading != documentTitle)
+        prompt += QStringLiteral("Section: %1\n").arg(lastHeading);
     prompt += QStringLiteral("Complete at <CURSOR>:\n");
     prompt += clippedPrefix;
     prompt += QStringLiteral("<CURSOR>");
@@ -102,33 +146,246 @@ bool isNonChatModelId(const QString &id) {
     return false;
 }
 
+const QRegularExpression &thinkOpenTagRegex() {
+    static const QRegularExpression regex(QStringLiteral("<think(?:ing)?\\b[^>]*>"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    return regex;
+}
+
+const QRegularExpression &thinkCloseTagRegex() {
+    static const QRegularExpression regex(QStringLiteral("</think(?:ing)?\\b[^>]*>"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    return regex;
+}
+
 QString stripReasoningTags(const QString &input) {
     static const QRegularExpression thinkBlock(
-        QStringLiteral("<think>[\\s\\S]*?</think>"),
+        QStringLiteral("<think(?:ing)?\\b[^>]*>[\\s\\S]*?</think(?:ing)?\\b[^>]*>"),
         QRegularExpression::CaseInsensitiveOption);
     QString out = input;
     out.remove(thinkBlock);
-    const int unclosed = out.indexOf(QStringLiteral("<think>"), 0, Qt::CaseInsensitive);
-    if (unclosed < 0)
+    // Drop an unclosed block and everything after it: that tail was never
+    // previewed and may be reasoning. Same rule as streamingPreviewRaw, so
+    // the settled text never resurrects text the preview held back.
+    const QRegularExpressionMatch open = thinkOpenTagRegex().match(out);
+    if (!open.hasMatch())
         return out;
-    const QString before = out.left(unclosed);
-    QString afterTag = out.mid(unclosed + 7);
-    afterTag.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    afterTag.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    static const QRegularExpression blankLine(QStringLiteral("\n[ \t]*\n"));
-    QRegularExpressionMatch lastMatch;
-    bool found = false;
-    auto it = blankLine.globalMatch(afterTag);
-    while (it.hasNext()) {
-        lastMatch = it.next();
-        found = true;
+    return out.left(open.capturedStart());
+}
+
+// State shared by the readyRead and finished lambdas of one completion.
+struct CompletionStreamState {
+    QByteArray buffer; // received bytes not yet terminated by '\n'
+    QByteArray allBody; // every byte read, for the on-finished error/fallback paths
+    QString rawText; // accumulated choices[0] delta text
+    QString errorMessage; // first mid-stream {"error": ...} chunk message
+    bool sawDataPayload = false; // a "data:" payload (incl. [DONE]) parsed successfully
+    qint64 firstPreviewElapsedMs = -1; // elapsed at first non-empty cleaned preview, or -1
+};
+
+void appendStreamContentArray(const QJsonArray &parts, CompletionStreamState *state) {
+    for (const QJsonValue &part : parts) {
+        if (!part.isObject())
+            continue;
+        const QJsonObject obj = part.toObject();
+        // A present non-"text" type (e.g. "thinking") is not completion text.
+        // Parts without a type keep the legacy text-only behaviour.
+        if (obj.contains(QStringLiteral("type"))
+                && obj.value(QStringLiteral("type")).toString() != QStringLiteral("text"))
+            continue;
+        state->rawText += obj.value(QStringLiteral("text")).toString();
     }
-    if (!found)
-        return before;
-    const QString tail = afterTag.mid(lastMatch.capturedEnd());
-    if (tail.trimmed().isEmpty())
-        return before;
-    return before + tail;
+}
+
+void processStreamPayload(const QString &payloadText, CompletionStreamState *state,
+                          bool fromDataLine) {
+    const QString payload = payloadText.trimmed();
+    if (payload.isEmpty())
+        return;
+    if (payload == QStringLiteral("[DONE]")) {
+        if (fromDataLine)
+            state->sawDataPayload = true;
+        return;
+    }
+
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(payload.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+        return;
+    if (fromDataLine)
+        state->sawDataPayload = true;
+
+    const QJsonObject root = doc.object();
+    const QJsonValue errorValue = root.value(QStringLiteral("error"));
+    const bool hasError = errorValue.isObject()
+        || (errorValue.isString() && !errorValue.toString().trimmed().isEmpty());
+    if (hasError) {
+        if (state->errorMessage.isEmpty()) {
+            const QString message = errorValue.isObject()
+                ? errorValue.toObject().value(QStringLiteral("message")).toString().trimmed()
+                : errorValue.toString().trimmed();
+            state->errorMessage = message.isEmpty() ? QStringLiteral("Completion error.")
+                                                     : message;
+        }
+        return;
+    }
+
+    const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
+    if (choices.isEmpty())
+        return;
+    const QJsonObject choice = choices.first().toObject();
+
+    // finish_reason is ignored; final sanitization decides. Reasoning
+    // fields (delta.reasoning_content / delta.reasoning) are deliberately
+    // not read, matching extractCompletionText's content-only behaviour.
+    bool handled = false;
+    if (choice.value(QStringLiteral("delta")).isObject()) {
+        const QJsonObject delta = choice.value(QStringLiteral("delta")).toObject();
+        const QJsonValue content = delta.value(QStringLiteral("content"));
+        if (content.isString()) {
+            handled = true;
+            state->rawText += content.toString();
+        } else if (content.isArray()) {
+            handled = true;
+            appendStreamContentArray(content.toArray(), state);
+        }
+        if (!handled && delta.value(QStringLiteral("text")).isString()) {
+            handled = true;
+            state->rawText += delta.value(QStringLiteral("text")).toString();
+        }
+    }
+    if (!handled && choice.value(QStringLiteral("text")).isString()) {
+        handled = true;
+        state->rawText += choice.value(QStringLiteral("text")).toString();
+    }
+    if (!handled && choice.value(QStringLiteral("message")).isObject()) {
+        const QJsonValue content = choice.value(QStringLiteral("message")).toObject()
+                                       .value(QStringLiteral("content"));
+        if (content.isString()) {
+            state->rawText += content.toString();
+        } else if (content.isArray()) {
+            appendStreamContentArray(content.toArray(), state);
+        }
+    }
+}
+
+void processStreamLine(const QByteArray &rawLine, CompletionStreamState *state) {
+    QString line = QString::fromUtf8(rawLine);
+    while (line.endsWith(QLatin1Char('\r')) || line.endsWith(QLatin1Char('\n')))
+        line.chop(1);
+    if (line.startsWith(QLatin1Char(':')))
+        return; // SSE comment / ping
+    if (line.startsWith(QStringLiteral("data:"))) {
+        processStreamPayload(line.mid(5), state, true);
+    } else if (line.trimmed().startsWith(QLatin1Char('{'))) {
+        // Tolerate bare-JSON-line (NDJSON) providers that omit the data: prefix.
+        processStreamPayload(line, state, false);
+    }
+    // event:, id:, retry: and blank lines carry no content.
+}
+
+void drainStreamLines(CompletionStreamState *state, bool flushPartialLine) {
+    int newlineIndex = -1;
+    while ((newlineIndex = state->buffer.indexOf('\n')) >= 0) {
+        const QByteArray line = state->buffer.left(newlineIndex);
+        state->buffer.remove(0, newlineIndex + 1);
+        processStreamLine(line, state);
+    }
+    if (flushPartialLine && !state->buffer.isEmpty()) {
+        const QByteArray line = state->buffer;
+        state->buffer.clear();
+        processStreamLine(line, state);
+    }
+}
+
+QString streamingPreviewRaw(const QString &accumulated) {
+    QString out = accumulated;
+    // Hold back a trailing fragment that may be a think tag split across
+    // chunks ("<thi", "</th", ...); the rest of the tag arrives later.
+    static const QStringList thinkTags = {
+        QStringLiteral("<think>"), QStringLiteral("</think>"),
+        QStringLiteral("<thinking>"), QStringLiteral("</thinking>")};
+    int holdback = 0;
+    for (const QString &tag : thinkTags) {
+        const int maxLen = qMin(tag.size() - 1, out.size());
+        for (int len = maxLen; len > holdback; --len) {
+            if (tag.startsWith(out.right(len), Qt::CaseInsensitive)) {
+                holdback = len;
+                break;
+            }
+        }
+    }
+    // Also hold back a think-family tag split inside its attributes
+    // ("<think attr=" with no closing '>' yet).
+    static const QRegularExpression trailingPartialTag(
+        QStringLiteral("</?(?:think|thinking)\\b[^>]*$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch partial = trailingPartialTag.match(out);
+    if (partial.hasMatch())
+        holdback = qMax(holdback, out.size() - partial.capturedStart());
+    if (holdback > 0)
+        out.chop(holdback);
+
+    // Never preview text from inside an unclosed <think> block. Final
+    // sanitization (stripReasoningTags) drops the same tail, so preview
+    // and settled text stay monotonic.
+    int searchFrom = 0;
+    while (searchFrom <= out.size()) {
+        const QRegularExpressionMatch open = thinkOpenTagRegex().match(out, searchFrom);
+        if (!open.hasMatch())
+            break;
+        const QRegularExpressionMatch close =
+            thinkCloseTagRegex().match(out, open.capturedEnd());
+        if (!close.hasMatch())
+            return out.left(open.capturedStart());
+        searchFrom = close.capturedEnd();
+    }
+    return out;
+}
+
+QString transformInstruction(const QString &preset) {
+    const QString key = preset.trimmed();
+    if (key == QStringLiteral("rewrite"))
+        return QStringLiteral("Rewrite the text to be clearer and more concise.");
+    if (key == QStringLiteral("shorten"))
+        return QStringLiteral("Shorten the text while keeping its essential meaning.");
+    if (key == QStringLiteral("expand"))
+        return QStringLiteral("Expand the text with more detail while keeping its meaning.");
+    if (key == QStringLiteral("fix"))
+        return QStringLiteral("Fix grammar, spelling, and punctuation.");
+    if (key.startsWith(QStringLiteral("custom:"))) {
+        const QString custom = key.mid(7).trimmed();
+        if (!custom.isEmpty())
+            return custom;
+        return QStringLiteral("Rewrite the text to be clearer and more concise.");
+    }
+    if (!key.isEmpty())
+        return key;
+    return QStringLiteral("Rewrite the text to be clearer and more concise.");
+}
+
+QString transformSystemPrompt(const QString &preset) {
+    return QStringLiteral(
+               "You are a writing editor. %1 Output ONLY the transformed text "
+               "(no quotes, fences, commentary, or repeated text). "
+               "Keep the same language as the input. "
+               "Never use em dashes (—) or en dashes (–).")
+        .arg(transformInstruction(preset));
+}
+
+QString sanitizeTransformResult(const QString &raw) {
+    QString out = stripReasoningTags(raw).trimmed();
+    if (out.startsWith(QStringLiteral("```"))) {
+        const int firstNl = out.indexOf(QLatin1Char('\n'));
+        out = firstNl >= 0 ? out.mid(firstNl + 1) : out.mid(3);
+        out = out.trimmed();
+        if (out.endsWith(QStringLiteral("```")))
+            out.chop(3);
+        out = out.trimmed();
+    }
+    if (out.size() >= 2 && out.startsWith(QLatin1Char('"')) && out.endsWith(QLatin1Char('"')))
+        out = out.mid(1, out.size() - 2).trimmed();
+    return out;
 }
 
 QString extractApiErrorMessage(const QByteArray &body, const QString &fallback) {
@@ -173,6 +430,7 @@ AiCompleter::AiCompleter(QObject *parent)
 AiCompleter::~AiCompleter() {
     abortCompletionRequest();
     abortModelsRequest();
+    abortTransformRequest();
 }
 
 bool AiCompleter::configured() const {
@@ -327,6 +585,15 @@ void AiCompleter::loadSettings() {
 
 void AiCompleter::saveSettings() {
     QSettings settings;
+    const QString fileName = settings.fileName();
+    // Tighten a pre-existing config to owner-only BEFORE sync writes
+    // new contents (possibly including the API key) into it, so the
+    // secret never lands in a world-readable file. Unconditional, not
+    // key-only: a stale or later key must never sit in a 0644 file.
+    // A not-yet-created file is skipped; umask(077) in main governs it.
+    if (!fileName.isEmpty() && QFile::exists(fileName))
+        QFile::setPermissions(fileName,
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     settings.setValue(enabledSetting, m_enabled);
     settings.setValue(mouseFlickSetting, m_mouseFlickAccept);
     settings.setValue(contextTokensSetting, m_contextTokens);
@@ -342,11 +609,11 @@ void AiCompleter::saveSettings() {
                       QString::fromUtf8(QJsonDocument(effortObj).toJson(QJsonDocument::Compact)));
     settings.sync();
 
-    // Protect stored API key on disk with owner-only read/write permissions.
-    if (!m_apiKey.isEmpty() && !settings.fileName().isEmpty()) {
-        QFile::setPermissions(settings.fileName(),
+    // Re-assert owner-only after sync in case sync (re)created the
+    // file (the pre-sync chmod cannot cover a file that did not exist).
+    if (!fileName.isEmpty() && QFile::exists(fileName))
+        QFile::setPermissions(fileName,
                               QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-    }
 }
 
 QString AiCompleter::normalizeBaseUrl(const QString &url) {
@@ -1052,8 +1319,14 @@ void AiCompleter::dismiss() {
 }
 
 QString AiCompleter::takeFullSuggestion() {
+    if (m_suggestionAnchor != m_lastCursorPosition) {
+        clearSuggestion();
+        return {};
+    }
     if (m_suggestion.isEmpty())
         return {};
+    if (m_provisional)
+        return {}; // Streamed preview is not settled; leave ghost and request intact.
 
     const QString text = m_suggestion;
     m_debounceTimer.stop();
@@ -1064,12 +1337,24 @@ QString AiCompleter::takeFullSuggestion() {
 }
 
 QString AiCompleter::takeNextWord() {
+    if (m_suggestionAnchor != m_lastCursorPosition) {
+        clearSuggestion();
+        return {};
+    }
     if (m_suggestion.isEmpty())
         return {};
 
     const QString chunk = extractNextWordChunk(m_suggestion);
     if (chunk.isEmpty())
         return {};
+    if (m_provisional) {
+        // Only a boundary-terminated chunk is stable mid-stream. Never
+        // hand back the to-end-of-string partial token as a "word".
+        const bool hasBoundary = chunk.size() < m_suggestion.size()
+                                 && m_suggestion.at(chunk.size()).isSpace();
+        if (!hasBoundary)
+            return {};
+    }
 
     m_debounceTimer.stop();
     abortCompletionRequest();
@@ -1132,7 +1417,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
     QJsonObject payload{
         {QStringLiteral("model"), m_model},
         {QStringLiteral("messages"), messages},
-        {QStringLiteral("stream"), false},
+        {QStringLiteral("stream"), true},
     };
     const QString effort = omitReasoningEffort ? QString() : activeReasoningEffort();
     if (!effort.isEmpty())
@@ -1151,14 +1436,57 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
     QNetworkReply *reply = m_network.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
     m_completionReply = reply;
 
+    // Shared by the readyRead (live preview) and finished (final text)
+    // lambdas. allBody keeps the complete body for the existing
+    // HTTP-error and non-streaming fallback paths below, which read the
+    // body on finished; readyRead consumes each chunk exactly once.
+    auto streamState = std::make_shared<CompletionStreamState>();
+
+    connect(reply, &QNetworkReply::readyRead, this,
+            [this, reply, generation, anchor, prefix, suffix, startedMs, streamState]() {
+        if (generation != m_requestGeneration || m_completionReply != reply)
+            return;
+        const QByteArray chunk = reply->readAll();
+        if (chunk.isEmpty())
+            return;
+        streamState->allBody.append(chunk);
+        streamState->buffer.append(chunk);
+        drainStreamLines(streamState.get(), false);
+
+        if (streamState->rawText.isEmpty() || m_lastCursorPosition != anchor
+                || m_lastDocumentText.left(anchor) != prefix)
+            return;
+        const QString cleaned = sanitizeSuggestion(streamingPreviewRaw(streamState->rawText),
+                                                   prefix, suffix);
+        if (cleaned.isEmpty()) {
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
+            return;
+        }
+        if (streamState->firstPreviewElapsedMs < 0)
+            streamState->firstPreviewElapsedMs =
+                qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs);
+        setProvisional(true);
+        if (cleaned != m_suggestion)
+            setSuggestion(cleaned, anchor);
+    });
+
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, generation, anchor, prefix, suffix, allowRetry, manual, startedMs,
-             hadEffort, isRetry]() {
+             hadEffort, isRetry, streamState]() {
         const bool isCurrent = (m_completionReply == reply && generation == m_requestGeneration);
         if (m_completionReply == reply)
             m_completionReply = nullptr;
 
-        const QByteArray body = reply->readAll();
+        // readyRead already consumed earlier chunks; append the remainder
+        // once and flush a final line the provider sent without '\n'.
+        const QByteArray remainder = reply->readAll();
+        if (!remainder.isEmpty()) {
+            streamState->allBody.append(remainder);
+            streamState->buffer.append(remainder);
+        }
+        drainStreamLines(streamState.get(), true);
+        const QByteArray body = streamState->allBody;
         const auto netErr = reply->error();
         const QString errStr = reply->errorString();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -1172,7 +1500,13 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
         if (netErr == QNetworkReply::OperationCanceledError)
             return;
 
-        const qint64 elapsedMs = qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs);
+        const qint64 totalElapsedMs =
+            qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs);
+        // Latency latch measures time-to-first-preview for streamed
+        // requests; non-streamed replies fall back to total elapsed.
+        const qint64 elapsedMs = streamState->firstPreviewElapsedMs >= 0
+            ? streamState->firstPreviewElapsedMs
+            : totalElapsedMs;
         const QString requestText = prefix + suffix;
 
         if (netErr != QNetworkReply::NoError) {
@@ -1180,6 +1514,8 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
                 // Provider rejected the explicit effort: retry once without it
                 // instead of negative-caching the spot.
                 recordLatency(elapsedMs, manual, false, isRetry);
+                if (m_suggestionAnchor == anchor)
+                    clearSuggestion();
                 sendPendingCompletion(false, manual, true, true);
                 return;
             }
@@ -1187,7 +1523,12 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
             const QString fallback = httpStatus > 0
                 ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
                 : errStr;
-            setLastError(extractApiErrorMessage(body, fallback));
+            QString errorText = extractApiErrorMessage(body, fallback);
+            if (errorText == fallback && !streamState->errorMessage.isEmpty())
+                errorText = streamState->errorMessage;
+            setLastError(errorText);
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
             rememberNegativeCache(requestText, anchor);
             return;
         }
@@ -1195,14 +1536,47 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
         // Verify caret hasn't moved since this request was dispatched.
         if (m_lastCursorPosition != anchor || m_lastDocumentText.left(anchor) != prefix) {
             recordLatency(elapsedMs, manual, false);
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
+            return;
+        }
+
+        // A mid-stream error chunk (HTTP 200) makes the completion
+        // incomplete even if content already streamed: drop the preview
+        // exactly like the transport-error path above (no success latency,
+        // no negative-cache clear, spot negative-cached instead).
+        if (!streamState->errorMessage.isEmpty()) {
+            if (allowRetry && hadEffort
+                    && streamState->errorMessage.contains(QStringLiteral("reasoning_effort"))) {
+                recordLatency(elapsedMs, manual, false, isRetry);
+                if (m_suggestionAnchor == anchor)
+                    clearSuggestion();
+                sendPendingCompletion(false, manual, true, true);
+                return;
+            }
+            recordLatency(elapsedMs, manual, false);
+            setLastError(streamState->errorMessage);
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
+            rememberNegativeCache(requestText, anchor);
             return;
         }
 
         QString parseErr;
-        const QString rawText = extractCompletionText(body, &parseErr);
+        QString rawText;
+        if (!streamState->rawText.isEmpty()) {
+            rawText = streamState->rawText;
+        } else if (streamState->sawDataPayload) {
+            rawText = {}; // Streamed empty completion; cleaned-empty logic below.
+        } else {
+            // Provider ignored stream:true and returned a plain JSON body.
+            rawText = extractCompletionText(body, &parseErr);
+        }
         if (!parseErr.isEmpty()) {
             recordLatency(elapsedMs, manual, false);
             setLastError(parseErr);
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
             rememberNegativeCache(requestText, anchor);
             return;
         }
@@ -1212,16 +1586,150 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
         if (!cleaned.isEmpty()) {
             recordLatency(elapsedMs, manual, true, isRetry);
             clearMatchingNegativeCache(requestText, anchor);
+            setProvisional(false);
             setSuggestion(cleaned, anchor);
         } else if (allowRetry && hadEffort) {
             // Cleaned reply is empty. Retry once, differently: drop reasoning_effort.
             recordLatency(elapsedMs, manual, false);
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
             sendPendingCompletion(false, manual, true, true);
         } else {
             recordLatency(elapsedMs, manual, false);
+            // Retract any live preview the final sanitization emptied.
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
             rememberNegativeCache(requestText, anchor);
         }
     });
+}
+
+void AiCompleter::transformSelection(const QString &selectedText, const QString &preset) {
+    const QString cleanText = selectedText.trimmed();
+    if (cleanText.isEmpty())
+        return;
+    if (!configured() || !m_enabled) {
+        setLastError(tr("AI is not configured."));
+        emit transformFinished(false);
+        return;
+    }
+    const int maxSelectionChars = qBound(minContextTokens, m_contextTokens, maxContextTokens) * 4;
+    if (cleanText.size() > maxSelectionChars) {
+        setLastError(tr("Selection is too large for AI transform."));
+        emit transformFinished(false);
+        return;
+    }
+
+    const QString normalized = normalizeBaseUrl(m_baseUrl);
+    const QUrl url(normalized + QStringLiteral("/chat/completions"));
+    if (!url.isValid()) {
+        setLastError(tr("AI is not configured."));
+        emit transformFinished(false);
+        return;
+    }
+
+    abortTransformRequest();
+    const quint64 generation = ++m_transformGeneration;
+
+    QJsonArray messages;
+    messages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("system")},
+        {QStringLiteral("content"), transformSystemPrompt(preset)},
+    });
+    messages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), cleanText},
+    });
+
+    QJsonObject payload{
+        {QStringLiteral("model"), m_model},
+        {QStringLiteral("messages"), messages},
+        {QStringLiteral("stream"), false},
+    };
+    const QString effort = activeReasoningEffort();
+    if (!effort.isEmpty())
+        payload.insert(QStringLiteral("reasoning_effort"), effort);
+
+    QNetworkRequest req(url);
+    req.setTransferTimeout(completionTimeoutMs);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("notesmax/ai"));
+    req.setRawHeader("Accept", "application/json");
+    if (!m_apiKey.isEmpty())
+        req.setRawHeader("Authorization", QByteArray("Bearer ") + m_apiKey.toUtf8());
+
+    const bool changed = !m_transformBusy || !m_transformResult.isEmpty();
+    m_transformResult.clear();
+    m_transformBusy = true;
+    if (changed)
+        emit transformChanged();
+
+    QNetworkReply *reply = m_network.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_transformReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        const bool isCurrent = (m_transformReply == reply && generation == m_transformGeneration);
+        if (m_transformReply == reply)
+            m_transformReply = nullptr;
+
+        const QByteArray body = reply->readAll();
+        const auto netErr = reply->error();
+        const QString errStr = reply->errorString();
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+
+        if (!isCurrent)
+            return;
+
+        if (netErr != QNetworkReply::NoError || httpStatus >= 400) {
+            const QString fallback = httpStatus > 0
+                ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
+                : errStr;
+            setLastError(extractApiErrorMessage(body, fallback));
+            m_transformResult.clear();
+            m_transformBusy = false;
+            emit transformChanged();
+            emit transformFinished(false);
+            return;
+        }
+
+        QString parseErr;
+        const QString rawText = extractCompletionText(body, &parseErr);
+        if (!parseErr.isEmpty()) {
+            setLastError(parseErr);
+            m_transformResult.clear();
+            m_transformBusy = false;
+            emit transformChanged();
+            emit transformFinished(false);
+            return;
+        }
+
+        const QString cleaned = sanitizeTransformResult(rawText);
+        if (cleaned.isEmpty()) {
+            setLastError(QStringLiteral("AI returned an empty result."));
+            m_transformResult.clear();
+            m_transformBusy = false;
+            emit transformChanged();
+            emit transformFinished(false);
+            return;
+        }
+
+        setLastError(QString());
+        m_transformResult = cleaned;
+        m_transformBusy = false;
+        emit transformChanged();
+        emit transformFinished(true);
+    });
+}
+
+void AiCompleter::cancelTransform() {
+    if (!m_transformBusy && !m_transformReply)
+        return;
+    abortTransformRequest();
+    ++m_transformGeneration;
+    m_transformBusy = false;
+    emit transformChanged();
+    emit transformFinished(false);
 }
 
 void AiCompleter::recordLatency(qint64 elapsedMs, bool manual, bool success, bool isRetryLeg) {
@@ -1297,12 +1805,25 @@ void AiCompleter::setSuggestion(const QString &text, int anchor) {
     emit suggestionChanged();
 }
 
+void AiCompleter::setProvisional(bool provisional) {
+    if (m_provisional == provisional)
+        return;
+    m_provisional = provisional;
+    emit provisionalChanged();
+}
+
 void AiCompleter::clearSuggestion() {
-    if (m_suggestion.isEmpty() && m_suggestionAnchor == -1)
+    const bool hadSuggestion = !m_suggestion.isEmpty() || m_suggestionAnchor != -1;
+    const bool hadProvisional = m_provisional;
+    if (!hadSuggestion && !hadProvisional)
         return;
     m_suggestion.clear();
     m_suggestionAnchor = -1;
-    emit suggestionChanged();
+    m_provisional = false;
+    if (hadProvisional)
+        emit provisionalChanged();
+    if (hadSuggestion)
+        emit suggestionChanged();
 }
 
 void AiCompleter::setLoading(bool loading) {
@@ -1319,6 +1840,13 @@ void AiCompleter::setLastError(const QString &error) {
     emit lastErrorChanged();
 }
 
+void AiCompleter::setTransformResult(const QString &result) {
+    if (m_transformResult == result)
+        return;
+    m_transformResult = result;
+    emit transformChanged();
+}
+
 void AiCompleter::abortCompletionRequest() {
     ++m_requestGeneration;
     if (m_completionReply) {
@@ -1327,6 +1855,15 @@ void AiCompleter::abortCompletionRequest() {
         reply->abort();
     }
     setLoading(false);
+}
+
+void AiCompleter::abortTransformRequest() {
+    ++m_transformGeneration;
+    if (m_transformReply) {
+        QNetworkReply *reply = m_transformReply;
+        m_transformReply = nullptr;
+        reply->abort();
+    }
 }
 
 void AiCompleter::abortModelsRequest() {

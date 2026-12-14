@@ -26,6 +26,7 @@ class Backend : public QObject {
     Q_PROPERTY(QUrl fileUrl READ fileUrl NOTIFY fileUrlChanged)
     Q_PROPERTY(QString fileName READ fileName NOTIFY fileUrlChanged)
     Q_PROPERTY(bool modified READ modified NOTIFY modifiedChanged)
+    Q_PROPERTY(bool autoSaveSuspended READ autoSaveSuspended NOTIFY autoSaveSuspendedChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(int wordCount READ wordCount NOTIFY wordCountChanged)
     Q_PROPERTY(bool darkMode READ darkMode WRITE setDarkMode NOTIFY darkModeChanged)
@@ -39,7 +40,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString themePanelBackground READ themePanelBackground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeId READ themeId WRITE setThemeId NOTIFY themeColorsChanged)
     Q_PROPERTY(bool themeWallpaper READ themeWallpaper WRITE setThemeWallpaper NOTIFY themeColorsChanged)
-    Q_PROPERTY(QVariantList availableThemes READ availableThemes CONSTANT)
+    Q_PROPERTY(bool themeSwirlBuck READ themeSwirlBuck NOTIFY themeColorsChanged)
+    Q_PROPERTY(QVariantList availableThemes READ availableThemes NOTIFY themesChanged)
     Q_PROPERTY(QString editorFont READ editorFont WRITE setEditorFont NOTIFY editorFontChanged)
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
     Q_PROPERTY(AiCompleter *ai READ ai CONSTANT)
@@ -59,6 +61,7 @@ public:
     QString fileName() const;
 
     bool modified() const { return m_modified; }
+    bool autoSaveSuspended() const { return m_autoSaveSuspended; }
     QString status() const { return m_status; }
     int wordCount() const { return m_wordCount; }
     bool darkMode() const { return m_darkMode; }
@@ -76,6 +79,7 @@ public:
     QString themeId() const { return m_themeId; }
     void setThemeId(const QString &themeId);
     bool themeWallpaper() const { return m_themeWallpaper; }
+    bool themeSwirlBuck() const { return m_themeSwirlBuck; }
     void setThemeWallpaper(bool enabled);
     QVariantList availableThemes() const;
     QString editorFont() const { return m_editorFont; }
@@ -125,12 +129,15 @@ public:
     Q_INVOKABLE void discardRecovery();
     Q_INVOKABLE void reloadFromDisk();
     Q_INVOKABLE void keepExternalVersion();
+    Q_INVOKABLE void applyExternalMerged();
+    Q_INVOKABLE void saveExternalCopy();
     Q_INVOKABLE void increaseTextSize();
     Q_INVOKABLE void decreaseTextSize();
     Q_INVOKABLE void resetTextSize();
     Q_INVOKABLE void holdAutoSave(bool held);
     Q_INVOKABLE void printDocument();
     Q_INVOKABLE void copyAsHtml();
+    Q_INVOKABLE void copyTextToClipboard(const QString &text);
     Q_INVOKABLE void newWindow();
     Q_INVOKABLE QString clipboardUrl() const;
     Q_INVOKABLE QString clipboardText() const;
@@ -148,6 +155,11 @@ public:
     Q_INVOKABLE QVariantMap windowGeometry() const;
     Q_INVOKABLE void saveWindowGeometry(int x, int y, int width, int height, bool maximized);
     Q_INVOKABLE void documentFontChanged();
+    // User themes live as JSON files in userThemesDirectory(). Reloading
+    // rescans that directory; importing copies a picked file into it first.
+    Q_INVOKABLE QString userThemesDirectory() const;
+    Q_INVOKABLE void reloadThemes();
+    Q_INVOKABLE bool importTheme(const QUrl &url);
 
 public slots:
     // The untitled name follows the language.
@@ -156,11 +168,13 @@ public slots:
 signals:
     void fileUrlChanged();
     void modifiedChanged();
+    void autoSaveSuspendedChanged();
     void statusChanged();
     void wordCountChanged();
     void darkModeChanged();
     void textScaleChanged();
     void themeColorsChanged();
+    void themesChanged();
     void editorFontChanged();
     void saveFailed();
     void openDialogRequested();
@@ -174,11 +188,29 @@ signals:
 private:
     friend class OmawriteTest;
 
+    // One theme, built-in or parsed from a user theme file. User themes win
+    // over a built-in preset carrying the same id.
+    struct ThemeValues {
+        QString id;
+        QString name;
+        QString category;
+        bool dark = true;
+        QString background;
+        QString foreground;
+        QString accent;
+        QString panel;
+        QString selection;
+        QString selectionForeground;
+        bool defaultWallpaper = false;
+        bool user = false;
+    };
+
     void loadDocumentText(const QString &text);
     qreal steppedTextZoom(int direction) const;
     void setTextZoom(qreal zoom);
     void setFileUrl(const QUrl &url);
     void setModified(bool modified);
+    void setAutoSaveSuspended(bool suspended);
     void saveTo(const QUrl &url);
     QUrl suggestedSaveUrl() const;
     QString currentDocumentText() const;
@@ -196,6 +228,8 @@ private:
     void clearRecovery();
     bool diskMatchesKnownContents() const;
     void reportExternalChange(bool deleted);
+    QString mergeExternalText(const QString &base, bool hasBase, const QString &mine,
+                              const QString &theirs) const;
     void setKnownFileContents(const QByteArray &contents, const QString &text);
     void clearKnownFileContents();
     void unwatchFiles();
@@ -203,6 +237,10 @@ private:
     void checkWatchedFile();
     void loadOmarchyTheme();
     void watchOmarchyTheme();
+    bool themeValuesForId(const QString &themeId, ThemeValues *values) const;
+    bool parseUserTheme(const QByteArray &contents, ThemeValues *theme) const;
+    void loadUserThemes();
+    void rebuildAvailableThemes();
     void loadTabs();
     void persistTabs() const;
     void syncTabWithCurrentFile(const QUrl &url);
@@ -243,6 +281,10 @@ private:
     QByteArray m_lastKnownFileContents;
     QString m_lastKnownFileText;
     bool m_hasKnownFileContents = false;
+    // The common ancestor a merge needs, kept when an external change clears
+    // the known contents above. A new known baseline replaces it.
+    QString m_mergeBaseText;
+    bool m_hasMergeBaseText = false;
     bool m_autoSaveSuspended = false;
     bool m_autoSaveHeld = false;
     QString m_recoveryPath;
@@ -256,6 +298,9 @@ private:
     QString m_themeSelectionForeground;
     QString m_themeId;
     bool m_themeWallpaper = false;
+    bool m_themeSwirlBuck = false;
+    QList<ThemeValues> m_userThemes;
+    QVariantList m_availableThemes;
     QString m_editorFont;
     QFileSystemWatcher m_themeWatcher;
     QTimer m_themeReloadTimer;
