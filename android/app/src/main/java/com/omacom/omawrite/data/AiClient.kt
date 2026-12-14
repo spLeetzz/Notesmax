@@ -15,7 +15,6 @@ import java.net.URL
 import java.util.concurrent.atomic.AtomicReference
 
 class AiClient(private val prefs: PrefsStore) {
-    private val refreshIntervalMs = 30 * 60 * 1000L
 
     // Latency latch (PC parity) + single-slot negative cache are
     // process-wide companion state (below): the editor and the
@@ -132,13 +131,6 @@ class AiClient(private val prefs: PrefsStore) {
         }
 
         internal fun isRawEmpty(): Boolean = rawBuilder.isEmpty()
-    }
-
-    suspend fun refreshModelsIfStale() {
-        if (!prefs.isAiConfigured) return
-        val now = System.currentTimeMillis()
-        if (prefs.lastModelsFetchMs > 0L && (now - prefs.lastModelsFetchMs) < refreshIntervalMs) return
-        fetchModels(prefs.aiBaseUrl, prefs.aiApiKey, force = false)
     }
 
     suspend fun fetchModels(baseUrl: String, apiKey: String, force: Boolean = true): Result<List<String>> =
@@ -261,6 +253,17 @@ class AiClient(private val prefs: PrefsStore) {
         }
         val signature = negativeCacheSignature(prefix, suffix)
 
+        // TTFT (PC streamState->firstPreviewElapsedMs): elapsed at the first
+        // non-blank cleaned streaming preview, null until then. Declared
+        // before the HTTP call/try so every recordLatency* exit — HTTP-400
+        // retry, stream-error, cleaned-empty (retry + final), success, and
+        // the catch-all — records firstContentTokenMs ?: totalElapsed,
+        // mirroring PC's single elapsedMs for all finished-handler outcomes
+        // (aicompleter.cpp:1530-1532). Per-invocation: a retry leg starts
+        // at null again. Only the recorded VALUE changes; retry gating and
+        // negative-cache behaviour are untouched.
+        var firstContentTokenMs: Long? = null
+
         val connRef = AtomicReference<HttpURLConnection?>()
         val cancelHandler = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause is CancellationException) connRef.get()?.disconnect()
@@ -285,7 +288,7 @@ class AiClient(private val prefs: PrefsStore) {
                     BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
                 } ?: ""
                 conn.disconnect()
-                val elapsed = elapsedMs()
+                val elapsed = firstContentTokenMs ?: elapsedMs()
                 if (shouldRetryOnHttp400(code, body, allowRetry, hadEffort)) {
                     recordLatency(elapsed, manual, false, isRetry)
                     return requestSuggestion(
@@ -305,11 +308,14 @@ class AiClient(private val prefs: PrefsStore) {
             val state = StreamState()
             val fullBody = StringBuilder()
             var lastPartial = ""
-            // TTFT: elapsed at the first non-blank cleaned streaming
-            // preview. Stays null when nothing was ever previewed
-            // (plain-JSON fallback / empty / error), where the total
-            // elapsed below remains the recorded latency.
-            var firstContentTokenMs: Long? = null
+            // Preview coalescing (PC m_lastPreviewEmitMs): 0 = no preview
+            // emitted this request. Local to this dispatch, so each new
+            // request (incl. the omit-effort retry leg) starts unthrottled.
+            var lastPartialEmitMs = 0L
+            // firstContentTokenMs is declared before the HTTP call (above):
+            // the first non-blank cleaned preview below sets it (before the
+            // throttle check, PC order); it stays null when nothing was
+            // ever previewed (plain-JSON fallback / empty / early error).
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
@@ -321,9 +327,19 @@ class AiClient(private val prefs: PrefsStore) {
                         if (firstContentTokenMs == null && preview.isNotBlank()) {
                             firstContentTokenMs = elapsedMs()
                         }
+                        // Unchanged-skip BEFORE the timestamp check (PC
+                        // order): an identical preview neither emits nor
+                        // consumes the throttle window. Throttled chunks
+                        // still accumulate in state; the next line picks
+                        // up the latest preview, and the final cleaned
+                        // result below is returned regardless.
                         if (preview.isNotEmpty() && preview != lastPartial) {
-                            lastPartial = preview
-                            runCatching { onPartial?.invoke(preview) }
+                            val nowMs = elapsedMs()
+                            if (lastPartialEmitMs <= 0L || nowMs - lastPartialEmitMs >= 40L) {
+                                lastPartialEmitMs = nowMs
+                                lastPartial = preview
+                                runCatching { onPartial?.invoke(preview) }
+                            }
                         }
                     }
                     if (state.done) break
@@ -331,12 +347,18 @@ class AiClient(private val prefs: PrefsStore) {
             }
             conn.disconnect()
             currentCoroutineContext().ensureActive()
-            val elapsed = elapsedMs()
+            // PC finished-handler elapsedMs: firstPreview if previewed,
+            // else total — this one value feeds every outcome below.
+            val elapsed = firstContentTokenMs ?: elapsedMs()
 
-            // Mid-stream error payload (HTTP 200): content already streamed
-            // wins; with no content this is a failure, retrying once without
-            // reasoning_effort only when the error names it (PC parity).
-            if (state.isRawEmpty() && state.errorMessage.isNotEmpty()) {
+            // Mid-stream error payload (HTTP 200): ANY recorded stream
+            // error makes the completion incomplete, even if content
+            // already streamed — drop the content (PC parity: ghost path
+            // discards the preview, records failure latency, sets the
+            // negative cache, and never clears it). Retry once without
+            // reasoning_effort only when the error names it; that retry
+            // leg's outcome is then final.
+            if (state.errorMessage.isNotEmpty()) {
                 if (shouldRetryOnStreamError(state.errorMessage, allowRetry, hadEffort)) {
                     recordLatency(elapsed, manual, false, isRetry)
                     return requestSuggestion(
@@ -362,12 +384,8 @@ class AiClient(private val prefs: PrefsStore) {
             }
             val cleaned = sanitizeSuggestion(raw, prefix, suffix)
             if (cleaned.isNotEmpty()) {
-                // Streamed success records TTFT (time to first non-blank
-                // cleaned preview), not total stream time; with no preview
-                // token (plain-JSON fallback) this is still the total.
-                // Error/empty outcomes above and below keep total elapsed.
-                val successLatencyMs = firstContentTokenMs ?: elapsed
-                recordLatencyAndClearNegativeCacheIfMatches(successLatencyMs, manual, isRetry, signature)
+                // elapsed already carries firstContentTokenMs ?: total (PC).
+                recordLatencyAndClearNegativeCacheIfMatches(elapsed, manual, isRetry, signature)
                 cleaned
             } else if (shouldRetryCleanedEmpty(allowRetry, hadEffort)) {
                 recordLatency(elapsed, manual, false, isRetry)
@@ -390,7 +408,7 @@ class AiClient(private val prefs: PrefsStore) {
         } catch (_: Exception) {
             connRef.get()?.disconnect()
             currentCoroutineContext().ensureActive()
-            recordLatencyAndSetNegativeCache(elapsedMs(), manual, isRetry, signature)
+            recordLatencyAndSetNegativeCache(firstContentTokenMs ?: elapsedMs(), manual, isRetry, signature)
             ""
         } finally {
             connRef.get()?.disconnect()
@@ -491,26 +509,50 @@ class AiClient(private val prefs: PrefsStore) {
             return item.optString("reasoning_effort").trim().lowercase()
         }
 
+        // PC isWordChar: letters/digits plus '_' count as word characters.
+        private fun isWordChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_'
+
+        // PC isSentenceTerminator: ASCII . ! ? plus CJK 。！？ (U+3002/U+FF01/U+FF1F).
+        private fun isSentenceTerminator(ch: Char): Boolean =
+            ch == '.' || ch == '!' || ch == '?' ||
+                ch == '\u3002' || ch == '\uFF01' || ch == '\uFF1F'
+
+        // PC thinkOpenTagRegex / thinkCloseTagRegex / thinkBlock /
+        // trailingPartialTag (aicompleter.cpp), all case-insensitive.
+        // [^>]* after \b admits attribute variants ("<think type=...>").
+        private val THINK_OPEN_TAG_REGEX =
+            Regex("<think(?:ing)?\\b[^>]*>", RegexOption.IGNORE_CASE)
+        private val THINK_CLOSE_TAG_REGEX =
+            Regex("</think(?:ing)?\\b[^>]*>", RegexOption.IGNORE_CASE)
+        private val THINK_BLOCK_REGEX =
+            Regex("<think(?:ing)?\\b[^>]*>[\\s\\S]*?</think(?:ing)?\\b[^>]*>", RegexOption.IGNORE_CASE)
+        private val TRAILING_PARTIAL_THINK_TAG_REGEX =
+            Regex("</?(?:think|thinking)\\b[^>]*$", RegexOption.IGNORE_CASE)
+
         fun sanitizeSuggestion(raw: String, prefix: String, suffix: String): String {
             if (raw.isEmpty()) return ""
-            var out = raw
-                .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+            // PC order (aicompleter.cpp sanitizeSuggestion): stripReasoningTags
+            // FIRST (closed-block removal AND unclosed truncation), then CRLF
+            // normalization, fence strip, and only then <CURSOR> deletion.
+            // Truncating before <CURSOR> deletion matters: deletion can join
+            // letters into a tag ("<thi<CURSOR>nk>") or supply a tag's
+            // terminating '>' ("<think<CURSOR>"), and PC decides on the raw
+            // text. Monotonic rule: drop everything from the first unclosed
+            // open (no blank-line tail salvage), so settled text never
+            // resurrects text the preview held back.
+            var out = raw.replace(THINK_BLOCK_REGEX, "")
+            THINK_OPEN_TAG_REGEX.find(out)?.let { open ->
+                out = out.substring(0, open.range.first)
+            }
+            out = out
                 .replace("\r\n", "\n")
                 .replace('\r', '\n')
-                .replace("<CURSOR>", "")
-            val thinkIdx = out.indexOf("<think>", ignoreCase = true)
-            if (thinkIdx >= 0) {
-                val before = out.substring(0, thinkIdx)
-                val after = out.substring(thinkIdx + "<think>".length)
-                val matches = Regex("\n[ \t]*\n").findAll(after).toList()
-                val tail = if (matches.isEmpty()) "" else after.substring(matches.last().range.last + 1)
-                out = if (tail.isNotBlank()) before + tail else before
-            }
             if (out.startsWith("```")) {
                 val nl = out.indexOf('\n')
                 if (nl >= 0) out = out.substring(nl + 1)
                 if (out.endsWith("```")) out = out.dropLast(3)
             }
+            out = out.replace("<CURSOR>", "")
             out = out.trimStart('\n')
             val nlIdx = out.indexOf('\n')
             if (nlIdx >= 0) out = out.substring(0, nlIdx)
@@ -523,8 +565,8 @@ class AiClient(private val prefs: PrefsStore) {
             for (len in maxOverlap downTo 2) {
                 val startInPrefix = prefix.length - len
                 val boundary = startInPrefix == 0 ||
-                    !prefix[startInPrefix - 1].isLetterOrDigit() ||
-                    !prefix[startInPrefix].isLetterOrDigit()
+                    !isWordChar(prefix[startInPrefix - 1]) ||
+                    !isWordChar(prefix[startInPrefix])
                 if (boundary && prefix.endsWith(out.substring(0, len))) {
                     out = out.substring(len)
                     break
@@ -532,19 +574,50 @@ class AiClient(private val prefs: PrefsStore) {
             }
             // Never allow em dashes or en dashes (ASD-STE100 plain style)
             out = out.replace(Regex("\\s*[\\u2014\\u2013]\\s*"), ", ")
+            // PC parity fixup (redundant after the dash rule above, kept as in PC):
+            // normalize a leading comma's whitespace run to ", ".
+            out = out.replace(Regex("^,\\s+"), ", ")
 
             if (prefix.isNotEmpty() && prefix.last().isWhitespace()) {
                 out = out.trimStart(' ')
             } else if (prefix.isNotEmpty() && out.isNotEmpty() && !out.first().isWhitespace()) {
                 val prevCh = prefix.last()
                 val firstCh = out.first()
-                if (prevCh in ".,!?:;)]" && firstCh.isLetterOrDigit()) {
+                if (prevCh in ".,!?:;)]" && isWordChar(firstCh)) {
                     out = " $out"
-                } else if (prevCh.isLetterOrDigit() && firstCh.isLetter()) {
+                } else if (isWordChar(prevCh) && firstCh.isLetter()) {
                     val firstToken = out.takeWhile { it.isLetter() || it == '\'' }.lowercase()
-                    val boundary = firstToken.length == out.length || !out[firstToken.length].isLetterOrDigit()
+                    val boundary = firstToken.length == out.length || !isWordChar(out[firstToken.length])
                     if (firstCh.isUpperCase() || (boundary && firstToken in STANDALONE_STARTERS)) {
                         out = " $out"
+                    }
+                }
+            }
+            // Cap to at most one sentence so chatty models never flood the
+            // editor (PC parity). Terminators are . ! ? and CJK 。！？.
+            for (i in out.indices) {
+                val ch = out[i]
+                if (!isSentenceTerminator(ch)) continue
+                // Skip decimals like "3.14" or ellipses "...".
+                if (ch == '.' && i + 1 < out.length &&
+                    (out[i + 1].isDigit() || out[i + 1] == '.')
+                ) {
+                    continue
+                }
+                // Only terminate when followed by whitespace (a second sentence begins).
+                if (i + 1 < out.length && out[i + 1].isWhitespace()) {
+                    // Abbreviation guard (PC parity, deliberately simplified):
+                    // a '.' after fewer than 3 letters (e.g. "e.g. ", "Mr. ")
+                    // does not end the sentence. No abbreviation list is
+                    // consulted, so e.g. "Mrs. " (3 letters) still cuts.
+                    var wordLen = 0
+                    for (j in i - 1 downTo 0) {
+                        if (!out[j].isLetter()) break
+                        ++wordLen
+                    }
+                    if (wordLen >= 3 || ch != '.') {
+                        out = out.substring(0, i + 1)
+                        break
                     }
                 }
             }
@@ -559,20 +632,29 @@ class AiClient(private val prefs: PrefsStore) {
                 }
             }
             out = out.trimEnd()
-            return if (out.isBlank()) "" else out.take(240)
+            // PC maxSuggestionChars = 240, with last-space backtrack when
+            // the cut point is past index 20 (PC uses ' ' only).
+            if (out.length > 240) {
+                var capped = out.substring(0, 240)
+                val lastSpace = capped.lastIndexOf(' ')
+                if (lastSpace > 20) capped = capped.substring(0, lastSpace)
+                out = capped
+            }
+            return if (out.isBlank()) "" else out
         }
 
         /**
          * Raw text safe to preview mid-stream (PC streamingPreviewRaw): hold
-         * back a trailing fragment that may be a think tag split across
-         * chunks, and truncate at the first unclosed <think> so reasoning
-         * is never shown. Closed think blocks pass through untouched;
+         * back a trailing fragment that may be a think/thinking tag split
+         * across chunks (including split inside attributes), and truncate
+         * at the first unclosed think-family open tag so reasoning is
+         * never shown. Closed think blocks pass through untouched;
          * sanitizeSuggestion removes them.
          */
         fun streamingPreviewRaw(raw: String): String {
             var out = raw
             var holdback = 0
-            for (tag in listOf("<think>", "</think>")) {
+            for (tag in listOf("<think>", "</think>", "<thinking>", "</thinking>")) {
                 val maxLen = minOf(tag.length - 1, out.length)
                 for (len in maxLen downTo holdback + 1) {
                     val suffix = out.substring(out.length - len)
@@ -582,16 +664,19 @@ class AiClient(private val prefs: PrefsStore) {
                     }
                 }
             }
+            // Also hold back a think-family tag split inside its attributes
+            // ("<think attr=" with no closing '>' yet).
+            TRAILING_PARTIAL_THINK_TAG_REGEX.find(out)?.let { partial ->
+                holdback = maxOf(holdback, out.length - partial.range.first)
+            }
             if (holdback > 0) out = out.dropLast(holdback)
 
-            val lower = out.lowercase()
             var searchFrom = 0
-            while (true) {
-                val open = lower.indexOf("<think>", searchFrom)
-                if (open < 0) break
-                val close = lower.indexOf("</think>", open + 7)
-                if (close < 0) return out.substring(0, open)
-                searchFrom = close + 8
+            while (searchFrom <= out.length) {
+                val open = THINK_OPEN_TAG_REGEX.find(out, searchFrom) ?: break
+                val close = THINK_CLOSE_TAG_REGEX.find(out, open.range.last + 1)
+                    ?: return out.substring(0, open.range.first)
+                searchFrom = close.range.last + 1
             }
             return out
         }
@@ -742,7 +827,21 @@ class AiClient(private val prefs: PrefsStore) {
                 val sb = StringBuilder()
                 for (i in 0 until value.length()) {
                     value.optJSONObject(i)?.let { part ->
-                        sb.append(part.optString("text", ""))
+                        // PC appendStreamContentArray parity: a present
+                        // non-"text" type (e.g. "thinking") is not completion
+                        // text; parts without a type keep legacy behaviour.
+                        // Covers both delta.content and message.content,
+                        // which both route through here.
+                        if (!(part.has("type") && part.optString("type") != "text")) {
+                            // PC strict typing: QJsonValue.toString() yields
+                            // "" for any non-String text (42 -> "", not
+                            // "42"); org.json optString would coerce, so
+                            // take the value only if it actually is a
+                            // String. Missing/null/non-string contributes
+                            // "" — the array still returns non-null, so
+                            // handled/fallthrough semantics are unchanged.
+                            sb.append(part.opt("text") as? String ?: "")
+                        }
                     }
                 }
                 sb.toString()

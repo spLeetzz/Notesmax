@@ -18,6 +18,7 @@ import com.omacom.omawrite.R
 import com.omacom.omawrite.data.OmawriteDb
 import com.omacom.omawrite.data.PrefsStore
 import com.omacom.omawrite.data.SyncEngine
+import com.omacom.omawrite.recorder.OmawriteAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,8 +71,44 @@ class BackgroundSyncService : Service() {
     private var lastClipPushAttemptMs: Long = 0L
     private val clipPushInFlight = AtomicBoolean(false)
 
+    /**
+     * Sets the in-memory pending flag and its durable [PrefsStore] mirror
+     * together, so a pending push survives process death (restored in
+     * [onCreate]) while the in-memory flag stays authoritative in-process.
+     */
+    private fun setPendingClipPush(value: Boolean) {
+        pendingClipPush = value
+        prefs.pendingClipPush = value
+    }
+
+    /**
+     * True while the current clip change is the echo of a clipboard write
+     * inflicted by OmawriteAccessibilityService itself (paste temp clip /
+     * prior-clip restore), per its companion contract: suppress while
+     * `now - lastSelfClipboardWriteMs < SELF_CLIPBOARD_SUPPRESSION_WINDOW_MS`.
+     */
+    private fun isSelfClipboardSuppressed(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val last = OmawriteAccessibilityService.lastSelfClipboardWriteMs
+        return last != 0L &&
+            nowMs - last < OmawriteAccessibilityService.SELF_CLIPBOARD_SUPPRESSION_WINDOW_MS
+    }
+
+    /**
+     * If the pending push is only our own self-write echo, treat it as
+     * already handled (clear pending durably + reset burst state) and
+     * return true; the temp/restored clip must never be pushed as a user copy.
+     */
+    private fun clearSelfClipEchoIfSuppressed(): Boolean {
+        if (!isSelfClipboardSuppressed()) return false
+        setPendingClipPush(false)
+        clipPushAttempts = 0
+        lastClipPushAttemptMs = 0L
+        return true
+    }
+
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        pendingClipPush = true
+        if (clearSelfClipEchoIfSuppressed()) return@OnPrimaryClipChangedListener
+        setPendingClipPush(true)
         clipPushAttempts = 0
         lastClipPushAttemptMs = 0L
         val base = activeBaseUrl ?: return@OnPrimaryClipChangedListener
@@ -87,6 +124,8 @@ class BackgroundSyncService : Service() {
 
     private suspend fun tryFlushPendingClipPush(base: String) {
         if (!pendingClipPush) return
+        // Self-write echo (paste temp / prior-clip restore): already handled.
+        if (clearSelfClipEchoIfSuppressed()) return
         // Burst budget for this opportunity spent: keep pendingClipPush set
         // (never drop on attempts) and pause until the exponential backoff
         // for the current attempt count elapses, or the next
@@ -97,12 +136,15 @@ class BackgroundSyncService : Service() {
         if (!clipPushInFlight.compareAndSet(false, true)) return
         try {
             if (!pendingClipPush) return
+            // Re-check under the in-flight guard: a self-write may have
+            // landed between the entry check and acquiring it.
+            if (clearSelfClipEchoIfSuppressed()) return
             lastClipPushAttemptMs = System.currentTimeMillis()
             when (clipSync.pushLocalClipboardResult(base)) {
                 ClipboardSyncManager.PushResult.PUSHED,
                 ClipboardSyncManager.PushResult.ALREADY_SYNCED,
                 ClipboardSyncManager.PushResult.SKIPPED -> {
-                    pendingClipPush = false
+                    setPendingClipPush(false)
                     clipPushAttempts = 0
                     lastClipPushAttemptMs = 0L
                 }
@@ -121,6 +163,9 @@ class BackgroundSyncService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = PrefsStore(this)
+        // Restore a push left pending by a previous process instance; the
+        // sync loop (and ACTION_PUSH flush) retries it on later ticks.
+        pendingClipPush = prefs.pendingClipPush
         db = OmawriteDb.get(this)
         syncEngine = SyncEngine(db, prefs)
         clipSync = ClipboardSyncManager(this, prefs)
@@ -146,7 +191,7 @@ class BackgroundSyncService : Service() {
         runCatching { PeriodicSyncWorker.enqueue(this) }
 
         if (intent?.action == ACTION_PUSH_CLIPBOARD) {
-            pendingClipPush = true
+            setPendingClipPush(true)
             clipPushAttempts = 0
             lastClipPushAttemptMs = 0L
             scope.launch {
@@ -223,10 +268,10 @@ class BackgroundSyncService : Service() {
                         // the next tick reprobes instead of trusting a
                         // dead URL.
                         activeBaseUrl = rep.activeUrl.takeIf { it.isNotBlank() }
-                        val label = if (rep.conflicts > 0) {
-                            "Connected · ${rep.conflicts} conflict(s) to review"
-                        } else {
-                            "Connected to ${prefs.desktopHost.ifBlank { "PC" }} · Notes & Clipboard live"
+                        val label = when {
+                            !rep.ok -> rep.message
+                            rep.conflicts > 0 -> "Connected · ${rep.conflicts} conflict(s) to review"
+                            else -> "Connected to ${prefs.desktopHost.ifBlank { "PC" }} · Notes & Clipboard live"
                         }
                         updateNotification(label)
                     }

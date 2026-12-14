@@ -84,6 +84,14 @@ int main(int argc, char *argv[]) {
         if (QFile::exists(newConfig))
             QFile::setPermissions(newConfig,
                                   QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        // Security #13: the legacy config can linger beside the new one
+        // (e.g. when the new config already existed, so migration never
+        // ran), still holding the API key at a permissive mode. Tighten
+        // it whenever it exists, regardless of whether the new config
+        // existed. Tighten, don't destroy: leave the file in place.
+        if (QFile::exists(oldConfig))
+            QFile::setPermissions(oldConfig,
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
     QQuickStyle::setStyle(QStringLiteral("Material"));

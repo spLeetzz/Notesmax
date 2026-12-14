@@ -306,10 +306,6 @@ void MarkdownHighlighter::rebuildFormats() {
     m_heading5Format = scaledHeadingFormat(1.05);
     m_heading6Format = scaledHeadingFormat(1.0);
 
-    m_headingFormat = QTextCharFormat();
-    m_headingFormat.setForeground(text);
-    m_headingFormat.setFontWeight(QFont::Bold);
-
     m_boldFormat = QTextCharFormat();
     m_boldFormat.setFontWeight(QFont::Bold);
 
@@ -620,9 +616,6 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         static const QRegularExpression headingRe(QStringLiteral("^(\\s{0,3})(#{1,6})(\\s+)(.*)$"));
         const QRegularExpressionMatch heading = headingRe.match(text);
         if (heading.hasMatch()) {
-            setFormat(0, heading.capturedLength(1) + heading.capturedLength(2)
-                             + heading.capturedLength(3),
-                      markerFmt);
             const QTextCharFormat &headingFormat =
                 heading.capturedLength(2) == 1 ? m_heading1Format
                 : heading.capturedLength(2) == 2
@@ -632,6 +625,16 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
                         : heading.capturedLength(2) == 4
                             ? m_heading4Format
                             : heading.capturedLength(2) == 5 ? m_heading5Format : m_heading6Format;
+            // On the caret line the shown '#' takes the heading's font, so
+            // its scaled size (points or pixels) matches the heading text
+            // instead of sitting shrunken beside it; its marker foreground
+            // is kept. Off the caret line the hidden marker is unchanged.
+            QTextCharFormat headingMarkerFormat = markerFmt;
+            if (caretHere)
+                headingMarkerFormat.setFont(headingFormat.font());
+            setFormat(0, heading.capturedLength(1) + heading.capturedLength(2)
+                             + heading.capturedLength(3),
+                      headingMarkerFormat);
             setFormat(heading.capturedStart(4), heading.capturedLength(4), headingFormat);
             return;
         }
@@ -641,7 +644,7 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         static const QRegularExpression quoteRe(QStringLiteral("^(\\s*>+\\s?)(.*)$"));
         const QRegularExpressionMatch quote = quoteRe.match(text);
         if (quote.hasMatch()) {
-            setFormat(0, quote.capturedLength(1), m_markerFormat);
+            setFormat(0, quote.capturedLength(1), markerFmt);
             setFormat(quote.capturedStart(2), quote.capturedLength(2), m_quoteFormat);
         }
     }
@@ -652,18 +655,19 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
             QStringLiteral("^(\\s*(?:[-+*]|\\d+[.)])\\s+)(.*)$"));
         const QRegularExpressionMatch list = listRe.match(text);
         if (list.hasMatch())
-            setFormat(0, list.capturedLength(1), m_markerFormat);
+            setFormat(0, list.capturedLength(1), markerFmt);
     }
 
-    // A done checkbox strikes its text, but the checkbox itself stays plain
-    // and readable, so it can be unticked where it sits.
+    // A done checkbox strikes its text. The checkbox itself uses the
+    // caret-gated marker: faded where it can be unticked, hidden elsewhere
+    // like the other block markers above.
     if (firstChar == QLatin1Char('-') || firstChar == QLatin1Char('+')
             || firstChar == QLatin1Char('*')) {
         static const QRegularExpression taskRe(
             QStringLiteral("^(\\s*(?:[-+*])\\s+)(\\[(?:[xX]|\\s)\\])(\\s+)(.*)$"));
         const QRegularExpressionMatch task = taskRe.match(text);
         if (task.hasMatch()) {
-            setFormat(task.capturedStart(2), task.capturedLength(2), m_markerFormat);
+            setFormat(task.capturedStart(2), task.capturedLength(2), markerFmt);
             if (task.captured(2).at(1) == QLatin1Char('x')
                     || task.captured(2).at(1) == QLatin1Char('X'))
                 setFormat(task.capturedStart(4), task.capturedLength(4), m_completedTaskFormat);

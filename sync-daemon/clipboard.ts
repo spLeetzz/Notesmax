@@ -308,6 +308,7 @@ export class ClipboardBridge {
   private current: ClipboardItem | null = null;
   private lastKnownSha = "";
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private expiryTimer: ReturnType<typeof setInterval> | null = null;
   private readonly provider: ClipboardProvider;
   private readonly hostLabel: string;
   private readonly persistPath?: string;
@@ -334,6 +335,45 @@ export class ClipboardBridge {
     if (enableSystemClipboard && this.provider.name !== "memory") {
       this.pollOnce();
       this.pollTimer = setInterval(() => this.pollOnce(), 1200);
+    }
+    // While running, unlink the persisted clip once it passes the TTL
+    // (instead of only on next load), so expired clips do not linger
+    // at rest. Unref'd so it never keeps the process alive on its own.
+    if (this.persistPath) {
+      this.expiryTimer = setInterval(() => this.unlinkExpiredPersistedClip(), 1000);
+      (this.expiryTimer as unknown as { unref?: () => void }).unref?.();
+    }
+  }
+
+  private unlinkExpiredPersistedClip(): void {
+    if (!this.persistPath) return;
+    try {
+      let raw: string;
+      try {
+        raw = readFileSync(this.persistPath, "utf8");
+      } catch {
+        return;
+      }
+      let parsed: Partial<ClipboardItem>;
+      try {
+        parsed = JSON.parse(raw) as Partial<ClipboardItem>;
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object") return;
+      const updatedAtMs = parsed.updatedAtMs;
+      // Missing/non-finite timestamps count as expired, matching
+      // loadPersistedItem; otherwise expire strictly past the TTL.
+      if (
+        typeof updatedAtMs !== "number" ||
+        !Number.isFinite(updatedAtMs) ||
+        updatedAtMs < 0 ||
+        Date.now() - updatedAtMs > CLIPBOARD_PERSIST_TTL_MS
+      ) {
+        rmSync(this.persistPath, { force: true });
+      }
+    } catch {
+      // Best-effort expiry unlink.
     }
   }
 
@@ -370,12 +410,17 @@ export class ClipboardBridge {
       const parsed = JSON.parse(readFileSync(persistPath, "utf8")) as Partial<ClipboardItem>;
       if (!parsed || typeof parsed !== "object") return null;
       const nowMs = Date.now();
-      const updatedAtMs =
-        typeof parsed.updatedAtMs === "number" &&
-        Number.isFinite(parsed.updatedAtMs) &&
-        parsed.updatedAtMs >= 0
-          ? parsed.updatedAtMs
-          : nowMs;
+      // Missing/non-finite timestamps are expired, never fresh: a clip
+      // file with no trustworthy age must not be adopted (or kept).
+      if (
+        typeof parsed.updatedAtMs !== "number" ||
+        !Number.isFinite(parsed.updatedAtMs) ||
+        parsed.updatedAtMs < 0
+      ) {
+        dropPersistedFile();
+        return null;
+      }
+      const updatedAtMs = parsed.updatedAtMs;
       // Expired persisted clip: treat as no clip, adopt nothing, and
       // unlink the stale file best-effort rather than leaving it for a
       // later persistCurrent() to overwrite.
@@ -526,6 +571,10 @@ export class ClipboardBridge {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.expiryTimer) {
+      clearInterval(this.expiryTimer);
+      this.expiryTimer = null;
     }
     this.provider.stop?.();
   }

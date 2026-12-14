@@ -365,6 +365,13 @@ private slots:
         // Persisted open tabs from an earlier test would leak into this one.
         QSettings().remove(QStringLiteral("editor/openTabs"));
         QSettings().remove(QStringLiteral("editor/activeTabIndex"));
+        // Persisted window geometry from an earlier test's Main.qml window
+        // (Component.onDestruction saves it) would shrink this test's window.
+        QSettings().remove(QStringLiteral("window/x"));
+        QSettings().remove(QStringLiteral("window/y"));
+        QSettings().remove(QStringLiteral("window/width"));
+        QSettings().remove(QStringLiteral("window/height"));
+        QSettings().remove(QStringLiteral("window/maximized"));
         QSettings().sync();
     }
 
@@ -736,9 +743,19 @@ private slots:
         const QColor other = matchBackground(1);
         QVERIFY(current.isValid() && other.isValid() && current != other);
         QMetaObject::invokeMethod(editor, "remove", Q_ARG(int, 0), Q_ARG(int, 10));
-        // Edits debounce the search refresh; run it caret-preserving
-        // (updateSearch(false)) before asserting follow-state.
-        QMetaObject::invokeMethod(window, "updateSearch", Q_ARG(QVariant, false));
+        const int caretAfterRemove = editor->property("cursorPosition").toInt();
+        const int selectionStartAfterRemove = editor->property("selectionStart").toInt();
+        const int selectionEndAfterRemove = editor->property("selectionEnd").toInt();
+        // Real debounce path: the edit restarts searchFollowDelay (150 ms,
+        // Main.qml), which settles caret-preserving. Poll for that settle:
+        // index 1 -> 0 and first match 10 -> 0 only happen once it fires.
+        QTRY_VERIFY(!window->property("searchMatches").toList().isEmpty());
+        QTRY_VERIFY(window->property("searchMatchIndex").toInt() == 0
+                    && !window->property("searchMatches").toList().isEmpty()
+                    && window->property("searchMatches").toList().first().toInt() == 0);
+        QCOMPARE(editor->property("cursorPosition").toInt(), caretAfterRemove);
+        QCOMPARE(editor->property("selectionStart").toInt(), selectionStartAfterRemove);
+        QCOMPARE(editor->property("selectionEnd").toInt(), selectionEndAfterRemove);
         QCOMPARE(window->property("searchMatches").toList().size(), 2);
         QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         QCOMPARE(matchBackground(0), current);
@@ -746,13 +763,23 @@ private slots:
 
         // Nor does it stay behind when another match moves into its offset.
         editor->setProperty("text", QStringLiteral("foo\nab\nfoo"));
-        // Settle the debounced refresh caret-preserving, as the debounce
-        // elapsing would, so moveSearch advances from the followed match.
-        QMetaObject::invokeMethod(window, "updateSearch", Q_ARG(QVariant, false));
+        // moveSearch settles a pending follow caret-preserving, then
+        // advances from the followed match (production semantics).
         QMetaObject::invokeMethod(window, "moveSearch", Q_ARG(QVariant, 1));
         QCOMPARE(matchBackground(2), current);
         QMetaObject::invokeMethod(editor, "insert", Q_ARG(int, 0), Q_ARG(QString, QStringLiteral("abcdefg")));
-        QMetaObject::invokeMethod(window, "updateSearch", Q_ARG(QVariant, false));
+        const int caretAfterInsert = editor->property("cursorPosition").toInt();
+        const int selectionStartAfterInsert = editor->property("selectionStart").toInt();
+        const int selectionEndAfterInsert = editor->property("selectionEnd").toInt();
+        // Same real follow settle after the insert: first match moves to
+        // the inserted prefix length only once searchFollowDelay fires.
+        QTRY_VERIFY(!window->property("searchMatches").toList().isEmpty());
+        QTRY_VERIFY(!window->property("searchMatches").toList().isEmpty()
+                    && window->property("searchMatches").toList().first().toInt() == 7
+                    && window->property("searchMatchIndex").toInt() == 0);
+        QCOMPARE(editor->property("cursorPosition").toInt(), caretAfterInsert);
+        QCOMPARE(editor->property("selectionStart").toInt(), selectionStartAfterInsert);
+        QCOMPARE(editor->property("selectionEnd").toInt(), selectionEndAfterInsert);
         QCOMPARE(window->property("searchMatches").toList().first().toInt(), 7);
         QCOMPARE(matchBackground(2), other);
 
@@ -2480,6 +2507,7 @@ private slots:
         QVERIFY(vaultDir.isValid());
         writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
         qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
 
         Backend backend;
         QQmlEngine engine;
@@ -3523,6 +3551,15 @@ private slots:
 
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
+
+        // An empty temp vault has no seeded Welcome page for first-run
+        // auto-open to file the blank editor under: the document stays
+        // genuinely untitled, as this test assumes.
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
         Backend backend;
         QQmlEngine engine;
         engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
@@ -3820,6 +3857,98 @@ private slots:
         }
     }
 
+    // B103: at 720px with the sidebar open there is no readable inline
+    // room left in the footer row, so the one status label moves to a
+    // chip above the footer; at 1280px it sits inline again.
+    // footerStatusChipMode/inlineWidth are readable root properties.
+    // wordCountLabel has no objectName, so chip non-overlap with it is
+    // asserted as the chip's bottom staying above the footer band the
+    // word count is anchored in (bottomMargin 10).
+    void narrowStatusChipAt720SidebarOpen() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->setMinimumWidth(0);
+        window->setWidth(720);
+        window->setHeight(820);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->setWidth(720);
+        window->setProperty("sidebarOpen", true);
+        QTRY_COMPARE(window->width(), 720);
+        QTRY_VERIFY(window->property("sidebarOpen").toBool());
+
+        auto *slot = window->findChild<QQuickItem *>(QStringLiteral("footerStatusSlot"));
+        auto *statusLabel = window->findChild<QQuickItem *>(QStringLiteral("statusLabel"));
+        QVERIFY(slot && statusLabel);
+
+        backend.setStatus(QStringLiteral("Saved probe.md"));
+        QCOMPARE(backend.status(), QStringLiteral("Saved probe.md"));
+        QTRY_VERIFY(slot->property("visible").toBool());
+        QTRY_VERIFY(statusLabel->property("visible").toBool());
+        QCOMPARE(statusLabel->property("text").toString(), backend.status());
+
+        // Chip mode: inline room below the readable minimum, and the
+        // slot is a panel above the footer (left at sidebarWidth + 12,
+        // bottom above the footer band), not in the footer row.
+        QTRY_VERIFY(window->property("footerStatusChipMode").toBool());
+        QTRY_VERIFY(window->property("footerStatusInlineWidth").toInt()
+                    < window->property("footerStatusMinInlineWidth").toInt());
+        const qreal sidebarWidth = window->property("sidebarWidth").toReal();
+        const qreal footerHeight = window->property("footerHeight").toReal();
+        QTRY_VERIFY(slot->property("x").toReal() >= sidebarWidth + 11
+                    && slot->property("x").toReal() <= sidebarWidth + 13);
+        QTRY_VERIFY(slot->property("width").toReal()
+                        > window->property("footerStatusMinInlineWidth").toReal()
+                    && slot->property("x").toReal() + slot->property("width").toReal()
+                        <= window->width() + 1);
+        QTRY_VERIFY(slot->property("y").toReal() + slot->property("height").toReal()
+                        <= window->height() - footerHeight + 1
+                    && slot->property("y").toReal() < window->height() - footerHeight);
+        QTRY_VERIFY(statusLabel->property("width").toReal() > 0
+                    && statusLabel->property("width").toReal()
+                        <= slot->property("width").toReal() + 1);
+        const qreal chipHeight = slot->property("height").toReal();
+        QVERIFY(chipHeight > 0);
+
+        // Wide again: inline mode, slot width follows the inline
+        // binding, back in the footer row after the footer buttons,
+        // short of the word count the inline width reserves room for.
+        window->setWidth(1280);
+        window->setProperty("sidebarOpen", true);
+        QTRY_COMPARE(window->width(), 1280);
+        QTRY_VERIFY(!window->property("footerStatusChipMode").toBool());
+        QTRY_VERIFY(window->property("footerStatusInlineWidth").toInt()
+                    >= window->property("footerStatusMinInlineWidth").toInt());
+        QTRY_VERIFY(slot->property("visible").toBool());
+        QCOMPARE(statusLabel->property("text").toString(), backend.status());
+        QTRY_VERIFY(slot->property("width").toReal()
+                        >= window->property("footerStatusInlineWidth").toReal() - 1
+                    && slot->property("width").toReal()
+                        <= window->property("footerStatusInlineWidth").toReal() + 1);
+        QTRY_VERIFY(slot->property("x").toReal()
+                        > window->property("sidebarWidth").toReal());
+        QTRY_VERIFY(slot->property("x").toReal() + slot->property("width").toReal()
+                        < window->width());
+        QTRY_VERIFY(slot->property("y").toReal() + slot->property("height").toReal()
+                        > window->height() - window->property("footerHeight").toReal()
+                    && slot->property("y").toReal() + slot->property("height").toReal()
+                        <= window->height());
+        QTRY_VERIFY(slot->property("height").toReal() < chipHeight);
+        QTRY_VERIFY(statusLabel->property("width").toReal() > 0
+                    && statusLabel->property("width").toReal()
+                        <= slot->property("width").toReal() + 1);
+    }
+
     void remembersLastSaveDirectory() {
         QTemporaryDir saveDirectory;
         QVERIFY(saveDirectory.isValid());
@@ -4033,6 +4162,112 @@ private slots:
         editor->setProperty("text", QStringLiteral("theirs, edited"));
         QVERIFY(backend.editorTextChanged());
         QTRY_COMPARE(readFile(path), QByteArray("theirs, edited"));
+    }
+
+    void externalMergeCleanAndConflict() {
+        // Clean merge: disjoint line edits on both sides land together.
+        {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const QString path = directory.filePath(QStringLiteral("merged.md"));
+            writeFile(path, QByteArray("alpha\nbravo\ncharlie\ndelta"));
+
+            Backend backend;
+            QScopedPointer<QObject> editor(makeEditor(backend));
+            QVERIFY(editor);
+            backend.open(QUrl::fromLocalFile(path));
+            QVERIFY(!backend.modified());
+            QSignalSpy externalChangeSpy(&backend, &Backend::externalChangeDetected);
+
+            editor->setProperty("text", QStringLiteral("alpha mine\nbravo\ncharlie\ndelta"));
+            QVERIFY(backend.editorTextChanged());
+            writeFile(path, QByteArray("alpha\nbravo\ncharlie theirs\ndelta"));
+            QTRY_VERIFY(externalChangeSpy.count() >= 1);
+
+            backend.applyExternalMerged();
+
+            const QByteArray expected("alpha mine\nbravo\ncharlie theirs\ndelta");
+            QCOMPARE(readFile(path), expected);
+            QCOMPARE(backend.documentText(), QString::fromUtf8(expected));
+            QVERIFY(!backend.modified());
+        }
+
+        // Conflict: both sides rewrote the same line, so the saved file
+        // carries both versions between conflict markers to resolve.
+        {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const QString path = directory.filePath(QStringLiteral("conflicted.md"));
+            writeFile(path, QByteArray("alpha\nbravo\ncharlie\ndelta"));
+
+            Backend backend;
+            QScopedPointer<QObject> editor(makeEditor(backend));
+            QVERIFY(editor);
+            backend.open(QUrl::fromLocalFile(path));
+            QVERIFY(!backend.modified());
+            QSignalSpy externalChangeSpy(&backend, &Backend::externalChangeDetected);
+
+            editor->setProperty("text", QStringLiteral("alpha\nbravo mine\ncharlie\ndelta"));
+            QVERIFY(backend.editorTextChanged());
+            writeFile(path, QByteArray("alpha\nbravo theirs\ncharlie\ndelta"));
+            QTRY_VERIFY(externalChangeSpy.count() >= 1);
+
+            backend.applyExternalMerged();
+
+            const QString saved = QString::fromUtf8(readFile(path));
+            QVERIFY(saved.contains(QStringLiteral("<<<<<<< Your version")));
+            QVERIFY(saved.contains(QStringLiteral(">>>>>>> External version")));
+            QVERIFY(saved.contains(QStringLiteral("bravo mine")));
+            QVERIFY(saved.contains(QStringLiteral("bravo theirs")));
+            QCOMPARE(saved, QStringLiteral("alpha\n<<<<<<< Your version\nbravo mine\n"
+                                           "=======\nbravo theirs\n>>>>>>> External version\n"
+                                           "charlie\ndelta"));
+            QCOMPARE(backend.documentText(), saved);
+            QVERIFY(!backend.modified());
+        }
+    }
+
+    void saveExternalCopyWritesTheirsWithoutTouchingEditor() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+
+        Backend backend;
+        QScopedPointer<QObject> editor(makeEditor(backend));
+        QVERIFY(editor);
+        backend.saveAs(QUrl::fromLocalFile(path));
+        QSignalSpy externalChangeSpy(&backend, &Backend::externalChangeDetected);
+
+        editor->setProperty("text", QStringLiteral("my version"));
+        QVERIFY(backend.editorTextChanged());
+        writeFile(path, "their version");
+        QTRY_VERIFY(externalChangeSpy.count() >= 1);
+
+        const QString editorBefore = backend.documentText();
+        const bool modifiedBefore = backend.modified();
+        QVERIFY(modifiedBefore);
+
+        backend.saveExternalCopy();
+
+        const QString firstCopy =
+            directory.filePath(QStringLiteral("notes (external copy).md"));
+        QVERIFY(QFileInfo::exists(firstCopy));
+        QCOMPARE(readFile(firstCopy), QByteArray("their version"));
+        QCOMPARE(readFile(path), QByteArray("their version"));
+        QCOMPARE(backend.documentText(), editorBefore);
+        QCOMPARE(backend.modified(), modifiedBefore);
+
+        // A second copy must not replace the first; it takes the next name.
+        backend.saveExternalCopy();
+
+        const QString secondCopy =
+            directory.filePath(QStringLiteral("notes (external copy 2).md"));
+        QVERIFY(QFileInfo::exists(secondCopy));
+        QCOMPARE(readFile(secondCopy), QByteArray("their version"));
+        QCOMPARE(backend.documentText(), editorBefore);
+        QCOMPARE(backend.modified(), modifiedBefore);
+
+        backend.discardRecovery();
     }
 
     // Saving writes UTF-8 with plain line endings, so a file holding anything
@@ -4736,6 +4971,15 @@ private slots:
         });
 
         const QString baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+
+        // An empty temp vault has no seeded Welcome page for first-run
+        // auto-open to file the blank editor under: the document stays
+        // genuinely untitled, as this test assumes.
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
         Backend backend;
         backend.ai()->setDebounceMs(15);
         backend.ai()->configure(true, baseUrl, QStringLiteral("sk-inline"),
@@ -5083,6 +5327,99 @@ private slots:
                 != QColor(QStringLiteral("#4f525a")));
     }
 
+    void renderedTableFormats() {
+        QTextDocument document;
+        document.setPlainText(QStringLiteral("| Name | Value |\n"
+                                               "| --- | --- |\n"
+                                               "| alpha | 1 |\n"
+                                               "| beta | 2 |"));
+        MarkdownHighlighter highlighter(&document);
+        highlighter.setTheme(true, QStringLiteral("#101010"), QStringLiteral("#eeeeee"),
+                             QStringLiteral("#5584aa"), QStringLiteral("#23372b"));
+        document.documentLayout()->documentSize();
+
+        // Multi-block form of highlightedFormats: formats per character, per block.
+        const auto formatsForBlock = [&document](int blockNumber) {
+            const QTextBlock block = document.findBlockByNumber(blockNumber);
+            QList<QTextCharFormat> formats(block.text().length());
+            for (const QTextLayout::FormatRange &range : block.layout()->formats()) {
+                for (int i = range.start; i < range.start + range.length; ++i)
+                    formats[i] = range.format;
+            }
+            return formats;
+        };
+        const auto formatAt = [&document](int blockNumber, const QString &needle) {
+            const QTextBlock block = document.findBlockByNumber(blockNumber);
+            const int off = block.text().indexOf(needle);
+            if (off < 0)
+                return QTextCharFormat();
+            for (const QTextLayout::FormatRange &range : block.layout()->formats()) {
+                if (off >= range.start && off < range.start + range.length)
+                    return range.format;
+            }
+            return QTextCharFormat();
+        };
+        const auto pipePositions = [&document](int blockNumber) {
+            const QString text = document.findBlockByNumber(blockNumber).text();
+            QList<int> pipes;
+            for (int i = 0; i < text.size(); ++i) {
+                if (text.at(i) == QLatin1Char('|'))
+                    pipes.append(i);
+            }
+            return pipes;
+        };
+
+        // Header cells are bold on a panel background; header pipes hide off-caret.
+        const QTextCharFormat headerCell = formatAt(0, QStringLiteral("Name"));
+        QCOMPARE(headerCell.fontWeight(), int(QFont::Bold));
+        QVERIFY(headerCell.hasProperty(QTextFormat::BackgroundBrush));
+        QVERIFY(headerCell.background().color().isValid());
+        QVERIFY(headerCell.background().color() != QColor(QStringLiteral("#101010")));
+        QVERIFY(!pipePositions(0).isEmpty());
+        for (int pipe : pipePositions(0))
+            QCOMPARE(formatsForBlock(0).at(pipe).fontPointSize(), 1.0);
+
+        // The separator row is hidden off-caret, whole line.
+        for (const QTextCharFormat &format : formatsForBlock(1))
+            QCOMPARE(format.fontPointSize(), 1.0);
+
+        // Data-row pipes hide off-caret; the cell text itself stays plain.
+        for (int blockNumber : {2, 3}) {
+            QVERIFY(!pipePositions(blockNumber).isEmpty());
+            for (int pipe : pipePositions(blockNumber))
+                QCOMPARE(formatsForBlock(blockNumber).at(pipe).fontPointSize(), 1.0);
+        }
+        QVERIFY(formatAt(2, QStringLiteral("alpha")).fontWeight() != QFont::Bold);
+        QVERIFY(formatAt(3, QStringLiteral("beta")).fontWeight() != QFont::Bold);
+
+        // On the caret line the pipes show faded instead of hidden.
+        const QTextBlock dataBlock = document.findBlockByNumber(2);
+        highlighter.setCaret(dataBlock.position()
+                             + dataBlock.text().indexOf(QStringLiteral("alpha")));
+        for (int pipe : pipePositions(2)) {
+            const QTextCharFormat pipeFormat = formatsForBlock(2).at(pipe);
+            QVERIFY(pipeFormat.fontPointSize() != 1.0);
+            QVERIFY(pipeFormat.foreground().color().alphaF() < 1.0);
+        }
+
+        // The separator stays hidden while the caret is on a data row, and
+        // moving the caret onto the header fades its pipes without losing
+        // the header cells' bold panel.
+        QCOMPARE(formatsForBlock(1).constFirst().fontPointSize(), 1.0);
+        const QTextBlock headerBlock = document.findBlockByNumber(0);
+        highlighter.setCaret(headerBlock.position()
+                             + headerBlock.text().indexOf(QStringLiteral("Name")));
+        for (int pipe : pipePositions(0)) {
+            const QTextCharFormat pipeFormat = formatsForBlock(0).at(pipe);
+            QVERIFY(pipeFormat.fontPointSize() != 1.0);
+            QVERIFY(pipeFormat.foreground().color().alphaF() < 1.0);
+        }
+        QCOMPARE(formatAt(0, QStringLiteral("Name")).fontWeight(), int(QFont::Bold));
+        QVERIFY(formatAt(0, QStringLiteral("Name")).hasProperty(QTextFormat::BackgroundBrush));
+        for (int pipe : pipePositions(2))
+            QCOMPARE(formatsForBlock(2).at(pipe).fontPointSize(), 1.0);
+    }
+
     void vaultSearchTagsBacklinksAndRecent() {
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
@@ -5116,6 +5453,12 @@ private slots:
             out.sort();
             return out;
         };
+        const auto pathsInOrder = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &entry : list)
+                out << entry.toMap().value(QStringLiteral("path")).toString();
+            return out;
+        };
 
         const QVariantList bodyHit = vault.searchPages(QStringLiteral("unicornword"));
         QCOMPARE(pathsOf(bodyHit), QStringList({QStringLiteral("Inbox/Alpha.md")}));
@@ -5130,7 +5473,7 @@ private slots:
                  QStringList({QStringLiteral("Ideas/Beta.md")}));
         QCOMPARE(pathsOf(vault.outgoingLinksFor(QStringLiteral("Ideas/Beta.md"))),
                  QStringList({QStringLiteral("Inbox/Alpha.md")}));
-        QCOMPARE(pathsOf(vault.recentPages(2)),
+        QCOMPARE(pathsInOrder(vault.recentPages(2)),
                  QStringList({QStringLiteral("Ideas/Beta.md"), QStringLiteral("Inbox/Alpha.md")}));
 
         bool sawIdeasTag = false;
@@ -5164,6 +5507,394 @@ private slots:
                  QStringLiteral("Ideas/Beta.md"));
         QCOMPARE(vault.resolveWikilink(QStringLiteral("Nope"), QStringLiteral("Inbox/Alpha.md")),
                  QString());
+    }
+
+    void vaultGraphDataShape() {
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        // Empty vault (existing-but-empty dir: refresh seeds nothing):
+        // one map holding empty node and edge arrays.
+        {
+            QTemporaryDir emptyVaultDir;
+            QVERIFY(emptyVaultDir.isValid());
+            qputenv("NOTESMAX_VAULT_DIR", emptyVaultDir.path().toUtf8());
+
+            VaultManager emptyVault;
+            const QVariantList emptyGraph = emptyVault.graphData();
+            QCOMPARE(emptyGraph.size(), 1);
+            const QVariantMap emptyMap = emptyGraph.first().toMap();
+            QVERIFY(emptyMap.value(QStringLiteral("nodes")).toList().isEmpty());
+            QVERIFY(emptyMap.value(QStringLiteral("edges")).toList().isEmpty());
+        }
+
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+
+        const QDir root(vaultDir.path());
+        QVERIFY(root.mkpath(QStringLiteral("Inbox")));
+        QVERIFY(root.mkpath(QStringLiteral("Ideas")));
+        const auto writePage = [&root](const QString &rel, const QString &content) {
+            QFile file(root.filePath(rel));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(content.toUtf8());
+            file.close();
+        };
+        // Alpha links Beta twice (dedupe), Gamma once, itself (self-link
+        // excluded) and a missing page (unresolved, omitted).
+        writePage(QStringLiteral("Inbox/Alpha.md"),
+                  QStringLiteral("# Alpha\n\nSee [[Beta]] and again [[Beta]], plus [[Gamma]], "
+                                 "myself [[Alpha]] and [[MissingPage]].\n"));
+        writePage(QStringLiteral("Ideas/Beta.md"),
+                  QStringLiteral("# Beta\n\nLinks back [[Alpha]].\n"));
+        writePage(QStringLiteral("Inbox/Gamma.md"),
+                  QStringLiteral("# Gamma\n\nNo outgoing links.\n"));
+
+        VaultManager vault;
+        vault.refresh();
+
+        const QVariantList graph = vault.graphData();
+        QCOMPARE(graph.size(), 1);
+        const QVariantMap graphMap = graph.first().toMap();
+        const QVariantList nodes = graphMap.value(QStringLiteral("nodes")).toList();
+        const QVariantList edges = graphMap.value(QStringLiteral("edges")).toList();
+        QCOMPARE(nodes.size(), 3);
+
+        QHash<QString, QVariantMap> nodeByPath;
+        for (const QVariant &node : nodes)
+            nodeByPath.insert(node.toMap().value(QStringLiteral("path")).toString(), node.toMap());
+        QCOMPARE(nodeByPath.size(), 3);
+
+        const QVariantMap alpha = nodeByPath.value(QStringLiteral("Inbox/Alpha.md"));
+        QCOMPARE(alpha.value(QStringLiteral("title")).toString(), QStringLiteral("Alpha"));
+        QCOMPARE(alpha.value(QStringLiteral("collection")).toString(), QStringLiteral("Inbox"));
+        QCOMPARE(alpha.value(QStringLiteral("linksOut")).toInt(), 2);
+        QCOMPARE(alpha.value(QStringLiteral("linksIn")).toInt(), 1);
+
+        const QVariantMap beta = nodeByPath.value(QStringLiteral("Ideas/Beta.md"));
+        QCOMPARE(beta.value(QStringLiteral("title")).toString(), QStringLiteral("Beta"));
+        QCOMPARE(beta.value(QStringLiteral("collection")).toString(), QStringLiteral("Ideas"));
+        QCOMPARE(beta.value(QStringLiteral("linksOut")).toInt(), 1);
+        QCOMPARE(beta.value(QStringLiteral("linksIn")).toInt(), 1);
+
+        const QVariantMap gamma = nodeByPath.value(QStringLiteral("Inbox/Gamma.md"));
+        QCOMPARE(gamma.value(QStringLiteral("title")).toString(), QStringLiteral("Gamma"));
+        QCOMPARE(gamma.value(QStringLiteral("linksOut")).toInt(), 0);
+        QCOMPARE(gamma.value(QStringLiteral("linksIn")).toInt(), 1);
+
+        QStringList edgeList;
+        for (const QVariant &edge : edges) {
+            const QVariantMap map = edge.toMap();
+            const QString source = map.value(QStringLiteral("source")).toString();
+            const QString target = map.value(QStringLiteral("target")).toString();
+            QVERIFY(source != target);
+            edgeList << source + QStringLiteral("->") + target;
+        }
+        edgeList.sort();
+        QCOMPARE(edgeList, QStringList({QStringLiteral("Ideas/Beta.md->Inbox/Alpha.md"),
+                                        QStringLiteral("Inbox/Alpha.md->Ideas/Beta.md"),
+                                        QStringLiteral("Inbox/Alpha.md->Inbox/Gamma.md")}));
+    }
+
+    // B107 depth/case caps (scanVault): kMaxPageSegments=8 segments and
+    // case-sensitive ".md" only, for daemon-walk parity. An 8-segment
+    // page indexes (with folder/depth from its segments); 9-segment and
+    // .MD pages are excluded from scan, collections and search.
+    void vaultScanDepthAndCaseCaps() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QDir root(vaultDir.path());
+        const auto writePage = [&root](const QString &rel, const QString &content) {
+            const QString path = root.filePath(rel);
+            QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(content.toUtf8());
+            file.close();
+        };
+        writePage(QStringLiteral("Col/TopPage.md"), QStringLiteral("# TopPage\n\ntopbodytoken\n"));
+        writePage(QStringLiteral("Col/Sub/NestedPage.md"),
+                  QStringLiteral("# NestedPage\n\nnestedbodytoken\n"));
+        writePage(QStringLiteral("Col/Sub/Deeper/DeepPage.md"),
+                  QStringLiteral("# DeepPage\n\ndeepbodytoken\n"));
+        // 8 segments: Col + 6 folders + file -- the cap, still indexed.
+        writePage(QStringLiteral("Col/D1/D2/D3/D4/D5/D6/DeepEight.md"),
+                  QStringLiteral("# DeepEight\n\ndeepcap8token\n"));
+        // 9 segments: over the cap (its D7 dir is never descended).
+        writePage(QStringLiteral("Col/D1/D2/D3/D4/D5/D6/D7/DeepNine.md"),
+                  QStringLiteral("# DeepNine\n\ndeepcap9token\n"));
+        // Uppercase suffix: the scan's ".md" check is case-sensitive.
+        writePage(QStringLiteral("Col/Upper.MD"), QStringLiteral("# Upper\n\nuppercasetoken9\n"));
+
+        VaultManager vault;
+        vault.refresh();
+
+        const auto pathsOf = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &entry : list)
+                out << entry.toMap().value(QStringLiteral("path")).toString();
+            out.sort();
+            return out;
+        };
+
+        QCOMPARE(pathsOf(vault.searchPages(QStringLiteral("deepcap8token"))),
+                 QStringList({QStringLiteral("Col/D1/D2/D3/D4/D5/D6/DeepEight.md")}));
+        QVERIFY(vault.searchPages(QStringLiteral("deepcap9token")).isEmpty());
+        QVERIFY(vault.searchPages(QStringLiteral("uppercasetoken9")).isEmpty());
+        QVERIFY(vault.searchPages(QStringLiteral("DeepNine")).isEmpty());
+
+        QVariantMap colCollection;
+        for (const QVariant &entry : vault.collections()) {
+            if (entry.toMap().value(QStringLiteral("name")).toString() == QStringLiteral("Col"))
+                colCollection = entry.toMap();
+        }
+        QVERIFY(!colCollection.isEmpty());
+        const QVariantList pages = colCollection.value(QStringLiteral("pages")).toList();
+        QCOMPARE(pathsOf(pages),
+                 QStringList({QStringLiteral("Col/D1/D2/D3/D4/D5/D6/DeepEight.md"),
+                              QStringLiteral("Col/Sub/Deeper/DeepPage.md"),
+                              QStringLiteral("Col/Sub/NestedPage.md"),
+                              QStringLiteral("Col/TopPage.md")}));
+
+        const auto pageByPath = [&pages](const QString &path) {
+            for (const QVariant &entry : pages) {
+                const QVariantMap map = entry.toMap();
+                if (map.value(QStringLiteral("path")).toString() == path)
+                    return map;
+            }
+            return QVariantMap();
+        };
+        const QVariantMap top = pageByPath(QStringLiteral("Col/TopPage.md"));
+        QCOMPARE(top.value(QStringLiteral("folder")).toString(), QString());
+        QCOMPARE(top.value(QStringLiteral("depth")).toInt(), 0);
+        const QVariantMap nested = pageByPath(QStringLiteral("Col/Sub/NestedPage.md"));
+        QCOMPARE(nested.value(QStringLiteral("folder")).toString(), QStringLiteral("Sub"));
+        QCOMPARE(nested.value(QStringLiteral("depth")).toInt(), 1);
+        const QVariantMap deeper = pageByPath(QStringLiteral("Col/Sub/Deeper/DeepPage.md"));
+        QCOMPARE(deeper.value(QStringLiteral("folder")).toString(), QStringLiteral("Sub/Deeper"));
+        QCOMPARE(deeper.value(QStringLiteral("depth")).toInt(), 2);
+        const QVariantMap deepEight = pageByPath(QStringLiteral("Col/D1/D2/D3/D4/D5/D6/DeepEight.md"));
+        QCOMPARE(deepEight.value(QStringLiteral("title")).toString(), QStringLiteral("DeepEight"));
+        QCOMPARE(deepEight.value(QStringLiteral("folder")).toString(),
+                 QStringLiteral("D1/D2/D3/D4/D5/D6"));
+        QCOMPARE(deepEight.value(QStringLiteral("depth")).toInt(), 6);
+    }
+
+    // B30 fence-aware rename: links inside fenced code blocks are code
+    // samples, not links. renamePage must rewrite only outside-fence
+    // segments and copy fence segments (delimiters, info strings,
+    // interiors) byte-for-byte (rewriteBody, vaultmanager.cpp).
+    void renamePagePreservesFencedLinks() {
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        const auto writePage = [](const QDir &root, const QString &rel, const QString &content) {
+            QFile file(root.filePath(rel));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(content.toUtf8());
+            file.close();
+        };
+        const auto freshVault = [&writePage](QTemporaryDir &dir, const QString &linkRel,
+                                             const QString &linkBody) {
+            QVERIFY(dir.isValid());
+            qputenv("NOTESMAX_VAULT_DIR", dir.path().toUtf8());
+            const QDir root(dir.path());
+            QVERIFY(root.mkpath(QStringLiteral("Inbox")));
+            writePage(root, QStringLiteral("Inbox/Old.md"), QStringLiteral("# Old\n"));
+            writePage(root, linkRel, linkBody);
+        };
+
+        // Backtick fence: wikilink and markdown link inside preserved,
+        // the same links outside rewritten.
+        {
+            QTemporaryDir dir;
+            freshVault(dir, QStringLiteral("Inbox/Link.md"),
+                       QStringLiteral("# Link\n\nOutside [[Old]] and [md](Old.md).\n\n"
+                                      "```\n[[Old]] and [md](Old.md)\n```\n\nAfter [[Old]].\n"));
+            VaultManager vault;
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("Inbox/New.md"))));
+            QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("Inbox/Old.md"))));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Link.md"))),
+                     QByteArray("# Link\n\nOutside [[New]] and [md](New.md).\n\n"
+                                "```\n[[Old]] and [md](Old.md)\n```\n\nAfter [[New]].\n"));
+        }
+
+        // Tilde fence.
+        {
+            QTemporaryDir dir;
+            freshVault(dir, QStringLiteral("Inbox/Link.md"),
+                       QStringLiteral("# Link\n\n~~~\n[[Old]]\n~~~\nOutside [[Old]].\n"));
+            VaultManager vault;
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Link.md"))),
+                     QByteArray("# Link\n\n~~~\n[[Old]]\n~~~\nOutside [[New]].\n"));
+        }
+
+        // Unclosed fence runs to EOF.
+        {
+            QTemporaryDir dir;
+            freshVault(dir, QStringLiteral("Inbox/Link.md"),
+                       QStringLiteral("# Link\n\nOutside [[Old]].\n\n```\n[[Old]]\n[[Old]]\n"));
+            VaultManager vault;
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Link.md"))),
+                     QByteArray("# Link\n\nOutside [[New]].\n\n```\n[[Old]]\n[[Old]]\n"));
+        }
+
+        // Indented fence opens (trimmed line); a list-marker line does
+        // not -- the trimmed-line rule shared with stripFencedCodeBlocks
+        // means "- ```" is prose, its [[Old]] rewrites, and the bare
+        // ``` below it opens an unclosed fence to EOF.
+        {
+            QTemporaryDir dir;
+            freshVault(dir, QStringLiteral("Inbox/Indented.md"),
+                       QStringLiteral("  ```\n[[Old]]\n  ```\nOutside [[Old]].\n"));
+            const QDir root(dir.path());
+            writePage(root, QStringLiteral("Inbox/Listed.md"),
+                      QStringLiteral("- ```\n[[Old]]\n```\n"));
+            VaultManager vault;
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Indented.md"))),
+                     QByteArray("  ```\n[[Old]]\n  ```\nOutside [[New]].\n"));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Listed.md"))),
+                     QByteArray("- ```\n[[New]]\n```\n"));
+        }
+
+        // Longer-run opener: a shorter inner run (and the other marker)
+        // does not close it; only a run at least as long does.
+        {
+            QTemporaryDir dir;
+            freshVault(dir, QStringLiteral("Inbox/Link.md"),
+                       QStringLiteral("````\n[[Old]]\n```\n[[Old]]\n~~~\n````\nOutside [[Old]].\n"));
+            VaultManager vault;
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Link.md"))),
+                     QByteArray("````\n[[Old]]\n```\n[[Old]]\n~~~\n````\nOutside [[New]].\n"));
+        }
+
+        // Info string rides the fence segment verbatim, even when it
+        // itself names the renamed page.
+        {
+            QTemporaryDir dir;
+            freshVault(dir, QStringLiteral("Inbox/Link.md"),
+                       QStringLiteral("```Old\n[[Old]]\n```\nOutside [[Old]].\n"));
+            VaultManager vault;
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Link.md"))),
+                     QByteArray("```Old\n[[Old]]\n```\nOutside [[New]].\n"));
+        }
+
+        // Fence-only matches: the linking file is byte-identical after
+        // the rename and gains no history snapshot (processFile returns
+        // before snapshotForHistory when nothing rewrote).
+        {
+            QTemporaryDir dir;
+            const QByteArray original("```\n[[Old]] and [md](Old.md)\n```\n");
+            freshVault(dir, QStringLiteral("Inbox/Link.md"), QString::fromUtf8(original));
+            VaultManager vault;
+            const int historyBefore = vault.pageHistory(QStringLiteral("Inbox/Link.md")).size();
+            QCOMPARE(historyBefore, 0);
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Link.md"))), original);
+            QCOMPARE(vault.pageHistory(QStringLiteral("Inbox/Link.md")).size(), historyBefore);
+        }
+
+        // CRLF body: fence detection on trimmed lines still applies and
+        // every CRLF survives the rewrite byte-for-byte.
+        {
+            QTemporaryDir dir;
+            freshVault(dir, QStringLiteral("Inbox/Link.md"),
+                       QStringLiteral("# Link\r\n\r\nOutside [[Old]] and [md](Old.md).\r\n\r\n"
+                                      "```\r\n[[Old]]\r\n```\r\n"));
+            VaultManager vault;
+            QVERIFY(vault.renamePage(QStringLiteral("Inbox/Old.md"), QStringLiteral("New")));
+            QCOMPARE(readFile(dir.filePath(QStringLiteral("Inbox/Link.md"))),
+                     QByteArray(QStringLiteral("# Link\r\n\r\nOutside [[New]] and [md](New.md).\r\n\r\n"
+                                               "```\r\n[[Old]]\r\n```\r\n")
+                                    .toUtf8()));
+        }
+    }
+
+    void vaultSearchRankingMatchedInAndOperators() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QDir root(vaultDir.path());
+        QVERIFY(root.mkpath(QStringLiteral("Inbox")));
+        QVERIFY(root.mkpath(QStringLiteral("QuixoticNotes")));
+        const auto writePage = [&root](const QString &rel, const QString &content) {
+            QFile file(root.filePath(rel));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(content.toUtf8());
+            file.close();
+        };
+        // One page per hit field for "quixotic" (heading, tag, collection,
+        // body), kept free of the term in every other field. Two extra words
+        // exist only to drive negation and multi-term AND below.
+        writePage(QStringLiteral("Inbox/TitlePage.md"),
+                  QStringLiteral("# Quixotic Title\n\nalphamarker plain body\n"));
+        writePage(QStringLiteral("Inbox/TagPage.md"),
+                  QStringLiteral("# Tag Page\n\nTagged note #quixotic excludedword\n"));
+        writePage(QStringLiteral("QuixoticNotes/PathPage.md"),
+                  QStringLiteral("# Path Page\n\nplain body words\n"));
+        writePage(QStringLiteral("Inbox/BodyPage.md"),
+                  QStringLiteral("# Body Page\n\nBody mentions quixotic and alphamarker here.\n"));
+
+        VaultManager vault;
+        vault.refresh();
+
+        const auto pathsInOrder = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &entry : list)
+                out << entry.toMap().value(QStringLiteral("path")).toString();
+            return out;
+        };
+        const auto matchedInInOrder = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &entry : list)
+                out << entry.toMap().value(QStringLiteral("matchedIn")).toString();
+            return out;
+        };
+
+        // Ranked title, then tag, then path, then body, unsorted.
+        const QVariantList ranked = vault.searchPages(QStringLiteral("quixotic"));
+        QCOMPARE(pathsInOrder(ranked),
+                 QStringList({QStringLiteral("Inbox/TitlePage.md"),
+                              QStringLiteral("Inbox/TagPage.md"),
+                              QStringLiteral("QuixoticNotes/PathPage.md"),
+                              QStringLiteral("Inbox/BodyPage.md")}));
+        QCOMPARE(matchedInInOrder(ranked),
+                 QStringList({QStringLiteral("title"), QStringLiteral("tag"),
+                              QStringLiteral("path"), QStringLiteral("body")}));
+
+        // tag: reaches tag matches only, even where the term is in a title or body.
+        const QVariantList tagOnly = vault.searchPages(QStringLiteral("tag:quixotic"));
+        QCOMPARE(pathsInOrder(tagOnly), QStringList({QStringLiteral("Inbox/TagPage.md")}));
+        QCOMPARE(matchedInInOrder(tagOnly), QStringList({QStringLiteral("tag")}));
+
+        // A negated term excludes only the page carrying it.
+        const QVariantList notExcluded =
+            vault.searchPages(QStringLiteral("quixotic -excludedword"));
+        QCOMPARE(pathsInOrder(notExcluded),
+                 QStringList({QStringLiteral("Inbox/TitlePage.md"),
+                              QStringLiteral("QuixoticNotes/PathPage.md"),
+                              QStringLiteral("Inbox/BodyPage.md")}));
+        QCOMPARE(matchedInInOrder(notExcluded),
+                 QStringList({QStringLiteral("title"), QStringLiteral("path"),
+                              QStringLiteral("body")}));
+
+        // Positive terms are ANDed: only pages matching both survive.
+        const QVariantList bothTerms =
+            vault.searchPages(QStringLiteral("quixotic alphamarker"));
+        QCOMPARE(pathsInOrder(bothTerms),
+                 QStringList({QStringLiteral("Inbox/TitlePage.md"),
+                              QStringLiteral("Inbox/BodyPage.md")}));
+        QCOMPARE(matchedInInOrder(bothTerms),
+                 QStringList({QStringLiteral("title"), QStringLiteral("body")}));
     }
 
     void backendTabsHistoryAndModifiedGuard() {
@@ -5375,6 +6106,169 @@ private slots:
         ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }
 
+    void aiHttp400OmitsReasoningEffortAndRetries() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        QStringList seenBodies;
+        const auto respond = [](QTcpSocket *sock, int status, const char *statusText,
+                                const QByteArray &payload) {
+            QByteArray response;
+            response.append("HTTP/1.1 ");
+            response.append(QByteArray::number(status));
+            response.append(' ');
+            response.append(statusText);
+            response.append("\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                            "Content-Length: ");
+            response.append(QByteArray::number(payload.size()));
+            response.append("\r\n\r\n");
+            response.append(payload);
+            sock->write(response);
+            sock->flush();
+            sock->disconnectFromHost();
+        };
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &completionRequests, &seenBodies, &respond]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    respond(sock, 200, "OK", R"({"data":[{"id":"fast-writer-model"}]})");
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                const QByteArray body = buf->mid(headerEnd + 4);
+                if (body.size() < contentLength)
+                    return;
+                ++completionRequests;
+                seenBodies << QString::fromUtf8(body);
+                if (completionRequests == 1) {
+                    // The provider rejects the explicit effort by name.
+                    respond(sock, 400, "Bad Request",
+                            R"({"error":{"message":"reasoning_effort is not supported","param":"reasoning_effort"}})");
+                } else {
+                    const QJsonObject respObj{
+                        {QStringLiteral("choices"), QJsonArray{QJsonObject{
+                            {QStringLiteral("message"), QJsonObject{
+                                {QStringLiteral("role"), QStringLiteral("assistant")},
+                                {QStringLiteral("content"), QStringLiteral(" eventually fast")}}}}}}};
+                    respond(sock, 200, "OK", QJsonDocument(respObj).toJson(QJsonDocument::Compact));
+                }
+                delete buf;
+            });
+        });
+
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->setDebounceMs(15);
+        ai->setReasoningMode(QStringLiteral("low"));
+        ai->configure(true, baseUrl, QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+
+        const QString text = QStringLiteral("I need to think");
+        ai->onDocumentEdited(text, text.size(), false, true);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral(" eventually fast"));
+        QCOMPARE(completionRequests, 2);
+        QCOMPARE(seenBodies.size(), 2);
+        QVERIFY(seenBodies.at(0).contains(QStringLiteral("\"reasoning_effort\":\"low\"")));
+        QVERIFY(!seenBodies.at(1).contains(QStringLiteral("reasoning_effort")));
+        QVERIFY(!seenBodies.at(0).contains(QStringLiteral("temperature")));
+        QVERIFY(!seenBodies.at(0).contains(QStringLiteral("max_tokens")));
+        QCOMPARE(ai->lastError(), QString());
+
+        // The retried spot is not negative-cached: editing the same spot again fires.
+        ai->onDocumentEdited(text, text.size(), false, true);
+        QTRY_COMPARE(completionRequests, 3);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral(" eventually fast"));
+
+        ai->setReasoningMode(QStringLiteral("auto"));
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiDismissWithoutSuggestionDoesNotPoison() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        const auto respond = [](QTcpSocket *sock, const QString &content) {
+            const QJsonObject respObj{
+                {QStringLiteral("choices"), QJsonArray{QJsonObject{
+                    {QStringLiteral("message"), QJsonObject{
+                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                        {QStringLiteral("content"), content}}}}}}};
+            const QByteArray payload = QJsonDocument(respObj).toJson(QJsonDocument::Compact);
+            const QByteArray response =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+            sock->write(response);
+            sock->flush();
+            sock->disconnectFromHost();
+        };
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &completionRequests, &respond]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[{"id":"fast-writer-model"}]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                const QByteArray body = buf->mid(headerEnd + 4);
+                if (body.size() < contentLength)
+                    return;
+                ++completionRequests;
+                respond(sock, QStringLiteral(" eventually fast"));
+                delete buf;
+            });
+        });
+
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->setDebounceMs(15);
+        ai->configure(true, baseUrl, QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+
+        // Nothing pending and no ghost showing: dismissing must cache nothing.
+        QVERIFY(!ai->hasSuggestion());
+        ai->dismiss();
+        QVERIFY(!ai->hasSuggestion());
+
+        const QString text = QStringLiteral("I need to think");
+        ai->onDocumentEdited(text, text.size(), false, true);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral(" eventually fast"));
+        QCOMPARE(completionRequests, 1);
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
     void aiStreamingGhostPreviewHoldsBackThink() {
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost, 0));
@@ -5432,6 +6326,199 @@ private slots:
         QVERIFY(seenBody.contains(QStringLiteral("\"stream\":true")));
         QVERIFY(!seenBody.contains(QStringLiteral("temperature")));
         QVERIFY(!seenBody.contains(QStringLiteral("max_tokens")));
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiProvisionalAcceptGating() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        bool firstChunkSent = false;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &completionRequests, &firstChunkSent]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                if (buf->mid(headerEnd + 4).size() < contentLength)
+                    return;
+                const int requestNumber = ++completionRequests;
+                sock->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                if (requestNumber == 1) {
+                    sock->write(R"(data: {"choices":[{"delta":{"content":"ghos"}}]})" "\n\n");
+                    sock->flush();
+                    firstChunkSent = true;
+                    QTimer::singleShot(800, sock, [sock]() {
+                        sock->write(R"(data: {"choices":[{"delta":{"content":"t continued stream"}}]})" "\n\n");
+                        sock->flush();
+                    });
+                    QTimer::singleShot(1600, sock, [sock]() {
+                        sock->write("data: [DONE]\n\n");
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    });
+                } else {
+                    sock->write(R"(data: {"choices":[{"delta":{"content":"settled full text"}}]})" "\n\n");
+                    sock->flush();
+                    QTimer::singleShot(400, sock, [sock]() {
+                        sock->write("data: [DONE]\n\n");
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    });
+                }
+                delete buf;
+            });
+        });
+
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->setDebounceMs(15);
+        ai->configure(true, QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+                      QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+
+        ai->onDocumentEdited(QStringLiteral("Say "), 4, false, true);
+        QTRY_VERIFY(firstChunkSent);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral("ghos"));
+        QVERIFY(ai->provisional());
+        QVERIFY(ai->loading());
+
+        // No word boundary in the preview yet: both accept paths refuse
+        // the partial token and leave the ghost intact.
+        QCOMPARE(ai->takeFullSuggestion(), QString());
+        QCOMPARE(ai->suggestion(), QStringLiteral("ghos"));
+        QCOMPARE(ai->takeNextWord(), QString());
+        QCOMPARE(ai->suggestion(), QStringLiteral("ghos"));
+        QVERIFY(ai->provisional());
+
+        // With a boundary in the preview the first word is stable enough
+        // to accept mid-stream; the full accept still is not.
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral("ghost continued stream"));
+        QVERIFY(ai->provisional());
+        QCOMPARE(ai->takeFullSuggestion(), QString());
+        QCOMPARE(ai->suggestion(), QStringLiteral("ghost continued stream"));
+        QCOMPARE(ai->takeNextWord(), QStringLiteral("ghost"));
+        QCOMPARE(ai->suggestion(), QStringLiteral(" continued stream"));
+        QVERIFY(!ai->provisional());
+
+        // Accepting the word stops that request, so the settled-full
+        // accept uses a second completion that runs to [DONE].
+        ai->finishAccept(QStringLiteral("Say ghost"), 9, false, true);
+        ai->onDocumentEdited(QStringLiteral("Say ghost, please "), 18, false, true);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral("settled full text"));
+        QTRY_VERIFY(!ai->provisional());
+        QCOMPARE(ai->takeFullSuggestion(), QStringLiteral("settled full text"));
+        QVERIFY(!ai->hasSuggestion());
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiStreamingTypeAheadSettlesProvisional() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &completionRequests]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                if (buf->mid(headerEnd + 4).size() < contentLength)
+                    return;
+                const int requestNumber = ++completionRequests;
+                sock->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                // Request 2 runs after request 1's text was accepted into the
+                // document prefix; repeating that payload would be stripped
+                // as a prefix echo by sanitizeSuggestion, so it differs.
+                sock->write(requestNumber == 1
+                                ? R"(data: {"choices":[{"delta":{"content":"real answer continues"}}]})" "\n\n"
+                                : R"(data: {"choices":[{"delta":{"content":"again more text"}}]})" "\n\n");
+                sock->flush();
+                // No [DONE]: the stream stays live until the client aborts it.
+                delete buf;
+            });
+        });
+
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->setDebounceMs(15);
+        ai->configure(true, QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+                      QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+
+        ai->onDocumentEdited(QStringLiteral("Say "), 4, false, true);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral("real answer continues"));
+        QVERIFY(ai->isProvisional());
+        QVERIFY(ai->loading());
+        QCOMPARE(completionRequests, 1);
+
+        // Negative control: a live preview still refuses the full accept.
+        QCOMPARE(ai->takeFullSuggestion(), QString());
+        QCOMPARE(ai->suggestion(), QStringLiteral("real answer continues"));
+        QVERIFY(ai->isProvisional());
+
+        // Typing ahead into the ghost stops the stream and settles the
+        // remainder, with no new request.
+        ai->onDocumentEdited(QStringLiteral("Say real"), 8, false, true);
+        QCOMPARE(ai->suggestion(), QStringLiteral(" answer continues"));
+        QVERIFY(!ai->isProvisional());
+        QVERIFY(!ai->loading());
+        QCOMPARE(completionRequests, 1);
+        QCOMPARE(ai->takeFullSuggestion(), QStringLiteral(" answer continues"));
+        QVERIFY(!ai->hasSuggestion());
+
+        // Twin leg: the QML full-accept path re-triggers at the new caret,
+        // and a mid-stream word accept settles its remainder the same way.
+        ai->finishAccept(QStringLiteral("Say real answer continues"), 25, false, true);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral("again more text"));
+        QVERIFY(ai->isProvisional());
+        QCOMPARE(completionRequests, 2);
+        QCOMPARE(ai->takeNextWord(), QStringLiteral("again"));
+        QCOMPARE(ai->suggestion(), QStringLiteral(" more text"));
+        QVERIFY(!ai->isProvisional());
+        ai->finishAccept(QStringLiteral("Say real answer continuesagain"), 30, false, true);
+        QCOMPARE(ai->takeFullSuggestion(), QStringLiteral(" more text"));
+        QVERIFY(!ai->hasSuggestion());
 
         ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }
@@ -5549,6 +6636,15 @@ private slots:
     }
 
     void wikiCompletionPopupInsertsTitle() {
+        // An empty temp vault has no seeded Welcome page for first-run
+        // auto-open to file the blank editor under: the document stays
+        // genuinely untitled, as this test assumes. The WikiTestPage
+        // below is created in this vault by createPage itself.
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
         Backend backend;
         const QUrl pageUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
                                                          QStringLiteral("WikiTestPage"));
@@ -5584,6 +6680,458 @@ private slots:
 
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(backend.documentText(), QStringLiteral("see [[WikiTestPage]]"));
+    }
+
+    void quickSwitchPaletteOpensAndAccepts() {
+        Backend backend;
+        const QUrl targetUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                           QStringLiteral("PaletteTargetPage"));
+        const QUrl decoyUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                          QStringLiteral("PaletteDecoyPage"));
+        const QString targetPath = targetUrl.toLocalFile();
+        const QString decoyPath = decoyUrl.toLocalFile();
+        QVERIFY(!targetPath.isEmpty() && !decoyPath.isEmpty());
+        backend.vault()->refresh();
+        const auto cleanupPages = qScopeGuard([&targetPath, &decoyPath]() {
+            QFile::remove(targetPath);
+            QFile::remove(decoyPath);
+        });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        auto *palette = window->findChild<QQuickItem *>(QStringLiteral("quickSwitchPalette"));
+        auto *input = window->findChild<QQuickItem *>(QStringLiteral("quickSwitchInput"));
+        auto *list = window->findChild<QQuickItem *>(QStringLiteral("quickSwitchList"));
+        QVERIFY(editor && palette && input && list);
+        QVERIFY(QMetaObject::invokeMethod(editor, "forceActiveFocus"));
+        QTRY_VERIFY(editor->hasActiveFocus());
+        QVERIFY(!palette->property("paletteOpen").toBool());
+
+        const auto paletteTitles = [&palette]() {
+            QStringList titles;
+            for (const QVariant &entry : palette->property("paletteItems").toList())
+                titles << entry.toMap().value(QStringLiteral("title")).toString();
+            return titles;
+        };
+
+        // Ctrl+Shift+O toggles the palette (WindowShortcut, as Ctrl+F above).
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(palette->property("paletteOpen").toBool());
+        QTRY_VERIFY(input->hasActiveFocus());
+        // Empty query lists recents; both fresh pages are among them.
+        QTRY_VERIFY(palette->property("paletteItems").toList().size() >= 1);
+        QVERIFY(paletteTitles().contains(QStringLiteral("PaletteTargetPage")));
+        QVERIFY(paletteTitles().contains(QStringLiteral("PaletteDecoyPage")));
+
+        // Typing filters through the 120 ms debounce to the unique match.
+        for (const char ch : QByteArray("PaletteTargetPage"))
+            QTest::keyClick(window, ch);
+        QTRY_VERIFY(palette->property("paletteItems").toList().size() == 1
+                    && palette->property("paletteItems").toList().first().toMap()
+                               .value(QStringLiteral("title")).toString()
+                           == QStringLiteral("PaletteTargetPage"));
+        const QString filteredUrl = palette->property("paletteItems")
+                                        .toList().first().toMap()
+                                        .value(QStringLiteral("fileUrl")).toString();
+        QVERIFY(!filteredUrl.isEmpty());
+
+        // Down wraps within the single result; Return opens it via
+        // requestOpen and closes the palette.
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 0);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.fileUrl().toLocalFile(), QUrl(filteredUrl).toLocalFile());
+        QCOMPARE(backend.fileName(), QStringLiteral("PaletteTargetPage.md"));
+        QCOMPARE(backend.documentText(), QStringLiteral("# PaletteTargetPage\n\n"));
+        QTRY_VERIFY(!palette->property("paletteOpen").toBool());
+
+        // Esc path: reopen, Esc closes and hands focus back to the editor,
+        // leaving the opened page current.
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(palette->property("paletteOpen").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!palette->property("paletteOpen").toBool());
+        QTRY_VERIFY(editor->hasActiveFocus());
+        QCOMPARE(backend.fileUrl().toLocalFile(), QUrl(filteredUrl).toLocalFile());
+    }
+
+    // B92 identity selection: a refresh that reorders the palette must
+    // keep the selected page (paletteSelectedPath), not the index
+    // occupant, and an empty -> non-empty refresh must leave Enter live.
+    void paletteSelectionSurvivesRefresh() {
+        Backend backend;
+        const QUrl alphaUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                          QStringLiteral("PaletteIdAlphaPage"));
+        QTest::qWait(5);
+        const QUrl betaUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                         QStringLiteral("PaletteIdBetaPage"));
+        const QString alphaPath = alphaUrl.toLocalFile();
+        const QString betaPath = betaUrl.toLocalFile();
+        QString gammaPath;
+        QString latePath;
+        QVERIFY(!alphaPath.isEmpty() && !betaPath.isEmpty());
+        backend.vault()->refresh();
+        const auto cleanupPages = qScopeGuard([&alphaPath, &betaPath, &gammaPath, &latePath]() {
+            QFile::remove(alphaPath);
+            QFile::remove(betaPath);
+            if (!gammaPath.isEmpty())
+                QFile::remove(gammaPath);
+            if (!latePath.isEmpty())
+                QFile::remove(latePath);
+        });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        auto *palette = window->findChild<QQuickItem *>(QStringLiteral("quickSwitchPalette"));
+        auto *input = window->findChild<QQuickItem *>(QStringLiteral("quickSwitchInput"));
+        auto *list = window->findChild<QQuickItem *>(QStringLiteral("quickSwitchList"));
+        QVERIFY(editor && palette && input && list);
+        QVERIFY(QMetaObject::invokeMethod(editor, "forceActiveFocus"));
+        QTRY_VERIFY(editor->hasActiveFocus());
+
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(palette->property("paletteOpen").toBool());
+        QTRY_VERIFY(input->hasActiveFocus());
+        QTRY_VERIFY(palette->property("paletteItems").toList().size() >= 2);
+        const QVariantList beforeItems = palette->property("paletteItems").toList();
+        const QString firstUrl = beforeItems.at(0).toMap().value(QStringLiteral("fileUrl")).toString();
+        const QString selectedUrl = beforeItems.at(1).toMap().value(QStringLiteral("fileUrl")).toString();
+        QVERIFY(!firstUrl.isEmpty() && !selectedUrl.isEmpty() && firstUrl != selectedUrl);
+        QCOMPARE(palette->property("paletteSelectedPath").toString(), firstUrl);
+
+        // Select the second item by identity, not just by index.
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 1);
+        QCOMPARE(palette->property("paletteSelectedPath").toString(), selectedUrl);
+
+        // Adding a page fires vaultChanged and pends a debounce refresh
+        // that reorders the recents. Activate immediately: whether the
+        // refresh has settled (selection followed by identity) or is
+        // still pending (activatePaletteItem pre-captures the selected
+        // path before flushing it), the originally selected page must
+        // open, not whoever now sits at index 1.
+        QTest::qWait(5);
+        const QUrl gammaUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                          QStringLiteral("PaletteIdGammaPage"));
+        gammaPath = gammaUrl.toLocalFile();
+        QVERIFY(!gammaPath.isEmpty());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.fileUrl().toLocalFile(), QUrl(selectedUrl).toLocalFile());
+        QCOMPARE(backend.fileName(), QFileInfo(QUrl(selectedUrl).toLocalFile()).fileName());
+        QTRY_VERIFY(!palette->property("paletteOpen").toBool());
+
+        // Empty -> non-empty transition: a no-match query empties the
+        // list and clears the selection; creating the matching page
+        // repopulates it and Enter must open that page, not stay dead.
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(palette->property("paletteOpen").toBool());
+        QTRY_VERIFY(input->hasActiveFocus());
+        for (const char ch : QByteArray("PaletteIdNoSuchPageZZZ"))
+            QTest::keyClick(window, ch);
+        QTRY_VERIFY(palette->property("paletteItems").toList().isEmpty());
+        QCOMPARE(palette->property("paletteSelectedPath").toString(), QString());
+        QCOMPARE(list->property("currentIndex").toInt(), -1);
+
+        const QUrl lateUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                         QStringLiteral("PaletteIdNoSuchPageZZZ"));
+        latePath = lateUrl.toLocalFile();
+        QVERIFY(!latePath.isEmpty());
+        QTRY_VERIFY(palette->property("paletteItems").toList().size() == 1
+                    && palette->property("paletteItems").toList().first().toMap()
+                               .value(QStringLiteral("title")).toString()
+                           == QStringLiteral("PaletteIdNoSuchPageZZZ"));
+        QCOMPARE(list->property("currentIndex").toInt(), 0);
+        QCOMPARE(palette->property("paletteSelectedPath").toString(),
+                 palette->property("paletteItems").toList().first().toMap()
+                     .value(QStringLiteral("fileUrl")).toString());
+
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.fileUrl().toLocalFile(), latePath);
+        QCOMPARE(backend.fileName(), QStringLiteral("PaletteIdNoSuchPageZZZ.md"));
+        QTRY_VERIFY(!palette->property("paletteOpen").toBool());
+    }
+
+    void previewToggleShowsRenderedView() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        auto *preview = window->findChild<QQuickItem *>(QStringLiteral("previewView"));
+        QVERIFY(editor && preview);
+        QVERIFY(!window->property("previewOpen").toBool());
+        QVERIFY(editor->property("visible").toBool());
+        QVERIFY(!preview->property("visible").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(window, "togglePreview"));
+        QTRY_VERIFY(window->property("previewOpen").toBool());
+        QTRY_VERIFY(preview->property("visible").toBool());
+        QVERIFY(!editor->property("visible").toBool());
+        QTRY_VERIFY(preview->hasActiveFocus());
+
+        // The preview text is bound live to the source editor's text.
+        editor->setProperty("text", QStringLiteral("# Preview Title\n\nfirst body"));
+        QTRY_VERIFY(preview->property("text").toString().contains(QStringLiteral("Preview Title")));
+        QTRY_VERIFY(preview->property("text").toString().contains(QStringLiteral("first body")));
+        editor->setProperty("text", QStringLiteral("# Preview Title\n\nsecond body"));
+        QTRY_VERIFY(preview->property("text").toString().contains(QStringLiteral("second body")));
+
+        // Toggling back hides the preview and focuses the editor again.
+        QVERIFY(QMetaObject::invokeMethod(window, "togglePreview"));
+        QTRY_VERIFY(!window->property("previewOpen").toBool());
+        QTRY_VERIFY(editor->property("visible").toBool());
+        QVERIFY(!preview->property("visible").toBool());
+        QTRY_VERIFY(editor->hasActiveFocus());
+    }
+
+    void closeTabModifiedUntitledDialog() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString aPath = directory.filePath(QStringLiteral("A.md"));
+        const QString bPath = directory.filePath(QStringLiteral("B.md"));
+        writeFile(aPath, "alpha body\n");
+        writeFile(bPath, "beta body\n");
+
+        // Reach the state the closeTabAt dialog branch guards (active
+        // index restored, current document modified and untitled) the
+        // way prod does: loadTabs only lists the persisted tabs with no
+        // document open (backend.cpp:247-250,845-860), and the restored
+        // current document is the untitled recovery draft --
+        // attachDocument's restoreRecovery sets it with an empty
+        // fileUrl (backend.cpp:2042-2058), after which the editor's
+        // onCompleted activateTab(activeTabIndex) (Main.qml:2752-2753)
+        // refuses to switch away from the modified untitled draft
+        // (canSwitchAwayFromCurrentDocument), leaving the restored
+        // active index in place. Untitled documents have no tab of
+        // their own (syncTabWithCurrentFile), so this recovery restore
+        // is how the state is reached.
+        {
+            Backend first;
+            QVERIFY(attachTextEdit(&first));
+            first.open(QUrl::fromLocalFile(aPath));
+            first.openInTab(QUrl::fromLocalFile(bPath));
+            QCOMPARE(first.openTabs().size(), 2);
+            QCOMPARE(first.activeTabIndex(), 1);
+        }
+        {
+            // An untitled draft whose recovery snapshot outlives it.
+            Backend second;
+            QQuickTextDocument *draftDocument = attachTextEdit(&second);
+            QVERIFY(draftDocument);
+            draftDocument->textDocument()->setPlainText(QStringLiteral("draft"));
+            QVERIFY(second.editorTextChanged());
+            QVERIFY(second.modified());
+            QTest::qWait(900); // recovery timer (750 ms) writes the snapshot
+            QVERIFY(QFileInfo::exists(second.m_recoveryPath));
+        }
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        // A run that fails before Discard must not leave a draft behind.
+        const auto forgetDraft = qScopeGuard([&backend] { backend.discardRecovery(); });
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QCOMPARE(backend.openTabs().size(), 2);
+        QCOMPARE(backend.activeTabIndex(), 1);
+        QVERIFY(backend.fileUrl().isEmpty());
+        QCOMPARE(backend.documentText(), QStringLiteral("draft"));
+        QVERIFY(backend.modified());
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QObject *dialog = window->findChild<QObject *>(QStringLiteral("unsavedChangesDialog"));
+        QVERIFY(editor && dialog);
+        QSignalSpy discardSpy(dialog, SIGNAL(discardRequested()));
+
+        QVERIFY(QMetaObject::invokeMethod(window, "closeTabAt", Q_ARG(QVariant, 1)));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(backend.openTabs().size(), 2);
+        QCOMPARE(window->property("pendingAction").toString(), QStringLiteral("closeTab"));
+        QCOMPARE(window->property("pendingCloseTab").toInt(), 1);
+        QCOMPARE(backend.documentText(), QStringLiteral("draft"));
+
+        // Discard runs completePendingAction: neighbour opens, tab closes.
+        QTest::keyClick(window, Qt::Key_D);
+        QTRY_COMPARE(discardSpy.count(), 1);
+        QTRY_COMPARE(backend.openTabs().size(), 1);
+        QCOMPARE(backend.activeTabIndex(), 0);
+        QCOMPARE(backend.fileUrl().toLocalFile(), aPath);
+        QCOMPARE(backend.documentText(), QStringLiteral("alpha body\n"));
+        QCOMPARE(window->property("pendingAction").toString(), QString());
+    }
+
+    void vaultGraphDialogSmoke() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QObject *dialog = window->findChild<QObject *>(QStringLiteral("graphDialog"));
+        auto *emptyLabel = window->findChild<QQuickItem *>(QStringLiteral("graphEmptyLabel"));
+        QVERIFY(dialog && emptyLabel);
+
+        // Empty vault: the graph opens and the empty label shows.
+        QVERIFY(QMetaObject::invokeMethod(dialog, "openGraph"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTRY_VERIFY(emptyLabel->property("visible").toBool());
+
+        // With a page in the vault, reopening reloads and hides it.
+        const QUrl pageUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
+                                                         QStringLiteral("GraphSmokePage"));
+        QVERIFY(!pageUrl.isEmpty());
+        QVERIFY(QFileInfo::exists(pageUrl.toLocalFile()));
+        QVERIFY(QMetaObject::invokeMethod(dialog, "openGraph"));
+        QTRY_VERIFY(!emptyLabel->property("visible").toBool());
+        QVERIFY(dialog->property("opened").toBool());
+    }
+
+    // Home/End from a collection-header current row land on the first /
+    // last page row (stepCurrent's boundary-header large-delta path,
+    // VaultSidebar.qml). Header rows are selected by setting the
+    // ListView current index (the delegate click also collapses the
+    // section, which would hide the very pages Home must reach); the
+    // keys then go through the real treeList Keys handlers.
+    void sidebarTreeHomeEndFromHeader() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QDir root(vaultDir.path());
+        QVERIFY(root.mkpath(QStringLiteral("Inbox")));
+        QVERIFY(root.mkpath(QStringLiteral("Ideas")));
+        const auto writePage = [&root](const QString &rel, const QString &content) {
+            QFile file(root.filePath(rel));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(content.toUtf8());
+            file.close();
+        };
+        writePage(QStringLiteral("Inbox/HomeAlphaPage.md"), QStringLiteral("# HomeAlphaPage\n"));
+        writePage(QStringLiteral("Inbox/HomeBetaPage.md"), QStringLiteral("# HomeBetaPage\n"));
+        writePage(QStringLiteral("Ideas/HomeGammaPage.md"), QStringLiteral("# HomeGammaPage\n"));
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->setProperty("sidebarOpen", true);
+
+        QObject *sidebar = window->findChild<QObject *>(QStringLiteral("vaultSidebar"));
+        auto *treeList = window->findChild<QQuickItem *>(QStringLiteral("treeList"));
+        QVERIFY(sidebar && treeList);
+        // Two collection headers + three page rows, in scan order.
+        QTRY_COMPARE(sidebar->property("flatRows").toList().size(), 5);
+        const QVariantList rows = sidebar->property("flatRows").toList();
+        int firstHeader = -1;
+        int lastHeader = -1;
+        for (int i = 0; i < rows.size(); ++i) {
+            if (rows.at(i).toMap().value(QStringLiteral("kind")).toString()
+                == QStringLiteral("collection")) {
+                if (firstHeader < 0)
+                    firstHeader = i;
+                lastHeader = i;
+            }
+        }
+        QVERIFY(firstHeader == 0 && lastHeader > firstHeader && lastHeader < rows.size() - 1);
+        const QString firstPagePath =
+            rows.at(firstHeader + 1).toMap().value(QStringLiteral("path")).toString();
+        const QString lastPagePath =
+            rows.last().toMap().value(QStringLiteral("path")).toString();
+        QVERIFY(rows.at(firstHeader + 1).toMap().value(QStringLiteral("kind")).toString()
+                    == QStringLiteral("page")
+                && rows.last().toMap().value(QStringLiteral("kind")).toString()
+                       == QStringLiteral("page")
+                && firstPagePath != lastPagePath);
+
+        QVERIFY(QMetaObject::invokeMethod(treeList, "forceActiveFocus"));
+        QTRY_VERIFY(treeList->hasActiveFocus());
+
+        // Home from the first header lands on the first page row.
+        treeList->setProperty("currentIndex", firstHeader);
+        QCOMPARE(treeList->property("currentIndex").toInt(), firstHeader);
+        QTest::keyClick(window, Qt::Key_Home);
+        QTRY_COMPARE(treeList->property("currentIndex").toInt(), firstHeader + 1);
+        QCOMPARE(sidebar->property("flatRows").toList().at(firstHeader + 1).toMap()
+                     .value(QStringLiteral("path")).toString(),
+                 firstPagePath);
+
+        // End from the trailing header lands on the last page row.
+        treeList->setProperty("currentIndex", lastHeader);
+        QCOMPARE(treeList->property("currentIndex").toInt(), lastHeader);
+        QTest::keyClick(window, Qt::Key_End);
+        QTRY_COMPARE(treeList->property("currentIndex").toInt(), rows.size() - 1);
+        QCOMPARE(sidebar->property("flatRows").toList().last().toMap()
+                     .value(QStringLiteral("path")).toString(),
+                 lastPagePath);
     }
 
 private:

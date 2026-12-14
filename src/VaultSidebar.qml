@@ -19,6 +19,11 @@ Rectangle {
     property bool creatingCollection: false
     property string creatingPageIn: ""
     property string renamingPath: ""
+    property string renamingDraft: ""
+    property string renamingDraftPath: ""
+    property string newPageDraft: ""
+    property string newPageDraftCollection: ""
+    property bool newPageJustCreated: false
     property var collapsedMap: ({})
 
     property string activeDocumentText: ""
@@ -29,16 +34,43 @@ Rectangle {
     property var outgoingList: []
     property var outlineList: []
     property var searchResultsList: []
+    property int searchCurrentIndex: 0
+    property string lastSearchQuery: ""
     property var historyList: []
     property var collapsedSections: ({})
     property var touchedSections: ({})
+    property string armedDeletePath: ""
+    // Set imperatively by rebuildFlatRows(); counts every page in every
+    // collection regardless of collapse (flatRows drops collapsed pages).
+    property int totalPageCount: 0
+    property var flatRows: []
+    property var flatIndexByPath: ({})
+    property var flatIndexByKey: ({})
+    property int flatRebuildId: 0
 
     signal openPageRequested(url pageUrl)
     signal syncRequested()
     signal headingJumpRequested(int position)
     signal restoreVersionRequested(string versionId)
+    signal deletePageRequested(string path, url pageUrl)
 
     onActiveFileUrlChanged: refreshContextSections()
+    onVaultChanged: rebuildFlatRows()
+    onCollapsedMapChanged: rebuildFlatRows()
+    onCreatingPageInChanged: {
+        // Fresh intent (programmatic sets included): reset draft and
+        // arm one-shot focus before rebuild recreates the delegate.
+        // The "+" click pre-seeds draft/collection, so it lands here
+        // with a matching collection and is not reset again.
+        if (creatingPageIn.length > 0 && newPageDraftCollection !== creatingPageIn) {
+            newPageDraft = "";
+            newPageDraftCollection = creatingPageIn;
+            newPageJustCreated = true;
+        }
+        rebuildFlatRows();
+    }
+    onTextScaleChanged: if (treeList) treeList.forceLayout()
+    onSearchResultsListChanged: clampSearchCurrentIndex()
     onActiveDocumentTextChanged: {
         contextRefreshTimer.restart();
     }
@@ -58,14 +90,220 @@ Rectangle {
         onTriggered: root.refreshSearchResults()
     }
 
+    Timer {
+        id: deleteArmTimer
+        interval: 4000
+        onTriggered: root.armedDeletePath = ""
+    }
+
     function scaled(px) {
         return Math.max(1, Math.round(px * textScale));
+    }
+
+    function disarmDelete() {
+        armedDeletePath = "";
+        deleteArmTimer.stop();
     }
 
     function toggleCollapsed(colName) {
         var next = Object.assign({}, collapsedMap);
         next[colName] = !next[colName];
         collapsedMap = next;
+    }
+
+    function flatRowKey(row) {
+        if (!row)
+            return "";
+        if (row.kind === "page")
+            return "page:" + (row.path || "");
+        if (row.kind === "collection")
+            return "collection:" + (row.name || "");
+        if (row.kind === "folder")
+            return "folder:" + (row.nodePath || "");
+        if (row.kind === "newPage")
+            return "newPage:" + (row.collection || "");
+        return "";
+    }
+
+    function flatRowHeight(row) {
+        // Header height folds the old between-block gap (uniform ListView
+        // spacing is scaled(2); old layout had 4 between collections).
+        return (row && (row.kind === "collection" || row.kind === "folder")) ? root.scaled(30) : root.scaled(26);
+    }
+
+    // Imperative flatten of vault.collections into treeList rows. Rebuilt
+    // synchronously on vaultChanged/collapse/create changes; scroll and
+    // currentIndex are restored by row key afterwards instead of resetting
+    // to the top on every autosave-driven emit.
+    function rebuildFlatRows() {
+        var cols = root.vault ? (root.vault.collections || []) : [];
+        var rows = [];
+        var byPath = {};
+        var byKey = {};
+        var total = 0;
+        for (var i = 0; i < cols.length; ++i) {
+            var colName = cols[i].name || "";
+            var pages = cols[i].pages || [];
+            total += pages.length;
+            var collapsed = !!root.collapsedMap[colName];
+            var headerRow = {kind: "collection", name: colName, count: pages.length, collapsed: collapsed};
+            byKey[root.flatRowKey(headerRow)] = rows.length;
+            rows.push(headerRow);
+            if (root.creatingPageIn === colName) {
+                var newPageRow = {kind: "newPage", collection: colName};
+                byKey[root.flatRowKey(newPageRow)] = rows.length;
+                rows.push(newPageRow);
+            }
+            if (collapsed)
+                continue;
+            // Nested folders (packet N3): synthesize folder rows from
+            // page paths (Col/Sub/a.md), deriving folder/depth from
+            // path segments. Children keep first-encounter order, so
+            // classic 2-segment vaults emit rows in scan order as
+            // before. A folder collapsed in collapsedMap[nodePath]
+            // hides its whole subtree.
+            var treeRoot = {folders: {}, children: []};
+            for (var j = 0; j < pages.length; ++j) {
+                var page = pages[j];
+                var segs = (page.path || "").split("/");
+                var node = treeRoot;
+                for (var k = 1; k < segs.length - 1; ++k) {
+                    var nodePath = segs.slice(0, k + 1).join("/");
+                    var folderNode = node.folders[nodePath];
+                    if (!folderNode) {
+                        folderNode = {nodePath: nodePath, name: segs[k], depth: k, count: 0, children: [], folders: {}};
+                        node.folders[nodePath] = folderNode;
+                        node.children.push({folder: folderNode});
+                    }
+                    folderNode.count += 1;
+                    node = folderNode;
+                }
+                node.children.push({page: page, depth: Math.max(0, segs.length - 2)});
+            }
+            var emitChildren = function(parentNode) {
+                for (var c = 0; c < parentNode.children.length; ++c) {
+                    var child = parentNode.children[c];
+                    if (child.page) {
+                        var pg = child.page;
+                        var pageRowData = {kind: "page", path: pg.path || "", title: pg.title || "", fileUrl: pg.fileUrl || "", collection: colName, depth: child.depth};
+                        byPath[pageRowData.path] = rows.length;
+                        byKey[root.flatRowKey(pageRowData)] = rows.length;
+                        rows.push(pageRowData);
+                    } else {
+                        var f = child.folder;
+                        var folderCollapsed = !!root.collapsedMap[f.nodePath];
+                        var folderRow = {kind: "folder", nodePath: f.nodePath, name: f.name, count: f.count, collapsed: folderCollapsed, depth: f.depth};
+                        byKey[root.flatRowKey(folderRow)] = rows.length;
+                        rows.push(folderRow);
+                        if (root.creatingPageIn === f.nodePath) {
+                            var folderNewPageRow = {kind: "newPage", collection: f.nodePath};
+                            byKey[root.flatRowKey(folderNewPageRow)] = rows.length;
+                            rows.push(folderNewPageRow);
+                        }
+                        if (!folderCollapsed)
+                            emitChildren(f);
+                    }
+                }
+            };
+            emitChildren(treeRoot);
+        }
+
+        var prevY = treeList ? treeList.contentY : 0;
+        var prevCurrentKey = "";
+        if (treeList && treeList.currentIndex >= 0 && treeList.currentIndex < flatRows.length)
+            prevCurrentKey = root.flatRowKey(flatRows[treeList.currentIndex]);
+        var anchorKey = "";
+        var anchorOffset = 0;
+        if (flatRows.length > 0) {
+            var acc = 0;
+            var spacingPx = root.scaled(2);
+            for (var a = 0; a < flatRows.length; ++a) {
+                var h = root.flatRowHeight(flatRows[a]);
+                if (prevY < acc + h || a === flatRows.length - 1) {
+                    anchorKey = root.flatRowKey(flatRows[a]);
+                    anchorOffset = Math.max(0, prevY - acc);
+                    break;
+                }
+                acc += h + spacingPx;
+            }
+        }
+
+        flatIndexByPath = byPath;
+        flatIndexByKey = byKey;
+        totalPageCount = total;
+        flatRows = rows;
+        var gen = ++flatRebuildId;
+        if (treeList && prevY > 0)
+            treeList.contentY = prevY;
+        Qt.callLater(function() {
+            if (gen !== root.flatRebuildId || !treeList)
+                return;
+            if (prevCurrentKey && root.flatIndexByKey[prevCurrentKey] !== undefined)
+                treeList.currentIndex = root.flatIndexByKey[prevCurrentKey];
+            if (anchorKey && root.flatIndexByKey[anchorKey] !== undefined) {
+                treeList.positionViewAtIndex(root.flatIndexByKey[anchorKey], ListView.Beginning);
+                treeList.contentY = treeList.contentY + anchorOffset;
+            } else if (prevY > 0) {
+                treeList.contentY = Math.min(prevY, Math.max(0, treeList.contentHeight - treeList.height));
+            }
+        });
+    }
+
+    // Tree keyboard-current helper: walk page rows only, skipping
+    // header/new-page rows. Wired to treeList Keys below; filterInput
+    // owns Up/Down for search results while it has focus.
+    function stepCurrent(delta) {
+        if (!treeList || flatRows.length === 0 || delta === 0)
+            return treeList ? treeList.currentIndex : -1;
+        var idx = treeList.currentIndex;
+        var step = delta < 0 ? -1 : 1;
+        var remaining = Math.abs(delta);
+        var next = idx;
+        while (remaining > 0) {
+            var probe = next + step;
+            while (probe >= 0 && probe < flatRows.length && flatRows[probe].kind !== "page")
+                probe += step;
+            if (probe < 0 || probe >= flatRows.length)
+                break;
+            next = probe;
+            remaining -= 1;
+        }
+        if (next < 0) {
+            next = step > 0 ? 0 : flatRows.length - 1;
+            while (next >= 0 && next < flatRows.length && flatRows[next].kind !== "page")
+                next += step;
+            if (next < 0 || next >= flatRows.length)
+                return -1;
+        }
+        // Large deltas (Home/End) from a boundary header never move in
+        // the walk above (next === idx on a non-page at the edge), so
+        // wrap to the targeted edge and scan inward to its first/last
+        // page. Single steps keep the no-move-at-edge behaviour below.
+        if (next === idx && idx >= 0 && idx < flatRows.length
+                && flatRows[idx].kind !== "page" && Math.abs(delta) > 1) {
+            next = step > 0 ? flatRows.length - 1 : 0;
+            var landStep = -step;
+            while (next >= 0 && next < flatRows.length && flatRows[next].kind !== "page")
+                next += landStep;
+            if (next < 0 || next >= flatRows.length)
+                return idx;
+        }
+        if (next === idx)
+            return idx;
+        treeList.currentIndex = next;
+        treeList.positionViewAtIndex(next, ListView.EnsureVisible);
+        return next;
+    }
+
+    // Tree keys act only while treeList itself holds activeFocus.
+    // rename/new-page inputs are treeList descendants: their
+    // unaccepted keys would bubble up to treeList, so editing state
+    // gates them explicitly. filterInput is a sibling (its keys
+    // never reach treeList) but is checked for completeness.
+    function treeKeysBlocked() {
+        return !treeList || !treeList.activeFocus || !treeList.visible
+            || root.renamingPath.length > 0 || root.creatingPageIn.length > 0
+            || root.creatingCollection || filterInput.activeFocus;
     }
 
     function sectionCollapsed(sectionKey) {
@@ -80,13 +318,6 @@ Rectangle {
         var nextCollapsed = Object.assign({}, root.collapsedSections);
         nextCollapsed[sectionKey] = !nextCollapsed[sectionKey];
         root.collapsedSections = nextCollapsed;
-    }
-
-    function matchesFilter(title) {
-        var q = filterInput.text.trim().toLocaleLowerCase();
-        if (q.length === 0)
-            return true;
-        return title.toLocaleLowerCase().indexOf(q) !== -1;
     }
 
     function applyTagFilter(tag) {
@@ -113,6 +344,26 @@ Rectangle {
         return "";
     }
 
+    function clampSearchCurrentIndex() {
+        if (root.searchResultsList.length === 0)
+            root.searchCurrentIndex = 0;
+        else if (root.searchCurrentIndex < 0)
+            root.searchCurrentIndex = 0;
+        else if (root.searchCurrentIndex >= root.searchResultsList.length)
+            root.searchCurrentIndex = root.searchResultsList.length - 1;
+    }
+
+    // Selected ranked result; fall back to firstFilteredPageUrl() only when
+    // the ranked list is empty, so index 0 keeps its ranked-first priority.
+    function selectedSearchPageUrl() {
+        if (root.searchResultsList.length > 0) {
+            var idx = Math.min(Math.max(root.searchCurrentIndex, 0),
+                               root.searchResultsList.length - 1);
+            return root.searchResultsList[idx].fileUrl;
+        }
+        return root.firstFilteredPageUrl();
+    }
+
     function relPathForUrl(url) {
         if (!url || !root.vault)
             return "";
@@ -137,14 +388,22 @@ Rectangle {
         if (q.length === 0 || !root.vault) {
             root.searchResultPaths = null;
             root.searchResultsList = [];
+            root.lastSearchQuery = q;
+            root.searchCurrentIndex = 0;
             return;
         }
+        var isNewQuery = q !== root.lastSearchQuery;
         var set = {};
         var res = root.vault.searchPages(q);
         for (var i = 0; i < res.length; ++i)
             set[res[i].path] = true;
         root.searchResultPaths = set;
         root.searchResultsList = res;
+        root.lastSearchQuery = q;
+        if (isNewQuery)
+            root.searchCurrentIndex = 0;
+        else
+            root.clampSearchCurrentIndex();
     }
 
     function refreshContextSections() {
@@ -184,7 +443,7 @@ Rectangle {
             root.outgoingList = [];
         }
         var rel = root.relPathForUrl(root.activeFileUrl);
-        root.historyList = (rel ? root.vault.pageHistory(rel) : []).slice(0, 6);
+        root.historyList = (rel ? root.vault.pageHistory(rel) : []).slice(0, 20);
         if (!root.touchedSections["recent"]) {
             var shouldCollapseRecent = root.backlinksList.length > 0
                     || root.historyList.length > 0;
@@ -212,15 +471,19 @@ Rectangle {
     Connections {
         target: root.vault
         function onVaultChanged() {
-            // Debounced through the same timers as typing: a vault change
-            // (e.g. our own autosave) must not synchronously re-run the
-            // context queries on the UI thread.
+            // Tree model rebuild is synchronous (create/rename/delete must
+            // appear immediately); context/search queries stay debounced
+            // (an autosave must not synchronously re-run them).
+            root.rebuildFlatRows();
             contextRefreshTimer.restart();
             searchDebounceTimer.restart();
         }
     }
 
-    Component.onCompleted: refreshContextSections()
+    Component.onCompleted: {
+        rebuildFlatRows();
+        refreshContextSections();
+    }
 
     color: panelColor
 
@@ -353,11 +616,30 @@ Rectangle {
                 font.pixelSize: root.scaled(11)
                 clip: true
                 onTextChanged: searchDebounceTimer.restart()
+                Keys.onUpPressed: {
+                    if (root.searchResultsList.length > 0)
+                        root.searchCurrentIndex = Math.max(0, root.searchCurrentIndex - 1);
+                    event.accepted = true;
+                }
+                Keys.onDownPressed: {
+                    if (root.searchResultsList.length > 0)
+                        root.searchCurrentIndex = Math.min(root.searchResultsList.length - 1,
+                                                           root.searchCurrentIndex + 1);
+                    event.accepted = true;
+                }
                 Keys.onReturnPressed: {
-                    var u = root.firstFilteredPageUrl();
+                    // Sync-refresh first, preserving the selection Enter was
+                    // pressed on (clamped to the refreshed list).
+                    var selectedIndex = root.searchCurrentIndex;
+                    root.refreshSearchResults();
+                    root.searchCurrentIndex = root.searchResultsList.length > 0
+                        ? Math.min(Math.max(selectedIndex, 0), root.searchResultsList.length - 1)
+                        : 0;
+                    var u = root.selectedSearchPageUrl();
                     if (u)
                         root.openPageRequested(u);
                 }
+                Keys.onEnterPressed: Keys.onReturnPressed(event)
             }
 
             Label {
@@ -371,216 +653,423 @@ Rectangle {
             }
         }
 
-        // Collections + pages list
-        Flickable {
+        Label {
+            objectName: "emptyVaultLabel"
+            visible: root.totalPageCount === 0
+                     && filterInput.text.trim().length === 0
+            Layout.leftMargin: 12
+            Layout.topMargin: 8
+            text: qsTr("No pages yet")
+            color: root.mutedColor
+            font.family: "IBM Plex Mono"
+            font.pixelSize: root.scaled(11)
+        }
+
+        // Collections + pages list: virtualized ListView over the flattened
+        // rows from rebuildFlatRows(). Only viewport (+cacheBuffer)
+        // delegates are instantiated, independent of page count.
+        ListView {
+            id: treeList
+            objectName: "treeList"
             visible: filterInput.text.trim().length === 0
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: root.scaled(120)
-            contentWidth: width
-            contentHeight: treeColumn.implicitHeight + 16
             clip: true
             boundsBehavior: Flickable.StopAtBounds
+            spacing: root.scaled(2)
+            reuseItems: false
+            cacheBuffer: root.scaled(130)
+            currentIndex: -1
+            highlightMoveDuration: 0
+            // focus:true makes treeList eligible for activeFocus (row
+            // clicks force it); keyNavigationEnabled off so the Keys
+            // handlers below own Up/Down (stepCurrent skips headers)
+            // instead of ListView stepping onto every row.
+            focus: true
+            keyNavigationEnabled: false
+            model: root.flatRows
 
-            ColumnLayout {
-                id: treeColumn
-                width: parent.width
-                spacing: 4
+            Keys.onUpPressed: {
+                if (root.treeKeysBlocked()) {
+                    event.accepted = true;
+                    return;
+                }
+                root.stepCurrent(-1);
+                event.accepted = true;
+            }
+            Keys.onDownPressed: {
+                if (root.treeKeysBlocked()) {
+                    event.accepted = true;
+                    return;
+                }
+                root.stepCurrent(1);
+                event.accepted = true;
+            }
+            // This Qt has no Keys.onHomePressed/onEndPressed signals
+            // (load error: "Cannot assign to non-existent property
+            // onEndPressed"), so Home/End are caught from the generic
+            // Keys.onPressed. With no current row, stepCurrent(-1)
+            // lands on the last page and stepCurrent(1) on the first,
+            // so Home/End swap.
+            Keys.onPressed: {
+                if (event.key !== Qt.Key_Home && event.key !== Qt.Key_End)
+                    return;
+                if (root.treeKeysBlocked()) {
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_Home)
+                    root.stepCurrent(treeList.currentIndex < 0 ? 1 : -root.flatRows.length);
+                else
+                    root.stepCurrent(treeList.currentIndex < 0 ? -1 : root.flatRows.length);
+                event.accepted = true;
+            }
+            Keys.onReturnPressed: {
+                if (root.treeKeysBlocked()) {
+                    event.accepted = true;
+                    return;
+                }
+                if (treeList.currentIndex >= 0 && treeList.currentIndex < root.flatRows.length) {
+                    var row = root.flatRows[treeList.currentIndex];
+                    if (row && row.kind === "page")
+                        root.openPageRequested(row.fileUrl || "");
+                }
+                event.accepted = true;
+            }
+            Keys.onEnterPressed: Keys.onReturnPressed(event)
 
-                Repeater {
-                    model: root.vault ? root.vault.collections : []
+            delegate: Rectangle {
+                id: treeRow
+                required property var modelData
+                required property int index
+                readonly property string rowKind: modelData ? (modelData.kind || "") : ""
+                readonly property bool isCollectionRow: rowKind === "collection"
+                readonly property bool isFolderRow: rowKind === "folder"
+                readonly property string nodePath: isCollectionRow ? (modelData.name || "")
+                    : (isFolderRow ? (modelData.nodePath || "") : "")
+                readonly property bool isNewPageRow: rowKind === "newPage"
+                readonly property bool isPageRow: rowKind === "page"
+                readonly property string pagePath: modelData ? (modelData.path || "") : ""
+                readonly property bool isActive: isPageRow && root.activeFileUrl === (modelData.fileUrl || "")
+                readonly property bool deleteArmed: isPageRow && root.armedDeletePath === pagePath
+                readonly property bool isCurrent: ListView.isCurrentItem
+                objectName: isPageRow ? "pageRow" : (isCollectionRow ? "collectionRow" : (isFolderRow ? "folderRow" : "newPageRow"))
+                width: ListView.view ? ListView.view.width : 0
+                height: root.flatRowHeight(modelData)
+                // Colour priority: active > keyboard-current > hover.
+                color: isCollectionRow || isFolderRow
+                    ? (colHover.containsMouse ? (root.darkMode ? "#1f1f1f" : "#eaeaea") : "transparent")
+                    : (isPageRow
+                       ? (isActive
+                          ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.2)
+                          : (isCurrent
+                             ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.12)
+                             : (pageMouse.containsMouse ? (root.darkMode ? "#1e1e1e" : "#ececec") : "transparent")))
+                       : "transparent")
 
-                    ColumnLayout {
-                        id: colBlock
-                        required property var modelData
-                        readonly property bool collapsed: !!root.collapsedMap[modelData.name]
-                        Layout.fillWidth: true
-                        spacing: 2
+                function seedRenameInput(input) {
+                    var seed = (root.renamingDraftPath === pagePath && root.renamingDraft.length > 0)
+                               ? root.renamingDraft : (modelData.title || "");
+                    if (input.text !== seed)
+                        input.text = seed;
+                }
 
-                        // Collection header row
-                        Rectangle {
+                function seedNewPageInput(input) {
+                    var seed = (root.newPageDraftCollection === (modelData.collection || ""))
+                               ? root.newPageDraft : "";
+                    if (input.text !== seed)
+                        input.text = seed;
+                }
+
+                // Collection/folder header row
+                Item {
+                    anchors.fill: parent
+                    visible: treeRow.isCollectionRow || treeRow.isFolderRow
+
+                    MouseArea {
+                        id: colHover
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            treeList.currentIndex = treeRow.index;
+                            root.toggleCollapsed(treeRow.nodePath);
+                            if (root.renamingPath.length === 0 && root.creatingPageIn.length === 0)
+                                treeList.forceActiveFocus();
+                        }
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12 + (treeRow.isFolderRow ? (treeRow.modelData.depth || 0) * 12 : 0)
+                        anchors.rightMargin: 8
+                        spacing: 6
+
+                        Label {
+                            text: treeRow.modelData.collapsed ? "▸" : "▾"
+                            color: root.mutedColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Label {
                             Layout.fillWidth: true
-                            implicitHeight: root.scaled(28)
-                            color: colHover.containsMouse
-                                ? (root.darkMode ? "#1f1f1f" : "#eaeaea")
+                            text: treeRow.modelData.name
+                            elide: Text.ElideRight
+                            color: root.strongTextColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(12)
+                            font.bold: true
+                        }
+
+                        Label {
+                            text: String(treeRow.modelData.count)
+                            color: root.mutedColor
+                            opacity: 0.7
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(10)
+                        }
+
+                        Rectangle {
+                            implicitWidth: root.scaled(20)
+                            implicitHeight: root.scaled(20)
+                            color: addPageMouse.containsMouse
+                                ? (root.darkMode ? "#2d2d2d" : "#dcdcdc")
                                 : "transparent"
 
+                            Label {
+                                anchors.centerIn: parent
+                                text: "+"
+                                color: root.textColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: root.scaled(12)
+                            }
+
                             MouseArea {
-                                id: colHover
+                                id: addPageMouse
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleCollapsed(colBlock.modelData.name)
-                            }
-
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 12
-                                anchors.rightMargin: 8
-                                spacing: 6
-
-                                Label {
-                                    text: colBlock.collapsed ? "▸" : "▾"
-                                    color: root.mutedColor
-                                    font.family: "IBM Plex Mono"
-                                    font.pixelSize: root.scaled(10)
-                                }
-
-                                Label {
-                                    Layout.fillWidth: true
-                                    text: colBlock.modelData.name
-                                    elide: Text.ElideRight
-                                    color: root.strongTextColor
-                                    font.family: "IBM Plex Mono"
-                                    font.pixelSize: root.scaled(12)
-                                    font.bold: true
-                                }
-
-                                Label {
-                                    text: String(colBlock.modelData.pages.length)
-                                    color: root.mutedColor
-                                    opacity: 0.7
-                                    font.family: "IBM Plex Mono"
-                                    font.pixelSize: root.scaled(10)
-                                }
-
-                                Rectangle {
-                                    implicitWidth: root.scaled(20)
-                                    implicitHeight: root.scaled(20)
-                                    color: addPageMouse.containsMouse
-                                        ? (root.darkMode ? "#2d2d2d" : "#dcdcdc")
-                                        : "transparent"
-
-                                    Label {
-                                        anchors.centerIn: parent
-                                        text: "+"
-                                        color: root.textColor
-                                        font.family: "IBM Plex Mono"
-                                        font.pixelSize: root.scaled(12)
-                                    }
-
-                                    MouseArea {
-                                        id: addPageMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            if (colBlock.collapsed)
-                                                root.toggleCollapsed(colBlock.modelData.name);
-                                            root.creatingPageIn = colBlock.modelData.name;
-                                            newPageInput.text = "";
-                                            newPageInput.forceActiveFocus();
-                                        }
+                                onClicked: {
+                                    if (treeRow.modelData.collapsed)
+                                        root.toggleCollapsed(treeRow.nodePath);
+                                    if (root.creatingPageIn !== treeRow.nodePath) {
+                                        root.newPageDraft = "";
+                                        root.newPageDraftCollection = treeRow.nodePath;
+                                        root.newPageJustCreated = true;
+                                        root.creatingPageIn = treeRow.nodePath;
                                     }
                                 }
                             }
                         }
+                    }
+                }
 
-                        // Inline new page box for this collection
-                        Rectangle {
-                            Layout.fillWidth: true
-                            Layout.leftMargin: 22
-                            Layout.rightMargin: 10
-                            implicitHeight: root.scaled(26)
-                            visible: root.creatingPageIn === colBlock.modelData.name
-                            color: root.darkMode ? "#101010" : "#ffffff"
-                            border.color: root.accentColor
-                            border.width: 1
+                // Inline new page box for this collection
+                Item {
+                    anchors.fill: parent
+                    visible: treeRow.isNewPageRow
 
-                            TextInput {
-                                id: newPageInput
-                                anchors.fill: parent
-                                anchors.leftMargin: 6
-                                anchors.rightMargin: 6
-                                verticalAlignment: TextInput.AlignVCenter
-                                color: root.strongTextColor
-                                font.family: "IBM Plex Mono"
-                                font.pixelSize: root.scaled(11)
-                                clip: true
-                                Keys.onEscapePressed: root.creatingPageIn = ""
-                                Keys.onReturnPressed: {
-                                    if (root.vault && text.trim().length > 0) {
-                                        var url = root.vault.createPage(
-                                            colBlock.modelData.name, text.trim());
-                                        if (url.toString().length > 0)
-                                            root.openPageRequested(url);
-                                    }
-                                    root.creatingPageIn = "";
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.leftMargin: 22
+                        anchors.rightMargin: 10
+                        color: root.darkMode ? "#101010" : "#ffffff"
+                        border.color: root.accentColor
+                        border.width: 1
+
+                        TextInput {
+                            id: newPageInput
+                            anchors.fill: parent
+                            anchors.leftMargin: 6
+                            anchors.rightMargin: 6
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: root.strongTextColor
+                            font.family: "IBM Plex Mono"
+                            font.pixelSize: root.scaled(11)
+                            clip: true
+                            onTextChanged: {
+                                if (treeRow.isNewPageRow) {
+                                    root.newPageDraft = text;
+                                    root.newPageDraftCollection = treeRow.modelData.collection || "";
                                 }
-                                Keys.onEnterPressed: Keys.onReturnPressed(event)
                             }
+                            Component.onCompleted: {
+                                if (treeRow.isNewPageRow) {
+                                    treeRow.seedNewPageInput(newPageInput);
+                                    if (root.newPageJustCreated) {
+                                        root.newPageJustCreated = false;
+                                        forceActiveFocus();
+                                    }
+                                }
+                            }
+                            Keys.onEscapePressed: {
+                                root.creatingPageIn = "";
+                                root.newPageDraft = "";
+                                root.newPageDraftCollection = "";
+                                root.newPageJustCreated = false;
+                            }
+                            Keys.onReturnPressed: {
+                                if (root.vault && text.trim().length > 0) {
+                                    var url = root.vault.createPage(
+                                        treeRow.modelData.collection, text.trim());
+                                    if (url.toString().length > 0)
+                                        root.openPageRequested(url);
+                                }
+                                root.creatingPageIn = "";
+                                root.newPageDraft = "";
+                                root.newPageDraftCollection = "";
+                                root.newPageJustCreated = false;
+                            }
+                            Keys.onEnterPressed: Keys.onReturnPressed(event)
+                        }
 
-                            Label {
-                                anchors.left: newPageInput.left
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: qsTr("Page title...")
-                                visible: newPageInput.text.length === 0
-                                color: root.mutedColor
-                                font: newPageInput.font
+                        Label {
+                            anchors.left: newPageInput.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("Page title...")
+                            visible: newPageInput.text.length === 0
+                            color: root.mutedColor
+                            font: newPageInput.font
+                        }
+                    }
+                }
+
+                // Page row
+                Item {
+                    anchors.fill: parent
+                    visible: treeRow.isPageRow
+
+                    Label {
+                        anchors.left: parent.left
+                        anchors.right: deleteLabel.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: 24 + (treeRow.modelData.depth || 0) * 12
+                        anchors.rightMargin: 6
+                        visible: root.renamingPath !== treeRow.pagePath
+                        text: treeRow.modelData.title
+                        elide: Text.ElideRight
+                        color: treeRow.isActive ? root.strongTextColor : root.textColor
+                        font.family: "IBM Plex Mono"
+                        font.pixelSize: root.scaled(11)
+                        font.bold: treeRow.isActive
+
+                        // Nested rows carry folder context only via indent
+                        // and the folder header above; hovering names the
+                        // full vault-relative path (same string deletePage
+                        // and the Main.qml status messages receive).
+                        ToolTip {
+                            visible: (treeRow.modelData.depth || 0) > 0
+                                     && pageMouse.containsMouse
+                                     && !deleteMouse.containsMouse
+                                     && root.renamingPath !== treeRow.pagePath
+                            delay: 400
+                            text: treeRow.pagePath
+                        }
+                    }
+
+                    TextInput {
+                        id: renameInput
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: 24 + (treeRow.modelData.depth || 0) * 12
+                        anchors.rightMargin: 10
+                        visible: root.renamingPath === treeRow.pagePath
+                        color: root.strongTextColor
+                        font.family: "IBM Plex Mono"
+                        font.pixelSize: root.scaled(11)
+                        clip: true
+                        onTextChanged: {
+                            if (visible) {
+                                root.renamingDraft = text;
+                                root.renamingDraftPath = treeRow.pagePath;
+                            }
+                        }
+                        onVisibleChanged: {
+                            if (visible) {
+                                treeRow.seedRenameInput(renameInput);
+                                forceActiveFocus();
+                            }
+                        }
+                        Component.onCompleted: {
+                            if (visible) {
+                                treeRow.seedRenameInput(renameInput);
+                                forceActiveFocus();
+                            }
+                        }
+                        onAccepted: {
+                            if (root.vault)
+                                root.vault.renamePage(treeRow.pagePath, text.trim());
+                            root.renamingPath = "";
+                            root.renamingDraft = "";
+                            root.renamingDraftPath = "";
+                        }
+                        Keys.onEscapePressed: {
+                            root.renamingPath = "";
+                            root.renamingDraft = "";
+                            root.renamingDraftPath = "";
+                        }
+                    }
+
+                    MouseArea {
+                        id: pageMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            treeList.currentIndex = treeRow.index;
+                            root.openPageRequested(treeRow.modelData.fileUrl);
+                            if (root.renamingPath.length === 0 && root.creatingPageIn.length === 0)
+                                treeList.forceActiveFocus();
+                        }
+                        onDoubleClicked: {
+                            root.renamingDraft = treeRow.modelData.title || "";
+                            root.renamingDraftPath = treeRow.pagePath;
+                            root.renamingPath = treeRow.pagePath;
+                        }
+                    }
+
+                    Label {
+                        id: deleteLabel
+                        objectName: "deletePageLabel"
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.rightMargin: 10
+                        visible: root.renamingPath !== treeRow.pagePath
+                        text: treeRow.deleteArmed ? qsTr("Click again to delete") : qsTr("Delete")
+                        color: treeRow.deleteArmed
+                            ? (root.darkMode ? "#e57373" : "#c62828")
+                            : root.mutedColor
+                        font.family: "IBM Plex Mono"
+                        font.pixelSize: root.scaled(10)
+                        font.bold: treeRow.deleteArmed
+
+                        MouseArea {
+                            id: deleteMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (!treeRow.deleteArmed) {
+                                    root.armedDeletePath = treeRow.pagePath;
+                                    deleteArmTimer.restart();
+                                    return;
+                                }
+                                root.disarmDelete();
+                                root.deletePageRequested(treeRow.pagePath, treeRow.modelData.fileUrl);
                             }
                         }
 
-                        // Pages in this collection
-                        Repeater {
-                            model: colBlock.collapsed ? [] : colBlock.modelData.pages
-
-                            Rectangle {
-                                id: pageRow
-                                required property var modelData
-                                readonly property bool isActive: root.activeFileUrl === modelData.fileUrl
-                                visible: root.pageMatches(modelData)
-                                Layout.fillWidth: true
-                                implicitHeight: visible ? root.scaled(26) : 0
-                                color: isActive
-                                    ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.2)
-                                    : (pageMouse.containsMouse
-                                        ? (root.darkMode ? "#1e1e1e" : "#ececec")
-                                        : "transparent")
-
-                                Label {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    anchors.leftMargin: 24
-                                    anchors.rightMargin: 10
-                                    visible: root.renamingPath !== pageRow.modelData.path
-                                    text: pageRow.modelData.title
-                                    elide: Text.ElideRight
-                                    color: pageRow.isActive ? root.strongTextColor : root.textColor
-                                    font.family: "IBM Plex Mono"
-                                    font.pixelSize: root.scaled(11)
-                                    font.bold: pageRow.isActive
-                                }
-
-                                TextInput {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    anchors.leftMargin: 24
-                                    anchors.rightMargin: 10
-                                    visible: root.renamingPath === pageRow.modelData.path
-                                    text: pageRow.modelData.title
-                                    color: root.strongTextColor
-                                    font.family: "IBM Plex Mono"
-                                    font.pixelSize: root.scaled(11)
-                                    clip: true
-                                    onVisibleChanged: if (visible) forceActiveFocus()
-                                    onAccepted: {
-                                        root.vault.renamePage(pageRow.modelData.path, text.trim());
-                                        root.renamingPath = "";
-                                    }
-                                    Keys.onEscapePressed: root.renamingPath = ""
-                                }
-
-                                MouseArea {
-                                    id: pageMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.openPageRequested(pageRow.modelData.fileUrl)
-                                    onDoubleClicked: root.renamingPath = pageRow.modelData.path
-                                }
-                            }
+                        // Visible arm text is unchanged and identical for
+                        // flat and nested rows; the hover text names the
+                        // exact nested path about to be deleted.
+                        ToolTip {
+                            visible: deleteMouse.containsMouse
+                            delay: 400
+                            text: (treeRow.deleteArmed ? qsTr("Click again to delete") : qsTr("Delete"))
+                                  + " " + treeRow.pagePath
                         }
                     }
                 }
@@ -617,11 +1106,26 @@ Rectangle {
                     model: root.searchResultsList
 
                     Rectangle {
+                        id: searchResultRow
                         required property var modelData
+                        required property int index
+                        readonly property bool isCurrent: index === root.searchCurrentIndex
                         Layout.fillWidth: true
                         implicitHeight: searchRow.implicitHeight + 10
-                        color: searchMouse.containsMouse
-                            ? (root.darkMode ? "#1e1e1e" : "#ececec") : "transparent"
+                        color: isCurrent
+                            ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.22)
+                            : (searchMouse.containsMouse
+                               ? (root.darkMode ? "#1e1e1e" : "#ececec") : "transparent")
+                        border.color: isCurrent ? root.accentColor : "transparent"
+                        border.width: isCurrent ? 1 : 0
+                        onIsCurrentChanged: {
+                            if (!isCurrent || height === 0 || searchFlick.height === 0)
+                                return;
+                            if (y < searchFlick.contentY)
+                                searchFlick.contentY = y;
+                            else if (y + height > searchFlick.contentY + searchFlick.height)
+                                searchFlick.contentY = y + height - searchFlick.height;
+                        }
 
                         ColumnLayout {
                             id: searchRow
@@ -638,7 +1142,7 @@ Rectangle {
 
                                 Label {
                                     Layout.fillWidth: true
-                                    text: parent.parent.modelData.title
+                                    text: searchResultRow.modelData.title
                                     elide: Text.ElideRight
                                     color: root.strongTextColor
                                     font.family: "IBM Plex Mono"
@@ -647,7 +1151,7 @@ Rectangle {
                                 }
 
                                 Label {
-                                    text: parent.parent.modelData.matchedIn
+                                    text: searchResultRow.modelData.matchedIn
                                     color: root.accentColor
                                     font.family: "IBM Plex Mono"
                                     font.pixelSize: root.scaled(9)
@@ -656,8 +1160,8 @@ Rectangle {
 
                             Label {
                                 Layout.fillWidth: true
-                                visible: (parent.parent.modelData.snippet || "").length > 0
-                                text: (parent.parent.modelData.snippet || "").replace(/\n/g, " ")
+                                visible: (searchResultRow.modelData.snippet || "").length > 0
+                                text: (searchResultRow.modelData.snippet || "").replace(/\n/g, " ")
                                 color: root.mutedColor
                                 font.family: "IBM Plex Mono"
                                 font.pixelSize: root.scaled(10)
@@ -671,7 +1175,14 @@ Rectangle {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.openPageRequested(parent.modelData.fileUrl)
+                            onContainsMouseChanged: {
+                                if (containsMouse)
+                                    root.searchCurrentIndex = searchResultRow.index;
+                            }
+                            onClicked: {
+                                root.searchCurrentIndex = searchResultRow.index;
+                                root.openPageRequested(searchResultRow.modelData.fileUrl);
+                            }
                         }
                     }
                 }

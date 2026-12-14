@@ -19,6 +19,8 @@ data class NotePage(
     val deleted: Boolean,
     val conflictRemoteContent: String? = null,
     val conflictRemoteSha256: String? = null,
+    val deletedRemote: Boolean = false,
+    val forceRecreate: Boolean = false,
 ) {
     val hasConflict: Boolean get() = conflictRemoteContent != null
 }
@@ -48,7 +50,7 @@ data class TypedVaultEntry(
 }
 
 class OmawriteDb private constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "omawrite.db", null, 1) {
+    SQLiteOpenHelper(context.applicationContext, "omawrite.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -73,7 +75,9 @@ class OmawriteDb private constructor(context: Context) :
                 dirty INTEGER NOT NULL DEFAULT 0,
                 deleted INTEGER NOT NULL DEFAULT 0,
                 conflict_remote_content TEXT,
-                conflict_remote_sha256 TEXT
+                conflict_remote_sha256 TEXT,
+                deleted_remote INTEGER NOT NULL DEFAULT 0,
+                force_recreate INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -105,7 +109,44 @@ class OmawriteDb private constructor(context: Context) :
         db.insertWithOnConflict("collections", null, colCv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            // Idempotent: the PRAGMA guard makes a re-run (upgrade retried
+            // after a crash post-ALTER but pre-version-bump, or a db that
+            // already carries the column) a no-op instead of failing with
+            // "duplicate column name".
+            val hasDeletedRemote = db.rawQuery("PRAGMA table_info(pages)", null).use { c ->
+                var found = false
+                while (c.moveToNext()) {
+                    if (c.getString(1) == "deleted_remote") {
+                        found = true
+                        break
+                    }
+                }
+                found
+            }
+            if (!hasDeletedRemote) {
+                db.execSQL("ALTER TABLE pages ADD COLUMN deleted_remote INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+        if (oldVersion < 3) {
+            // Same idempotent PRAGMA guard as the v2 block above; a direct
+            // v1->v3 upgrade runs both blocks in order.
+            val hasForceRecreate = db.rawQuery("PRAGMA table_info(pages)", null).use { c ->
+                var found = false
+                while (c.moveToNext()) {
+                    if (c.getString(1) == "force_recreate") {
+                        found = true
+                        break
+                    }
+                }
+                found
+            }
+            if (!hasForceRecreate) {
+                db.execSQL("ALTER TABLE pages ADD COLUMN force_recreate INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+    }
 
     // --- Collections & Pages ---
 
@@ -131,6 +172,21 @@ class OmawriteDb private constructor(context: Context) :
         writableDatabase.insertWithOnConflict("collections", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
+    /** Delete a collection and all its page rows (e.g. server-tombstoned). */
+    @Synchronized
+    fun deleteCollection(name: String) {
+        val clean = sanitizeSegment(name) ?: return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("pages", "collection = ?", arrayOf(clean))
+            db.delete("collections", "name = ?", arrayOf(clean))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     @Synchronized
     fun listPages(includeDeleted: Boolean = false): List<NotePage> {
         val where = if (includeDeleted) "" else "WHERE deleted = 0"
@@ -138,9 +194,10 @@ class OmawriteDb private constructor(context: Context) :
         readableDatabase.rawQuery(
             """
             SELECT path, collection, name, title, content, base_content, base_sha256,
-                   updated_at_ms, dirty, deleted, conflict_remote_content, conflict_remote_sha256
+                   updated_at_ms, dirty, deleted, conflict_remote_content, conflict_remote_sha256,
+                   deleted_remote, force_recreate
             FROM pages $where
-            ORDER BY CASE WHEN conflict_remote_content IS NOT NULL THEN 0 ELSE 1 END, updated_at_ms DESC
+            ORDER BY CASE WHEN conflict_remote_content IS NOT NULL OR deleted_remote = 1 THEN 0 ELSE 1 END, updated_at_ms DESC
             """.trimIndent(),
             null
         ).use { c ->
@@ -154,7 +211,8 @@ class OmawriteDb private constructor(context: Context) :
         readableDatabase.rawQuery(
             """
             SELECT path, collection, name, title, content, base_content, base_sha256,
-                   updated_at_ms, dirty, deleted, conflict_remote_content, conflict_remote_sha256
+                   updated_at_ms, dirty, deleted, conflict_remote_content, conflict_remote_sha256,
+                   deleted_remote, force_recreate
             FROM pages WHERE path = ?
             """.trimIndent(),
             arrayOf(path)
@@ -185,6 +243,8 @@ class OmawriteDb private constructor(context: Context) :
             deleted = false,
             conflictRemoteContent = existing?.conflictRemoteContent,
             conflictRemoteSha256 = existing?.conflictRemoteSha256,
+            deletedRemote = existing?.deletedRemote ?: false,
+            forceRecreate = existing?.forceRecreate ?: false,
         )
         upsertPage(page)
         return page
@@ -211,6 +271,8 @@ class OmawriteDb private constructor(context: Context) :
                 putNull("conflict_remote_content")
                 putNull("conflict_remote_sha256")
             }
+            put("deleted_remote", if (page.deletedRemote) 1 else 0)
+            put("force_recreate", if (page.forceRecreate) 1 else 0)
         }
         writableDatabase.insertWithOnConflict("pages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -225,6 +287,7 @@ class OmawriteDb private constructor(context: Context) :
                 updatedAtMs = System.currentTimeMillis(),
                 conflictRemoteContent = null,
                 conflictRemoteSha256 = null,
+                forceRecreate = false,
             )
         )
     }
@@ -562,6 +625,8 @@ class OmawriteDb private constructor(context: Context) :
         deleted = c.getInt(9) == 1,
         conflictRemoteContent = if (c.isNull(10)) null else c.getString(10),
         conflictRemoteSha256 = if (c.isNull(11)) null else c.getString(11),
+        deletedRemote = c.getInt(12) == 1,
+        forceRecreate = c.getInt(13) == 1,
     )
 
     companion object {

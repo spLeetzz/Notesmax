@@ -801,8 +801,17 @@ QString AiCompleter::extractCompletionText(const QByteArray &body, QString *erro
             extracted = content.toString();
         } else if (content.isArray()) {
             for (const QJsonValue &part : content.toArray()) {
-                if (part.isObject() && part.toObject().value(QStringLiteral("text")).isString())
-                    extracted += part.toObject().value(QStringLiteral("text")).toString();
+                if (!part.isObject())
+                    continue;
+                const QJsonObject obj = part.toObject();
+                // A present non-"text" type (e.g. "thinking") is not completion
+                // text, matching appendStreamContentArray. Parts without a
+                // type keep the legacy text-only behaviour.
+                if (obj.contains(QStringLiteral("type"))
+                        && obj.value(QStringLiteral("type")).toString() != QStringLiteral("text"))
+                    continue;
+                if (obj.value(QStringLiteral("text")).isString())
+                    extracted += obj.value(QStringLiteral("text")).toString();
             }
         }
     } else if (first.value(QStringLiteral("text")).isString()) {
@@ -1217,6 +1226,10 @@ void AiCompleter::onDocumentEdited(const QString &text, int cursorPosition,
         if (beforeMatches && afterMatches) {
             const QString inserted = text.mid(m_lastCursorPosition, delta);
             if (m_suggestion.startsWith(inserted)) {
+                // Typed-ahead text consumed: stop any in-flight stream so
+                // billing ends; the remaining ghost below stays as previewed.
+                abortCompletionRequest();
+                setProvisional(false); // stream stopped: frozen preview remainder is settled
                 m_lastDocumentText = text;
                 m_lastCursorPosition = cursorPosition;
                 const QString remaining = m_suggestion.mid(delta);
@@ -1358,6 +1371,7 @@ QString AiCompleter::takeNextWord() {
 
     m_debounceTimer.stop();
     abortCompletionRequest();
+    setProvisional(false); // accepted chunk frozen the stream; remainder is settled
     m_consumingAcceptedChunk = true;
 
     const QString remaining = m_suggestion.mid(chunk.size());
@@ -1403,6 +1417,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
     const int anchor = m_pendingCursor;
     const qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
     const quint64 generation = ++m_requestGeneration;
+    m_lastPreviewEmitMs = 0;
 
     QJsonArray messages;
     messages.append(QJsonObject{
@@ -1466,9 +1481,17 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
         if (streamState->firstPreviewElapsedMs < 0)
             streamState->firstPreviewElapsedMs =
                 qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs);
+        if (cleaned == m_suggestion && m_suggestionAnchor == anchor)
+            return;
+        // Coalesce previews to at most one emit per 40ms. Throttled chunks
+        // still accumulate in streamState; the next chunk or the finished
+        // handler (which always emits the final text) picks up the latest.
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_lastPreviewEmitMs > 0 && nowMs - m_lastPreviewEmitMs < 40)
+            return;
+        m_lastPreviewEmitMs = nowMs;
         setProvisional(true);
-        if (cleaned != m_suggestion)
-            setSuggestion(cleaned, anchor);
+        setSuggestion(cleaned, anchor);
     });
 
     connect(reply, &QNetworkReply::finished, this,
@@ -1620,6 +1643,11 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
         return;
     }
 
+    sendTransformRequest(cleanText, preset);
+}
+
+void AiCompleter::sendTransformRequest(const QString &cleanText, const QString &preset,
+                                       bool omitReasoningEffort, bool allowRetry) {
     const QString normalized = normalizeBaseUrl(m_baseUrl);
     const QUrl url(normalized + QStringLiteral("/chat/completions"));
     if (!url.isValid()) {
@@ -1630,6 +1658,7 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
 
     abortTransformRequest();
     const quint64 generation = ++m_transformGeneration;
+    m_lastTransformPreviewEmitMs = 0;
 
     QJsonArray messages;
     messages.append(QJsonObject{
@@ -1644,11 +1673,12 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
     QJsonObject payload{
         {QStringLiteral("model"), m_model},
         {QStringLiteral("messages"), messages},
-        {QStringLiteral("stream"), false},
+        {QStringLiteral("stream"), true},
     };
-    const QString effort = activeReasoningEffort();
+    const QString effort = omitReasoningEffort ? QString() : activeReasoningEffort();
     if (!effort.isEmpty())
         payload.insert(QStringLiteral("reasoning_effort"), effort);
+    const bool hadEffort = payload.contains(QStringLiteral("reasoning_effort"));
 
     QNetworkRequest req(url);
     req.setTransferTimeout(completionTimeoutMs);
@@ -1658,6 +1688,7 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
     if (!m_apiKey.isEmpty())
         req.setRawHeader("Authorization", QByteArray("Bearer ") + m_apiKey.toUtf8());
 
+    setLastError(QString());
     const bool changed = !m_transformBusy || !m_transformResult.isEmpty();
     m_transformResult.clear();
     m_transformBusy = true;
@@ -1667,12 +1698,53 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
     QNetworkReply *reply = m_network.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
     m_transformReply = reply;
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+    // Shared by the readyRead (live preview) and finished (final text)
+    // lambdas, mirroring the ghost completion path: allBody keeps every
+    // byte for the HTTP-error and plain-JSON fallback paths on finished.
+    auto streamState = std::make_shared<CompletionStreamState>();
+
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, generation, streamState]() {
+        if (generation != m_transformGeneration || m_transformReply != reply)
+            return;
+        const QByteArray chunk = reply->readAll();
+        if (chunk.isEmpty())
+            return;
+        streamState->allBody.append(chunk);
+        streamState->buffer.append(chunk);
+        drainStreamLines(streamState.get(), false);
+
+        if (streamState->rawText.isEmpty())
+            return;
+        // Live preview only: hold back partial think tags / unclosed blocks
+        // and strip closed reasoning. Full sanitizeTransformResult runs
+        // once, on the settled text in finished.
+        const QString preview = stripReasoningTags(streamingPreviewRaw(streamState->rawText));
+        if (preview == m_transformResult)
+            return;
+        // Coalesce previews to at most one emit per 40ms. Throttled chunks
+        // still accumulate in streamState; the next chunk or the finished
+        // handler (which always emits the final text) picks up the latest.
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_lastTransformPreviewEmitMs > 0 && nowMs - m_lastTransformPreviewEmitMs < 40)
+            return;
+        m_lastTransformPreviewEmitMs = nowMs;
+        m_transformResult = preview;
+        emit transformChanged();
+    });
+
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, generation, cleanText, preset, allowRetry, hadEffort, streamState]() {
         const bool isCurrent = (m_transformReply == reply && generation == m_transformGeneration);
         if (m_transformReply == reply)
             m_transformReply = nullptr;
 
-        const QByteArray body = reply->readAll();
+        const QByteArray remainder = reply->readAll();
+        if (!remainder.isEmpty()) {
+            streamState->allBody.append(remainder);
+            streamState->buffer.append(remainder);
+        }
+        drainStreamLines(streamState.get(), true);
+        const QByteArray body = streamState->allBody;
         const auto netErr = reply->error();
         const QString errStr = reply->errorString();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -1682,10 +1754,34 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
             return;
 
         if (netErr != QNetworkReply::NoError || httpStatus >= 400) {
+            if (httpStatus == 400 && allowRetry && hadEffort
+                    && body.contains("reasoning_effort")) {
+                // Provider rejected the explicit effort: retry once without
+                // it, like the ghost path, instead of surfacing the error.
+                sendTransformRequest(cleanText, preset, true, false);
+                return;
+            }
             const QString fallback = httpStatus > 0
                 ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
                 : errStr;
-            setLastError(extractApiErrorMessage(body, fallback));
+            QString errorText = extractApiErrorMessage(body, fallback);
+            if (errorText == fallback && !streamState->errorMessage.isEmpty())
+                errorText = streamState->errorMessage;
+            setLastError(errorText);
+            m_transformResult.clear();
+            m_transformBusy = false;
+            emit transformChanged();
+            emit transformFinished(false);
+            return;
+        }
+
+        if (!streamState->errorMessage.isEmpty()) {
+            if (allowRetry && hadEffort
+                    && streamState->errorMessage.contains(QStringLiteral("reasoning_effort"))) {
+                sendTransformRequest(cleanText, preset, true, false);
+                return;
+            }
+            setLastError(streamState->errorMessage);
             m_transformResult.clear();
             m_transformBusy = false;
             emit transformChanged();
@@ -1694,7 +1790,15 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
         }
 
         QString parseErr;
-        const QString rawText = extractCompletionText(body, &parseErr);
+        QString rawText;
+        if (!streamState->rawText.isEmpty()) {
+            rawText = streamState->rawText;
+        } else if (streamState->sawDataPayload) {
+            rawText = {}; // Streamed empty result; cleaned-empty logic below.
+        } else {
+            // Provider ignored stream:true and returned a plain JSON body.
+            rawText = extractCompletionText(body, &parseErr);
+        }
         if (!parseErr.isEmpty()) {
             setLastError(parseErr);
             m_transformResult.clear();
@@ -1723,13 +1827,17 @@ void AiCompleter::transformSelection(const QString &selectedText, const QString 
 }
 
 void AiCompleter::cancelTransform() {
-    if (!m_transformBusy && !m_transformReply)
-        return;
+    const bool wasActive = m_transformBusy || m_transformReply;
     abortTransformRequest();
     ++m_transformGeneration;
+    setLastError(QString());
+    const bool changed = wasActive || !m_transformResult.isEmpty();
+    m_transformResult.clear();
     m_transformBusy = false;
-    emit transformChanged();
-    emit transformFinished(false);
+    if (changed)
+        emit transformChanged();
+    if (wasActive)
+        emit transformFinished(false);
 }
 
 void AiCompleter::recordLatency(qint64 elapsedMs, bool manual, bool success, bool isRetryLeg) {

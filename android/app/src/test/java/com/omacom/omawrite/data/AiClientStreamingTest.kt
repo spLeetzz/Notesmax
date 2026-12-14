@@ -112,7 +112,9 @@ class AiClientStreamingTest {
             """{"content":[{"type":"text","text":"hel"},{"type":"text","text":"lo"},""" +
                 """{"type":"other","text":"!? "},{"text":"?"},{"nope":1},"plain",42]}""",
         )
-        assertEquals("hello!? ?", state.rawText)
+        // Type-filter parity (PC appendStreamContentArray): a present
+        // non-"text" type such as "other" is skipped; untyped text parts stay.
+        assertEquals("hello?", state.rawText)
         assertTrue(state.sawDataPayload)
     }
 

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -20,13 +21,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,16 +59,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,15 +87,24 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.omacom.omawrite.data.AiClient
 import com.omacom.omawrite.data.ConflictHelper
+import com.omacom.omawrite.data.HistoryOutcome
+import com.omacom.omawrite.data.IndexedPage
+import com.omacom.omawrite.data.PageVersion
 import com.omacom.omawrite.data.NotePage
 import com.omacom.omawrite.data.OmawriteDb
+import com.omacom.omawrite.data.PageLinks
+import com.omacom.omawrite.data.PageSearch
+import com.omacom.omawrite.data.PageSnapshot
 import com.omacom.omawrite.data.PrefsStore
+import com.omacom.omawrite.data.SearchHit
 import com.omacom.omawrite.data.SyncEngine
 import com.omacom.omawrite.data.TypedVaultEntry
 import com.omacom.omawrite.sync.BackgroundSyncService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -118,6 +139,11 @@ fun OmawriteApp() {
 
     var collections by remember { mutableStateOf(db.listCollections()) }
     var pages by remember { mutableStateOf(db.listPages()) }
+    // Search index snapshot, rebuilt off-main-thread whenever pages reload
+    // (packet S11 §2.3; previous snapshot stays visible while building).
+    var indexedPages by remember { mutableStateOf<List<IndexedPage>>(emptyList()) }
+    // Backlinks/outgoing index (packet S11 §4.3), rebuilt with pages; null until built.
+    var linkIndex by remember { mutableStateOf<PageLinks.LinkIndex?>(null) }
     var selectedCollection by remember { mutableStateOf<String?>(null) }
     var activePagePath by remember { mutableStateOf<String?>(null) }
     var resolvingConflictPath by remember { mutableStateOf<String?>(null) }
@@ -127,6 +153,10 @@ fun OmawriteApp() {
     var themeId by remember { mutableStateOf(prefs.themeId) }
     var themeWallpaper by remember { mutableStateOf(prefs.themeWallpaper) }
     var showThemeDialog by remember { mutableStateOf(false) }
+    // AI settings drafts at app level so tab switches don't drop unsaved edits.
+    var aiBaseUrlDraft by rememberSaveable { mutableStateOf(prefs.aiBaseUrl) }
+    var aiApiKeyDraft by rememberSaveable { mutableStateOf(prefs.aiApiKey) }
+    var aiModelDraft by rememberSaveable { mutableStateOf(prefs.aiModel) }
     val activeTheme = resolveNotesTheme(themeId)
 
     fun selectTheme(id: String) {
@@ -143,8 +173,34 @@ fun OmawriteApp() {
     }
 
     fun reloadNotes() {
-        collections = db.listCollections()
-        pages = db.listPages()
+        // Equality guard: if the DB snapshot is unchanged, keep the existing
+        // list identity so LaunchedEffect(pages) index rebuilds don't fire
+        // on no-op reloads (e.g. every ON_RESUME below).
+        val freshCollections = db.listCollections()
+        if (freshCollections != collections) collections = freshCollections
+        val freshPages = db.listPages()
+        if (freshPages != pages) pages = freshPages
+    }
+
+    // Freshness on foreground return: BackgroundSyncService syncs (~20s)
+    // straight to the DB with no UI signal, so a resume while already on
+    // the NOTES tab must re-read (guarded above; rebuilds index only when
+    // the snapshot actually changed). Own edits already freshen on editor
+    // back (onBack -> reloadNotes); per-keystroke saves stay reload-free.
+    val appLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(appLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) reloadNotes()
+        }
+        appLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { appLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(pages) {
+        indexedPages = withContext(Dispatchers.Default) {
+            PageSearch.index(pages.map { PageSnapshot.fromPage(it) })
+        }
+        linkIndex = withContext(Dispatchers.Default) { PageLinks.build(pages) }
     }
 
     fun triggerSync(silent: Boolean = false) {
@@ -259,6 +315,14 @@ fun OmawriteApp() {
                 } else if (openPage != null) {
                     PageEditorScreen(
                         page = openPage,
+                        linkIndex = linkIndex,
+                        onOpenLinkedPage = { path ->
+                            reloadNotes()
+                            db.getPage(path)?.let { linked ->
+                                if (linked.hasConflict) resolvingConflictPath = linked.path
+                                else activePagePath = linked.path
+                            }
+                        },
                         aiClient = aiClient,
                         aiEnabled = prefs.isAiConfigured,
                         aiConfigured = prefs.isAiConfigurable,
@@ -298,7 +362,17 @@ fun OmawriteApp() {
                             activePagePath = null
                             reloadNotes()
                             triggerSync(silent = true)
-                        }
+                        },
+                        syncEngine = syncEngine,
+                        isPaired = prefs.isPaired,
+                        onRestored = { msg, fetched ->
+                            activePagePath = null
+                            reloadNotes()
+                            syncStatusText = msg
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            if (!fetched) triggerSync(silent = true)
+                        },
+                        onHistoryConflict = { triggerSync(silent = true) }
                     )
                 } else {
                     Scaffold(
@@ -346,6 +420,7 @@ fun OmawriteApp() {
                                 MainTab.NOTES -> NotesListScreen(
                                     collections = collections,
                                     pages = pages,
+                                    indexedPages = indexedPages,
                                     selectedCollection = selectedCollection,
                                     syncStatus = syncStatusText,
                                     syncing = syncing,
@@ -365,6 +440,15 @@ fun OmawriteApp() {
                                     onOpenPage = { p ->
                                         if (p.hasConflict) resolvingConflictPath = p.path
                                         else activePagePath = p.path
+                                    },
+                                    onKeepRemoteDeletedPage = { p ->
+                                        db.upsertPage(p.copy(dirty = true, deletedRemote = false, forceRecreate = true))
+                                        reloadNotes()
+                                        triggerSync(silent = true)
+                                    },
+                                    onDiscardRemoteDeletedPage = { p ->
+                                        db.hardDeletePage(p.path)
+                                        reloadNotes()
                                     },
                                     onSyncNow = { triggerSync(silent = false) },
                                     onOpenThemes = { showThemeDialog = true },
@@ -387,6 +471,12 @@ fun OmawriteApp() {
                                     syncing = syncing,
                                     currentThemeId = themeId,
                                     wallpaperEnabled = themeWallpaper,
+                                    aiBaseUrl = aiBaseUrlDraft,
+                                    onAiBaseUrlChange = { aiBaseUrlDraft = it },
+                                    aiApiKey = aiApiKeyDraft,
+                                    onAiApiKeyChange = { aiApiKeyDraft = it },
+                                    aiModel = aiModelDraft,
+                                    onAiModelChange = { aiModelDraft = it },
                                     onSelectTheme = { selectTheme(it) },
                                     onToggleWallpaper = { toggleWallpaper(it) },
                                     onScanQr = { scanningQr = true },
@@ -435,6 +525,7 @@ fun OmawriteApp() {
 private fun NotesListScreen(
     collections: List<String>,
     pages: List<NotePage>,
+    indexedPages: List<IndexedPage>,
     selectedCollection: String?,
     syncStatus: String,
     syncing: Boolean,
@@ -443,6 +534,8 @@ private fun NotesListScreen(
     onCreateCollection: (String) -> Unit,
     onCreatePage: (String, String) -> Unit,
     onOpenPage: (NotePage) -> Unit,
+    onKeepRemoteDeletedPage: (NotePage) -> Unit,
+    onDiscardRemoteDeletedPage: (NotePage) -> Unit,
     onSyncNow: () -> Unit,
     onOpenThemes: () -> Unit,
 ) {
@@ -450,12 +543,59 @@ private fun NotesListScreen(
     var showNewColDialog by remember { mutableStateOf(false) }
     var showNewPageDialog by remember { mutableStateOf(false) }
 
-    val visiblePages = remember(pages, selectedCollection, searchQuery) {
-        pages.filter { p ->
-            (selectedCollection == null || p.collection == selectedCollection) &&
-                (searchQuery.isBlank() ||
-                    p.title.contains(searchQuery, ignoreCase = true) ||
-                    p.content.contains(searchQuery, ignoreCase = true))
+    // Packet S11 §3.4: blank query = browsing (existing path); non-blank =
+    // PageSearch over the pre-folded index, debounced 150ms, computed on
+    // Dispatchers.Default. Previous hits stay visible during the window;
+    // search mode keys off debouncedQuery so typing never flickers to empty.
+    var debouncedQuery by remember { mutableStateOf("") }
+    LaunchedEffect(searchQuery) {
+        delay(150)
+        debouncedQuery = searchQuery
+    }
+    var searchHits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    LaunchedEffect(indexedPages, selectedCollection, debouncedQuery) {
+        if (debouncedQuery.isBlank()) {
+            searchHits = emptyList()
+        } else {
+            val scoped = indexedPages.filter { ip ->
+                selectedCollection == null || ip.page.collection == selectedCollection
+            }
+            searchHits = withContext(Dispatchers.Default) {
+                PageSearch.search(scoped, debouncedQuery)
+            }
+        }
+    }
+    val searchMode = debouncedQuery.isNotBlank()
+    val browsingPages = remember(pages, selectedCollection) {
+        pages.filter { p -> selectedCollection == null || p.collection == selectedCollection }
+    }
+    // Browsing mode groups by collection (first segment) with folder
+    // subheaders (packet S5 §6 display-only); search mode stays flat ranked.
+    val displayRows: List<NoteListRow> = remember(
+        browsingPages, searchHits, searchMode, selectedCollection
+    ) {
+        if (searchMode) {
+            // SearchHit.page is a PageSnapshot (B60); cards need the full
+            // NotePage (badges/Keep/Discard), resolved by path.
+            val byPath = browsingPages.associateBy { it.path }
+            searchHits.mapNotNull { hit ->
+                byPath[hit.page.path]?.let { NoteListRow.PageRow(it, hit, folderDepthOf(it.path)) }
+            }
+        } else {
+            val rows = mutableListOf<NoteListRow>()
+            for ((collection, colPages) in browsingPages.groupBy { it.collection }) {
+                if (selectedCollection == null) rows += NoteListRow.Header(collection, 0)
+                val byFolder = colPages.groupBy { folderOfPath(it.path) }
+                    .entries.sortedBy { if (it.key.isEmpty()) 0 else 1 }
+                for ((folder, folderPages) in byFolder) {
+                    val depth = if (folder.isEmpty()) 0 else folder.count { it == '/' } + 1
+                    if (folder.isNotEmpty()) {
+                        rows += NoteListRow.Header("$collection/$folder", depth)
+                    }
+                    folderPages.forEach { rows += NoteListRow.PageRow(it, null, depth) }
+                }
+            }
+            rows
         }
     }
 
@@ -523,7 +663,7 @@ private fun NotesListScreen(
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Search pages...", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = TextMuted) },
+            placeholder = { Text("Search pages… try tag:ideas -draft", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = TextMuted) },
             singleLine = true,
             textStyle = TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 13.sp),
             colors = monoFieldColors(),
@@ -540,12 +680,32 @@ private fun NotesListScreen(
                 .padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(visiblePages, key = { it.path }) { page ->
+            items(displayRows, key = { row ->
+                when (row) {
+                    is NoteListRow.Header -> "hdr:${row.label}"
+                    is NoteListRow.PageRow -> row.page.path
+                }
+            }) { row ->
+                when (row) {
+                    is NoteListRow.Header -> Text(
+                        text = row.label,
+                        color = TextMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = (row.depth * 12).dp, top = 6.dp, bottom = 2.dp),
+                    )
+                    is NoteListRow.PageRow -> {
+                        val page = row.page
+                        val hit = row.hit
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(if (page.hasConflict) Amber.copy(alpha = 0.16f) else BgPanel.copy(alpha = 0.86f))
-                        .border(1.dp, if (page.hasConflict) Amber else BorderSubtle)
+                        .padding(start = (row.depth * 12).dp)
+                        .background(if (page.hasConflict || page.deletedRemote) Amber.copy(alpha = 0.16f) else BgPanel.copy(alpha = 0.86f))
+                        .border(1.dp, if (page.hasConflict || page.deletedRemote) Amber else BorderSubtle)
                         .clickable { onOpenPage(page) }
                         .padding(14.dp)
                 ) {
@@ -561,7 +721,15 @@ private fun NotesListScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (page.hasConflict) {
+                            if (page.deletedRemote) {
+                                Text(
+                                    text = "DELETED ON DESKTOP",
+                                    color = Amber,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            } else if (page.hasConflict) {
                                 Text(
                                     text = "CONFLICT",
                                     color = Amber,
@@ -579,9 +747,10 @@ private fun NotesListScreen(
                             }
                         }
                         Spacer(Modifier.height(4.dp))
-                        val preview = page.content.lineSequence()
-                            .dropWhile { it.trim().startsWith("#") || it.isBlank() }
-                            .firstOrNull().orEmpty()
+                        val preview = hit?.snippet?.takeIf { it.isNotBlank() }
+                            ?: page.content.lineSequence()
+                                .dropWhile { it.trim().startsWith("#") || it.isBlank() }
+                                .firstOrNull().orEmpty()
                         if (preview.isNotBlank()) {
                             Text(
                                 text = preview,
@@ -593,12 +762,38 @@ private fun NotesListScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                         }
+                        if (page.deletedRemote) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Deleted on desktop — edited here",
+                                color = Amber,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { onKeepRemoteDeletedPage(page) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Accent)
+                                ) { Text("Keep mine", fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
+                                OutlinedButton(onClick = { onDiscardRemoteDeletedPage(page) }) {
+                                    Text("Discard", color = Danger, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                        }
                         Text(
-                            text = "${page.collection}  ·  ${formatRelativeTime(page.updatedAtMs)}",
+                            text = (folderOfPath(page.path).let { folder ->
+                                if (folder.isEmpty()) page.collection else "${page.collection}/$folder"
+                            }) + "  ·  ${formatRelativeTime(page.updatedAtMs)}" +
+                                if (!hit?.matchedIn.isNullOrEmpty()) "  ·  ${hit!!.matchedIn}" else "",
                             color = TextMuted.copy(alpha = 0.75f),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                         )
+                    }
+                }
                     }
                 }
             }
@@ -682,6 +877,55 @@ private fun NotesListScreen(
 private fun activeCompositionOf(range: TextRange?): TextRange? =
     range?.takeIf { it.start != it.end }
 
+// Nested-folder display derivation (packet S5 §2/§6, display-only):
+// folder = middle path segments; depth = folder segment count.
+// Functions are internal (same top-level seam as the undo gate below) so
+// NestedDisplayTest can pin this derivation; the extraction is
+// visibility-only — bodies are unchanged.
+internal fun folderOfPath(path: String): String =
+    path.split('/').drop(1).dropLast(1).joinToString("/")
+
+internal fun folderDepthOf(path: String): Int {
+    val folder = folderOfPath(path)
+    return if (folder.isEmpty()) 0 else folder.count { it == '/' } + 1
+}
+
+private sealed interface NoteListRow {
+    data class Header(val label: String, val depth: Int) : NoteListRow
+    data class PageRow(val page: NotePage, val hit: SearchHit?, val depth: Int) : NoteListRow
+}
+
+// AI-accept undo gate (spec S13): pure, primitives only, internal so a
+// B13-style JVM test can pin it (seam: EditorUndoGateTest, packet §6.2).
+internal const val EDITOR_AI_ACCEPT_UNDO_WINDOW_MS: Long = 8_000L
+
+internal enum class EditorUndoDecision { UNDO, EXPIRED, STALE_TEXT, NO_BINDING }
+
+/**
+ * Mirror of service canUndoAiAccept() + freshness gate. Expiry is checked
+ * before stale-text (service order); diff == 8_000 still undoes (<=, inclusive);
+ * a backward clock jump (negative diff) passes, exactly like the service.
+ */
+internal fun editorUndoDecision(
+    beforeText: String?,
+    afterText: String?,
+    acceptStart: Int,
+    acceptedAtMs: Long,
+    currentText: String,
+    nowMs: Long,
+): EditorUndoDecision = when {
+    beforeText == null || afterText == null || acceptStart < 0 || acceptedAtMs == 0L ->
+        EditorUndoDecision.NO_BINDING
+    nowMs - acceptedAtMs > EDITOR_AI_ACCEPT_UNDO_WINDOW_MS ->
+        EditorUndoDecision.EXPIRED
+    currentText != afterText ->
+        EditorUndoDecision.STALE_TEXT
+    else -> EditorUndoDecision.UNDO
+}
+
+internal fun editorUndoCursor(beforeText: String, acceptStart: Int): Int =
+    acceptStart.coerceIn(0, beforeText.length)
+
 /**
  * True when [Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES] lists a
  * component whose class name is OmawriteAccessibilityService. The
@@ -697,9 +941,662 @@ private fun isOmawriteAccessibilityServiceEnabled(context: Context): Boolean {
     return enabled.split(':').any { it.contains("OmawriteAccessibilityService") }
 }
 
+// Pure TextFieldValue splices ported from desktop EditorMutations.js
+// (spec S4 slice 1, packet /tmp/swarm/notesmax-r6/androideditor/PACKET.md).
+// No Android/UI deps: JVM-unit-testable as-is (seam for EditorMutationsTest).
+
+private fun editorNormalize(text: String): String =
+    text.replace("\r\n", "\n").replace("\r", "\n")
+
+private fun editorReplaceRange(
+    value: TextFieldValue,
+    start: Int,
+    end: Int,
+    replacement: String,
+    selStartOffset: Int? = null,
+    selEndOffset: Int? = null,
+): TextFieldValue {
+    val text = value.text
+    val s = start.coerceIn(0, text.length)
+    val e = end.coerceIn(s, text.length)
+    val inserted = editorNormalize(replacement)
+    val insertedEnd = s + inserted.length
+    val sel = if (selStartOffset != null && selEndOffset != null) {
+        val ss = (s + selStartOffset).coerceIn(s, insertedEnd)
+        val se = (s + selEndOffset).coerceIn(s, insertedEnd)
+        if (ss <= se) TextRange(ss, se) else TextRange(se, ss)
+    } else {
+        TextRange(insertedEnd)
+    }
+    return TextFieldValue(
+        text = text.replaceRange(s, e, inserted),
+        selection = sel,
+        composition = null,
+    )
+}
+
+private fun editorToggleWrap(value: TextFieldValue, marker: String): TextFieldValue {
+    val text = value.text
+    val rawStart = value.selection.start.coerceIn(0, text.length)
+    val rawEnd = value.selection.end.coerceIn(0, text.length)
+    val start = minOf(rawStart, rawEnd)
+    val end = maxOf(rawStart, rawEnd)
+    // Slice 1 collapsed-caret behaviour (packet Q8): insert marker pair,
+    // caret between. Desktop's word-span behaviour (emphasisSpanAt) deferred.
+    if (start == end) {
+        return editorReplaceRange(value, start, end, marker + marker, marker.length, marker.length)
+    }
+    val size = marker.length
+    val mark = marker[0]
+
+    fun runFrom(position: Int, step: Int, limit: Int): Int {
+        var run = 0
+        var pos = position
+        while (pos != limit && pos in text.indices && text[pos] == mark) {
+            run++
+            pos += step
+        }
+        return run
+    }
+
+    // Whole runs only: the "*" of "**bold**" is not italic; "***" counts as both.
+    fun holds(run: Int): Boolean = run == size || (mark == '*' && run == 3)
+
+    fun hasMarker(part: String): Boolean {
+        var i = 0
+        while (i < part.length) {
+            if (part[i] == mark) {
+                var j = i
+                while (j < part.length && part[j] == mark) j++
+                if (holds(j - i)) return true
+                i = j
+            } else {
+                i++
+            }
+        }
+        return false
+    }
+
+    val selected = text.substring(start, end)
+    val inner = if (selected.length >= 2 * size) selected.substring(size, selected.length - size) else ""
+    return if (
+        holds(runFrom(start - 1, -1, -1)) &&
+        holds(runFrom(end, 1, text.length)) &&
+        !hasMarker(selected)
+    ) {
+        // Marker just outside the selection: unwrap, keep inner text selected.
+        editorReplaceRange(value, start - size, end + size, selected, 0, selected.length)
+    } else if (
+        selected.length >= 2 * size &&
+        holds(runFrom(start, 1, end)) &&
+        holds(runFrom(end - 1, -1, start - 1)) &&
+        !hasMarker(inner) &&
+        (start == 0 || text[start - 1] != mark) &&
+        (end >= text.length || text[end] != mark)
+    ) {
+        // Marker inside the selection edges: unwrap, keep inner text selected.
+        editorReplaceRange(value, start, end, inner, 0, inner.length)
+    } else {
+        editorReplaceRange(value, start, end, marker + selected + marker, size, size + selected.length)
+    }
+}
+
+private fun escapeMarkdownLinkText(linkText: String): String =
+    linkText.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+private fun escapeMarkdownLinkDestination(linkUrl: String): String =
+    linkUrl.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+// Port of desktop Backend.normalizedLinkUrl (backend.cpp): first line only,
+// "www." gains https://, http/https/ftp need a host, mailto needs "@".
+private fun normalizedClipboardUrl(raw: String?): String {
+    if (raw == null) return ""
+    var candidate = raw.trim().lineSequence().firstOrNull().orEmpty().trim()
+    if (candidate.isEmpty()) return ""
+    if (candidate.startsWith("www.", ignoreCase = true)) candidate = "https://$candidate"
+    val schemeMatch = Regex("^[A-Za-z][A-Za-z0-9+.-]*:").find(candidate) ?: return ""
+    if (candidate.any { it == ' ' || it == '\n' || it == '\r' }) return ""
+    val scheme = schemeMatch.value.dropLast(1).lowercase()
+    val rest = candidate.substring(schemeMatch.value.length)
+    return when (scheme) {
+        "mailto" -> if (rest.contains('@')) candidate else ""
+        "http", "https", "ftp" -> {
+            if (!rest.startsWith("//")) {
+                ""
+            } else {
+                val host = rest.substring(2).takeWhile { it != '/' && it != '?' && it != '#' }
+                if (host.isBlank()) "" else candidate
+            }
+        }
+        else -> ""
+    }
+}
+
+private fun editorInsertMarkdownLink(value: TextFieldValue, clipboardUrl: String): TextFieldValue {
+    val text = value.text
+    val rawStart = value.selection.start.coerceIn(0, text.length)
+    val rawEnd = value.selection.end.coerceIn(0, text.length)
+    val start = minOf(rawStart, rawEnd)
+    val end = maxOf(rawStart, rawEnd)
+    val selected = text.substring(start, end)
+    val hasUrl = clipboardUrl.isNotBlank()
+    val label = selected.ifEmpty { "link text" }
+    val url = if (hasUrl) clipboardUrl else "https://"
+    val markdown = "[" + escapeMarkdownLinkText(label) + "](" +
+        escapeMarkdownLinkDestination(url) + ")"
+    val labelLength = escapeMarkdownLinkText(label).length
+    return when {
+        selected.isEmpty() ->
+            editorReplaceRange(value, start, end, markdown, 1, 1 + labelLength)
+        !hasUrl ->
+            editorReplaceRange(value, start, end, markdown, labelLength + 3, markdown.length - 1)
+        else ->
+            editorReplaceRange(value, start, end, markdown)
+    }
+}
+
+private fun editorToggleTask(value: TextFieldValue): TextFieldValue {
+    val text = value.text
+    val selStart = value.selection.start.coerceIn(0, text.length)
+    val selEnd = value.selection.end.coerceIn(0, text.length)
+    val anchor = minOf(selStart, selEnd)
+    val active = maxOf(selStart, selEnd)
+
+    val rawLines = text.split('\n')
+    val starts = mutableListOf<Int>()
+    var acc = 0
+    for (line in rawLines) {
+        starts += acc
+        acc += line.length + 1
+    }
+
+    fun lineIndexAt(pos: Int): Int {
+        var idx = 0
+        for (i in starts.indices) {
+            if (starts[i] <= pos) idx = i
+        }
+        return idx
+    }
+
+    var first = lineIndexAt(anchor)
+    var last = lineIndexAt(active)
+    // A selection ending exactly at a line start does not touch that line.
+    if (active > anchor && last > first && starts[last] == active) last--
+
+    val taskRe = Regex("^(\\s*)([-*+]\\s+)\\[( |x|X)\\](\\s+)(.*)$")
+    val bulletRe = Regex("^(\\s*)([-*+])(\\s+)(.+)$")
+    val bareBulletRe = Regex("^(\\s*)([-*+])(\\s*)$")
+    val indentRe = Regex("^[ \\t]*")
+
+    // lineIdx -> (newLine, insertOffsetInLine); delta = newLine.length - oldLine.length.
+    val transforms = mutableMapOf<Int, Pair<String, Int>>()
+    for (i in first..last) {
+        val line = rawLines[i]
+        val transformed: Pair<String, Int>? = when {
+            taskRe.matches(line) -> {
+                val m = taskRe.find(line)!!
+                val box = if (m.groupValues[3] == " ") "x" else " "
+                val newLine = m.groupValues[1] + m.groupValues[2] + "[" + box + "]" +
+                    m.groupValues[4] + m.groupValues[5]
+                newLine to Int.MAX_VALUE
+            }
+            bulletRe.matches(line) -> {
+                val m = bulletRe.find(line)!!
+                val insertAt = m.groupValues[1].length + m.groupValues[2].length + m.groupValues[3].length
+                (line.substring(0, insertAt) + "[ ] " + line.substring(insertAt)) to insertAt
+            }
+            bareBulletRe.matches(line) -> {
+                val m = bareBulletRe.find(line)!!
+                val insertAt = m.groupValues[1].length + m.groupValues[2].length
+                (line.substring(0, insertAt) + " [ ] ") to insertAt
+            }
+            else -> {
+                val indent = indentRe.find(line)?.value.orEmpty()
+                (indent + "- [ ] " + line.substring(indent.length)) to indent.length
+            }
+        }
+        transforms[i] = transformed
+    }
+
+    val newText = rawLines.mapIndexed { i, line -> transforms[i]?.first ?: line }.joinToString("\n")
+
+    fun mapPos(pos: Int): Int {
+        val li = lineIndexAt(pos.coerceIn(0, text.length))
+        var shift = 0
+        for ((idx, tr) in transforms) {
+            val delta = tr.first.length - rawLines[idx].length
+            if (idx < li || (idx == li && pos - starts[idx] >= tr.second)) shift += delta
+        }
+        return (pos + shift).coerceIn(0, newText.length)
+    }
+
+    return TextFieldValue(
+        text = newText,
+        selection = TextRange(mapPos(selStart), mapPos(selEnd)),
+        composition = null,
+    )
+}
+
+private fun editorToggleWikilink(value: TextFieldValue): TextFieldValue {
+    val text = value.text
+    val rawStart = value.selection.start.coerceIn(0, text.length)
+    val rawEnd = value.selection.end.coerceIn(0, text.length)
+    val start = minOf(rawStart, rawEnd)
+    val end = maxOf(rawStart, rawEnd)
+    val selected = text.substring(start, end)
+    return if (
+        selected.isNotEmpty() && start >= 2 &&
+        text.startsWith("[[", start - 2) && text.startsWith("]]", end)
+    ) {
+        editorReplaceRange(value, start - 2, end + 2, selected, 0, selected.length)
+    } else if (selected.isEmpty()) {
+        editorReplaceRange(value, start, end, "[[]]", 2, 2)
+    } else {
+        editorReplaceRange(value, start, end, "[[$selected]]", 2, 2 + selected.length)
+    }
+}
+
+@Composable
+private fun EditorFormatButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) Accent else TextMuted,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+// ---- Rendered preview (spec S4 slice 2, packet §5 subset, renderer A1) ----
+// Pure block/inline parser (no theme/Android deps) + theme Colours applied
+// only in RenderedNotePreview. Fail-open: unmatched markers render literally.
+// Parser types/functions are internal (same top-level seam as the undo gate
+// above) so PreviewParseTest can pin the spans this parser produces; the
+// extraction is visibility-only — parser bodies and renderer are unchanged.
+
+internal enum class InlineKind { PLAIN, BOLD, ITALIC, BOLDITALIC, STRIKE, CODE, LINK, WIKI, TAG }
+
+internal data class InlineSeg(val text: String, val kind: InlineKind, val url: String? = null)
+
+internal sealed interface PreviewBlock {
+    internal data class Heading(val level: Int, val segs: List<InlineSeg>) : PreviewBlock
+    internal data class Paragraph(val segs: List<InlineSeg>) : PreviewBlock
+    internal data class ListItem(
+        val indent: Int,
+        val marker: String,
+        val checked: Boolean?,
+        val segs: List<InlineSeg>,
+    ) : PreviewBlock
+    internal data class Quote(val lines: List<List<InlineSeg>>) : PreviewBlock
+    internal data class Code(val text: String) : PreviewBlock
+    internal data object Hr : PreviewBlock
+}
+
+private fun combineKind(outer: InlineKind, inner: InlineKind): InlineKind = when {
+    outer == InlineKind.PLAIN -> inner
+    inner == InlineKind.PLAIN -> outer
+    outer == InlineKind.CODE || inner == InlineKind.CODE -> InlineKind.CODE
+    outer == InlineKind.LINK || inner == InlineKind.LINK -> InlineKind.LINK
+    outer == InlineKind.WIKI || inner == InlineKind.WIKI -> InlineKind.WIKI
+    outer == InlineKind.TAG || inner == InlineKind.TAG -> InlineKind.TAG
+    setOf(outer, inner) == setOf(InlineKind.BOLD, InlineKind.ITALIC) -> InlineKind.BOLDITALIC
+    else -> outer
+}
+
+internal fun parseInline(text: String, base: InlineKind = InlineKind.PLAIN): List<InlineSeg> {
+    val out = mutableListOf<InlineSeg>()
+    val plain = StringBuilder()
+    fun flushPlain() {
+        if (plain.isNotEmpty()) {
+            out += InlineSeg(plain.toString(), base)
+            plain.clear()
+        }
+    }
+    fun addSeg(segText: String, kind: InlineKind, url: String? = null) {
+        flushPlain()
+        out += InlineSeg(segText, kind, url)
+    }
+    var i = 0
+    while (i < text.length) {
+        val c = text[i]
+        when {
+            c == '\\' && i + 1 < text.length && text[i + 1] in "\\`*_{}[]()#+-.!|~>" -> {
+                plain.append(text[i + 1]); i += 2
+            }
+            text.startsWith("***", i) -> {
+                val close = text.indexOf("***", i + 3)
+                if (close > i + 3) {
+                    val inner = parseInline(text.substring(i + 3, close), combineKind(base, InlineKind.BOLDITALIC))
+                    flushPlain(); out += inner; i = close + 3
+                } else { plain.append(c); i++ }
+            }
+            text.startsWith("**", i) -> {
+                val close = text.indexOf("**", i + 2)
+                if (close > i + 2) {
+                    val inner = parseInline(text.substring(i + 2, close), combineKind(base, InlineKind.BOLD))
+                    flushPlain(); out += inner; i = close + 2
+                } else { plain.append(c); i++ }
+            }
+            text.startsWith("~~", i) -> {
+                val close = text.indexOf("~~", i + 2)
+                if (close > i + 2) {
+                    val inner = parseInline(text.substring(i + 2, close), combineKind(base, InlineKind.STRIKE))
+                    flushPlain(); out += inner; i = close + 2
+                } else { plain.append(c); i++ }
+            }
+            c == '*' || c == '_' -> {
+                val close = text.indexOf(c, i + 1)
+                if (close > i + 1) {
+                    val inner = parseInline(text.substring(i + 1, close), combineKind(base, InlineKind.ITALIC))
+                    flushPlain(); out += inner; i = close + 1
+                } else { plain.append(c); i++ }
+            }
+            c == '`' -> {
+                val close = text.indexOf('`', i + 1)
+                if (close > i + 1) {
+                    addSeg(text.substring(i + 1, close), InlineKind.CODE); i = close + 1
+                } else { plain.append(c); i++ }
+            }
+            text.startsWith("[[", i) -> {
+                val close = text.indexOf("]]", i + 2)
+                if (close > i + 2) {
+                    val inner = text.substring(i + 2, close)
+                    val target = inner.substringBefore('|').substringBefore('#').trim()
+                    val label = inner.substringAfter('|', inner.substringBefore('#')).trim()
+                    if (target.isNotEmpty()) {
+                        addSeg(label.ifEmpty { target }, InlineKind.WIKI, target); i = close + 2
+                    } else { plain.append(c); i++ }
+                } else { plain.append(c); i++ }
+            }
+            c == '[' -> {
+                val labelEnd = text.indexOf(']', i + 1)
+                val destEnd = if (labelEnd >= 0 && labelEnd + 1 < text.length && text[labelEnd + 1] == '(') {
+                    text.indexOf(')', labelEnd + 2)
+                } else -1
+                if (labelEnd > i + 1 && destEnd > labelEnd + 2) {
+                    val label = text.substring(i + 1, labelEnd)
+                    val dest = text.substring(labelEnd + 2, destEnd).trim().trim('<', '>')
+                        .substringBefore(' ').substringBefore('"')
+                    addSeg(label, InlineKind.LINK, dest); i = destEnd + 1
+                } else { plain.append(c); i++ }
+            }
+            c == '#' && (i == 0 || text[i - 1].isWhitespace()) && i + 1 < text.length &&
+                (text[i + 1].isLetterOrDigit() || text[i + 1] == '_') -> {
+                var j = i + 1
+                while (j < text.length && (text[j].isLetterOrDigit() || text[j] == '_' ||
+                        text[j] == '-' || text[j] == '/')) j++
+                val tag = text.substring(i, j).trimEnd('-', '/')
+                if (tag.length > 1) { addSeg(tag, InlineKind.TAG); i += tag.length }
+                else { plain.append(c); i++ }
+            }
+            (text.startsWith("https://", i) || text.startsWith("http://", i)) -> {
+                var j = i
+                while (j < text.length && !text[j].isWhitespace() && text[j] not in "<>)\"'") j++
+                val url = text.substring(i, j).trimEnd('.', ',', ';', ':', '!', '?')
+                if (url.length > 8) { addSeg(url, InlineKind.LINK, url); i += url.length }
+                else { plain.append(c); i++ }
+            }
+            else -> { plain.append(c); i++ }
+        }
+    }
+    flushPlain()
+    return out
+}
+
+internal fun parsePreviewBlocks(rawText: String): List<PreviewBlock> {
+    val text = editorNormalize(rawText)
+    val lines = text.split('\n')
+    val blocks = mutableListOf<PreviewBlock>()
+    val headingRe = Regex("^(#{1,6})\\s+(.*)$")
+    val hrRe = Regex("^\\s*(-{3,}|\\*{3,}|_{3,})\\s*$")
+    val taskRe = Regex("^(\\s*)[-*+]\\s+\\[( |x|X)\\]\\s+(.*)$")
+    val bulletRe = Regex("^(\\s*)[-*+]\\s+(.*)$")
+    val orderedRe = Regex("^(\\s*)(\\d+[.)])\\s+(.*)$")
+    val quoteRe = Regex("^\\s*>\\s?(.*)$")
+    val tableSepRe = Regex("^[\\s|:\\-]+$")
+
+    fun fenceRun(line: String): Pair<Char, Int>? {
+        val t = line.trimStart()
+        if (t.length < 3) return null
+        val ch = t[0]
+        if (ch != '`' && ch != '~') return null
+        val run = t.takeWhile { it == ch }.length
+        return if (run >= 3) ch to run else null
+    }
+
+    var i = 0
+    val paragraph = mutableListOf<String>()
+    fun flushParagraph() {
+        if (paragraph.isNotEmpty()) {
+            blocks += PreviewBlock.Paragraph(parseInline(paragraph.joinToString(" ")))
+            paragraph.clear()
+        }
+    }
+    while (i < lines.size) {
+        val line = lines[i]
+        val fence = fenceRun(line)
+        val heading = headingRe.find(line)
+        val task = taskRe.find(line)
+        val bullet = if (task == null) bulletRe.find(line) else null
+        val ordered = if (task == null && bullet == null) orderedRe.find(line) else null
+        val quote = quoteRe.find(line)
+        when {
+            fence != null -> {
+                flushParagraph()
+                val codeLines = mutableListOf<String>()
+                i++
+                while (i < lines.size) {
+                    val close = fenceRun(lines[i])
+                    if (close != null && close.first == fence.first && close.second >= fence.second) break
+                    codeLines += lines[i]
+                    i++
+                }
+                if (i < lines.size) i++
+                blocks += PreviewBlock.Code(codeLines.joinToString("\n"))
+            }
+            line.isBlank() -> { flushParagraph(); i++ }
+            heading != null -> {
+                flushParagraph()
+                blocks += PreviewBlock.Heading(heading.groupValues[1].length, parseInline(heading.groupValues[2]))
+                i++
+            }
+            hrRe.matches(line) -> { flushParagraph(); blocks += PreviewBlock.Hr; i++ }
+            tableSepRe.matches(line) && '-' in line && '|' in line -> { flushParagraph(); i++ }
+            quote != null -> {
+                flushParagraph()
+                val quoteLines = mutableListOf<List<InlineSeg>>()
+                while (i < lines.size) {
+                    val q = quoteRe.find(lines[i]) ?: break
+                    quoteLines += parseInline(q.groupValues[1])
+                    i++
+                }
+                blocks += PreviewBlock.Quote(quoteLines)
+            }
+            task != null -> {
+                flushParagraph()
+                val indent = task.groupValues[1].length / 2
+                val checked = task.groupValues[2] != " "
+                blocks += PreviewBlock.ListItem(indent, if (checked) "☑" else "☐", checked, parseInline(task.groupValues[3]))
+                i++
+            }
+            bullet != null -> {
+                flushParagraph()
+                blocks += PreviewBlock.ListItem(bullet.groupValues[1].length / 2, "•", null, parseInline(bullet.groupValues[2]))
+                i++
+            }
+            ordered != null -> {
+                flushParagraph()
+                blocks += PreviewBlock.ListItem(
+                    ordered.groupValues[1].length / 2, ordered.groupValues[2], null,
+                    parseInline(ordered.groupValues[3]),
+                )
+                i++
+            }
+            else -> { paragraph += line.trim(); i++ }
+        }
+    }
+    flushParagraph()
+    return blocks
+}
+
+@Composable
+private fun InlineStyledText(segs: List<InlineSeg>, style: TextStyle, checkedDone: Boolean = false) {
+    val context = LocalContext.current
+    val annotated = buildAnnotatedString {
+        for (seg in segs) {
+            val segStyle = SpanStyle(
+                fontWeight = when (seg.kind) {
+                    InlineKind.BOLD, InlineKind.BOLDITALIC -> FontWeight.Bold
+                    else -> null
+                },
+                fontStyle = if (seg.kind == InlineKind.ITALIC || seg.kind == InlineKind.BOLDITALIC) {
+                    FontStyle.Italic
+                } else {
+                    null
+                },
+                textDecoration = when {
+                    seg.kind == InlineKind.STRIKE || (checkedDone && seg.kind == InlineKind.PLAIN) ->
+                        TextDecoration.LineThrough
+                    else -> null
+                },
+                fontFamily = if (seg.kind == InlineKind.CODE) FontFamily.Monospace else null,
+                background = if (seg.kind == InlineKind.CODE) BgInput else Color.Unspecified,
+                color = when (seg.kind) {
+                    InlineKind.LINK, InlineKind.WIKI, InlineKind.TAG -> Accent
+                    else -> if (checkedDone) TextMuted else Color.Unspecified
+                },
+            )
+            val annotation = when (seg.kind) {
+                InlineKind.LINK -> "URL" to (seg.url ?: "")
+                InlineKind.WIKI -> "WIKI" to (seg.url ?: "")
+                else -> null
+            }
+            if (annotation != null) pushStringAnnotation(annotation.first, annotation.second)
+            withStyle(segStyle) { append(seg.text) }
+            if (annotation != null) pop()
+        }
+    }
+    val hasLinks = segs.any { it.kind == InlineKind.LINK || it.kind == InlineKind.WIKI }
+    if (hasLinks) {
+        ClickableText(
+            text = annotated,
+            style = style,
+            onClick = { offset ->
+                annotated.getStringAnnotations("URL", offset, offset).firstOrNull()?.let { ann ->
+                    val url = ann.item
+                    if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("mailto:")) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }
+                    }
+                }
+                // Wikilink tap-to-open is slice 3 (packet §7); slice 2 renders only.
+            },
+        )
+    } else {
+        Text(text = annotated, style = style)
+    }
+}
+
+@Composable
+private fun RenderedNotePreview(text: String) {
+    val blocks = remember(text) { parsePreviewBlocks(text) }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (block in blocks) {
+            when (block) {
+                is PreviewBlock.Heading -> {
+                    val size = when (block.level) {
+                        1 -> 24.sp; 2 -> 20.sp; 3 -> 17.sp; else -> 15.sp
+                    }
+                    InlineStyledText(
+                        block.segs,
+                        TextStyle(color = TextMain, fontFamily = FontFamily.Monospace,
+                            fontSize = size, lineHeight = (size.value * 1.3f).sp, fontWeight = FontWeight.Bold),
+                    )
+                }
+                is PreviewBlock.Paragraph ->
+                    InlineStyledText(
+                        block.segs,
+                        TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 22.sp),
+                    )
+                is PreviewBlock.ListItem -> {
+                    val done = block.checked == true
+                    Row(modifier = Modifier.padding(start = (block.indent * 14).dp)) {
+                        Text(
+                            text = block.marker + " ",
+                            color = if (block.checked != null) Accent else TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 14.sp,
+                        )
+                        InlineStyledText(
+                            block.segs,
+                            TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp),
+                            checkedDone = done,
+                        )
+                    }
+                }
+                is PreviewBlock.Quote -> {
+                    Row {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(48.dp)
+                                .background(Accent)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            block.lines.forEach { segs ->
+                                InlineStyledText(
+                                    segs,
+                                    TextStyle(color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp),
+                                )
+                            }
+                        }
+                    }
+                }
+                is PreviewBlock.Code -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(BgPanel)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = block.text,
+                            color = TextMain,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                }
+                PreviewBlock.Hr -> HorizontalDivider(color = BorderSubtle)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
 @Composable
 private fun PageEditorScreen(
     page: NotePage,
+    linkIndex: PageLinks.LinkIndex?,
+    onOpenLinkedPage: (String) -> Unit,
     aiClient: AiClient,
     aiEnabled: Boolean,
     aiConfigured: Boolean,
@@ -708,6 +1605,10 @@ private fun PageEditorScreen(
     onResolveAndSync: (String) -> Unit,
     onDelete: () -> Unit,
     onBack: () -> Unit,
+    syncEngine: SyncEngine,
+    isPaired: Boolean,
+    onRestored: (message: String, fetched: Boolean) -> Unit,
+    onHistoryConflict: () -> Unit,
 ) {
     var content by remember(page.path) {
         mutableStateOf(
@@ -721,9 +1622,23 @@ private fun PageEditorScreen(
     var suggestion by remember(page.path) { mutableStateOf("") }
     var lastBeforeAiAccept by remember(page.path) { mutableStateOf<String?>(null) }
     var lastAcceptedAfterText by remember(page.path) { mutableStateOf<String?>(null) }
+    var lastAcceptedSelStart by remember(page.path) { mutableIntStateOf(-1) }
+    var lastAcceptedAtMs by remember(page.path) { mutableStateOf(0L) }
     var loadingAi by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showLinks by remember { mutableStateOf(false) }
+    var previewOpen by remember(page.path) { mutableStateOf(false) }
+    // Version history (packet S23 §3.2): sheet + restore-confirm state.
+    var showHistory by remember(page.path) { mutableStateOf(false) }
+    var historyLoading by remember(page.path) { mutableStateOf(false) }
+    var historyVersions by remember(page.path) { mutableStateOf<List<PageVersion>>(emptyList()) }
+    var historyMessage by remember(page.path) { mutableStateOf<String?>(null) }
+    var pendingRestore by remember(page.path) { mutableStateOf<PageVersion?>(null) }
+    var restoringVersionId by remember(page.path) { mutableStateOf<String?>(null) }
+    var restoreInFlight by remember(page.path) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val editorFocusRequester = remember { FocusRequester() }
     var aiJob by remember { mutableStateOf<Job?>(null) }
     // Near on/off switch state, mirrored to prefs via onToggleAi.
     var aiOn by remember(page.path) { mutableStateOf(aiEnabled) }
@@ -753,6 +1668,16 @@ private fun PageEditorScreen(
         suggestionForComposition = null
     }
 
+    // Sole clear site for the AI-accept undo binding (undoOrDismissSuggestion):
+    // deliberately NOT folded into invalidateAi()/scheduleAi(), which run on
+    // paths that must preserve a legal undo (packet S13 §4.7/4.8).
+    fun clearLastAiAcceptBinding() {
+        lastBeforeAiAccept = null
+        lastAcceptedAfterText = null
+        lastAcceptedSelStart = -1
+        lastAcceptedAtMs = 0L
+    }
+
     fun invalidateAi() {
         aiGeneration += 1
         aiJob?.cancel()
@@ -768,18 +1693,28 @@ private fun PageEditorScreen(
     val currentContent by rememberUpdatedState(content)
     val currentLastSavedText by rememberUpdatedState(lastSavedText)
     val currentOnSave by rememberUpdatedState(onSave)
+    // Flush-suppression holder (packet S23 §4.1): same rememberUpdatedState
+    // pattern as above so once-registered lifecycle/back closures read live.
+    val currentRestoreInFlight by rememberUpdatedState(restoreInFlight)
 
     fun flushSave(text: String = currentContent.text) {
+        if (currentRestoreInFlight) return
         if (text != currentLastSavedText) {
             currentOnSave(text)
             lastSavedText = text
         }
     }
 
-    // System back: force-save, then pop to the list (which reloads+syncs).
+    // System back: preview returns to Edit first (two-step); otherwise
+    // force-save, then pop to the list (which reloads+syncs).
     BackHandler {
-        flushSave(content.text)
-        onBack()
+        if (restoreInFlight) return@BackHandler
+        if (previewOpen && !showDeleteConfirm && !showLinks) {
+            previewOpen = false
+        } else {
+            flushSave(content.text)
+            onBack()
+        }
     }
 
     // Flush on pause (home/switch away) and on dispose, so a typing burst
@@ -909,6 +1844,8 @@ private fun PageEditorScreen(
         val newText = text.replaceRange(rangeStart, rangeEnd, currentSuggestion)
         lastBeforeAiAccept = text
         lastAcceptedAfterText = newText
+        lastAcceptedSelStart = rangeStart
+        lastAcceptedAtMs = System.currentTimeMillis()
         // Composition was verified empty above, so clearing it here is
         // explicit and does not interrupt an active IME composition.
         val newValue = TextFieldValue(
@@ -927,18 +1864,25 @@ private fun PageEditorScreen(
     fun undoOrDismissSuggestion() {
         val prev = lastBeforeAiAccept
         if (prev != null) {
-            // Freshness gate (mirrors desktop): only restore if the text is
-            // still exactly what the accepted suggestion produced. If the
-            // user has edited since, just clear the suggestion/bindings.
-            val fresh = content.text == lastAcceptedAfterText
-            lastBeforeAiAccept = null
-            lastAcceptedAfterText = null
+            // Capture before clearing (service L1111 discipline): decision is
+            // computed at execution time (8s window re-check + freshness);
+            // every binding-present outcome clears + invalidates, only UNDO rewrites.
+            val capturedStart = lastAcceptedSelStart
+            val decision = editorUndoDecision(
+                beforeText = prev,
+                afterText = lastAcceptedAfterText,
+                acceptStart = capturedStart,
+                acceptedAtMs = lastAcceptedAtMs,
+                currentText = content.text,
+                nowMs = System.currentTimeMillis(),
+            )
+            clearLastAiAcceptBinding()
             invalidateAi()
             aiStatusHint = null
-            if (fresh) {
+            if (decision == EditorUndoDecision.UNDO) {
                 content = TextFieldValue(
                     text = prev,
-                    selection = TextRange(prev.length),
+                    selection = TextRange(editorUndoCursor(prev, capturedStart)),
                     composition = null,
                 )
                 flushSave(prev)
@@ -948,6 +1892,124 @@ private fun PageEditorScreen(
             // cannot resurrect the suggestion right after dismissal.
             invalidateAi()
             aiStatusHint = null
+        }
+    }
+
+    // Canonical programmatic-edit funnel (mirrors acceptSuggestion's tail):
+    // assign -> flushSave -> scheduleAi (generation bump stales any
+    // in-flight suggestion). Refuses under an active IME composition,
+    // exactly like accept; toolbar buttons are also disabled then.
+    fun applyEditorEdit(newValue: TextFieldValue) {
+        if (activeCompositionOf(content.composition) != null) return
+        content = newValue
+        flushSave(newValue.text)
+        scheduleAi(newValue)
+        editorFocusRequester.requestFocus()
+    }
+
+    fun clipboardUrlNow(): String {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+        val clip = cm.primaryClip ?: return ""
+        if (clip.itemCount == 0) return ""
+        val raw = runCatching { clip.getItemAt(0).coerceToText(context)?.toString() }.getOrNull()
+        return normalizedClipboardUrl(raw)
+    }
+
+    fun fmtHistoryDate(ms: Long): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+
+    fun fmtHistorySize(bytes: Long): String =
+        if (bytes < 1024) "$bytes B" else "${Math.round(bytes / 1024.0)} KB"
+
+    fun loadHistory() {
+        scope.launch {
+            historyLoading = true
+            when (val o = syncEngine.listPageHistory(page.path)) {
+                is HistoryOutcome.Ok -> { historyVersions = o.value; historyMessage = null }
+                HistoryOutcome.Offline -> historyMessage = "Desktop unreachable — history needs your paired desktop."
+                HistoryOutcome.Unpaired -> historyMessage = "Pair with desktop to browse version history."
+                HistoryOutcome.Unauthorized -> historyMessage = "Device token revoked — re-pair with desktop."
+                HistoryOutcome.NotFound -> historyMessage = "No history found for this page."
+                is HistoryOutcome.Http -> historyMessage = "Desktop returned HTTP ${o.code}."
+                is HistoryOutcome.Error -> historyMessage = o.message
+                is HistoryOutcome.Conflict -> historyMessage = "Unexpected conflict — sync and retry."
+            }
+            historyLoading = false
+        }
+    }
+
+    fun openHistory() {
+        if (restoreInFlight || historyLoading) return
+        showHistory = true
+        historyMessage = null
+        when {
+            page.hasConflict -> historyMessage =
+                "Resolve the sync conflict first — restore is blocked while this page has a conflict."
+            !isPaired -> historyMessage =
+                "Pair with desktop to browse version history. (History lives on desktop.)"
+            else -> loadHistory()
+        }
+    }
+
+    fun clearRestoreFlags() {
+        restoreInFlight = false
+        restoringVersionId = null
+        pendingRestore = null
+    }
+
+    // Packet S23 §3.5/§4.2 exact ordering. Flag is cleared on EVERY non-Ok
+    // outcome (B85-corrected semantics); on Ok it is intentionally NEVER
+    // cleared — the parent disposes this editor with suppression held.
+    fun confirmRestore(v: PageVersion) {
+        if (restoreInFlight) return
+        flushSave(content.text)
+        restoreInFlight = true
+        restoringVersionId = v.id
+        historyMessage = null
+        invalidateAi()
+        scope.launch {
+            when (val o = syncEngine.restorePageVersion(page.path, v.id)) {
+                is HistoryOutcome.Ok -> {
+                    pendingRestore = null
+                    onRestored(
+                        if (o.value.fetched) "Restored ${fmtHistoryDate(v.updatedAtMs)}"
+                        else "Restored on desktop — syncing to fetch it",
+                        o.value.fetched,
+                    )
+                }
+                is HistoryOutcome.Conflict -> {
+                    clearRestoreFlags()
+                    historyMessage =
+                        "Desktop changed this page since your last sync — syncing… then reopen History and try again."
+                    onHistoryConflict()
+                }
+                HistoryOutcome.NotFound -> {
+                    clearRestoreFlags()
+                    historyMessage =
+                        "That version is gone (history is thinned and kept up to 30 days) — list refreshed."
+                    loadHistory()
+                }
+                HistoryOutcome.Offline -> {
+                    clearRestoreFlags()
+                    historyMessage = "Desktop unreachable — history needs your paired desktop."
+                }
+                HistoryOutcome.Unauthorized -> {
+                    clearRestoreFlags()
+                    historyMessage = "Device token revoked — re-pair with desktop."
+                }
+                HistoryOutcome.Unpaired -> {
+                    clearRestoreFlags()
+                    historyMessage = "Pair with desktop to browse version history."
+                }
+                is HistoryOutcome.Http -> {
+                    clearRestoreFlags()
+                    historyMessage = "Desktop returned HTTP ${o.code}."
+                }
+                is HistoryOutcome.Error -> {
+                    clearRestoreFlags()
+                    historyMessage = o.message
+                }
+            }
         }
     }
 
@@ -966,7 +2028,7 @@ private fun PageEditorScreen(
             TextButton(onClick = {
                 flushSave(content.text)
                 onBack()
-            }) {
+            }, enabled = !restoreInFlight) {
                 Text("← Back", color = TextMain, fontFamily = FontFamily.Monospace)
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -986,11 +2048,42 @@ private fun PageEditorScreen(
                     fontSize = 10.sp,
                 )
             }
-            TextButton(onClick = { showDeleteConfirm = true }) {
+            TextButton(onClick = { showLinks = true }, enabled = linkIndex != null) {
+                Text("Links", color = if (linkIndex != null) Accent else TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+            }
+            TextButton(onClick = { openHistory() }, enabled = !restoreInFlight) {
+                Text("History", color = if (restoreInFlight) TextMuted else Accent, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+            }
+            TextButton(onClick = { showDeleteConfirm = true }, enabled = !restoreInFlight) {
                 Text("Del", color = Danger, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             }
         }
         HorizontalDivider(color = BorderSubtle)
+
+        // Edit|Preview segment (packet S4 slice 2). Hidden on conflict pages.
+        // Entering preview flushes + invalidates AI (packet invariant); leaving
+        // preview changes nothing (no flush, no scheduleAi).
+        if (!page.hasConflict) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BgPanel.copy(alpha = 0.88f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MonoChip("Edit", selected = !previewOpen) { previewOpen = false }
+                MonoChip("Preview", selected = previewOpen) {
+                    if (!previewOpen) {
+                        flushSave(content.text)
+                        invalidateAi()
+                        aiStatusHint = null
+                        previewOpen = true
+                    }
+                }
+            }
+            HorizontalDivider(color = BorderSubtle)
+        }
 
         if (page.hasConflict) {
             Row(
@@ -1025,6 +2118,30 @@ private fun PageEditorScreen(
             }
         }
 
+        if (page.deletedRemote) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF281F12))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Deleted on desktop — edited here",
+                    color = Amber,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        val showPreview = previewOpen && !page.hasConflict
+        if (showPreview) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                RenderedNotePreview(content.text)
+            }
+        } else {
         // Distraction-free monochrome editor
         Box(
             modifier = Modifier
@@ -1035,6 +2152,7 @@ private fun PageEditorScreen(
         ) {
             BasicTextField(
                 value = content,
+                enabled = !restoreInFlight,
                 onValueChange = { next ->
                     // Split text vs selection changes: only a text change
                     // persists + (re)schedules AI. A selection/composition-
@@ -1060,12 +2178,52 @@ private fun PageEditorScreen(
                     lineHeight = 24.sp,
                 ),
                 cursorBrush = SolidColor(Accent),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.focusRequester(editorFocusRequester).fillMaxSize(),
             )
+        }
+        }
+
+        // Formatting toolbar (slice 1, Edit mode only): above the AI bar, rides above the IME.
+        // Disabled while an IME composition is active — never replace the
+        // value under a composition (applyEditorEdit re-checks too).
+        val composing = activeCompositionOf(content.composition) != null
+        if (!showPreview) {
+        HorizontalDivider(color = BorderSubtle)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(BgPanel)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            EditorFormatButton("**", enabled = !composing && !restoreInFlight) {
+                applyEditorEdit(editorToggleWrap(content, "**"))
+            }
+            EditorFormatButton("*", enabled = !composing && !restoreInFlight) {
+                applyEditorEdit(editorToggleWrap(content, "*"))
+            }
+            EditorFormatButton("~~", enabled = !composing && !restoreInFlight) {
+                applyEditorEdit(editorToggleWrap(content, "~~"))
+            }
+            EditorFormatButton("`", enabled = !composing && !restoreInFlight) {
+                applyEditorEdit(editorToggleWrap(content, "`"))
+            }
+            EditorFormatButton("[]()", enabled = !composing && !restoreInFlight) {
+                applyEditorEdit(editorInsertMarkdownLink(content, clipboardUrlNow()))
+            }
+            EditorFormatButton("[[ ]]", enabled = !composing && !restoreInFlight) {
+                applyEditorEdit(editorToggleWikilink(content))
+            }
+            EditorFormatButton("☑", enabled = !composing && !restoreInFlight) {
+                applyEditorEdit(editorToggleTask(content))
+            }
+        }
         }
 
         // Inline AI suggestion bar above keyboard (Swipe → accept, Swipe ← undo/dismiss)
-        if (aiConfigured) {
+        if (aiConfigured && !showPreview) {
             HorizontalDivider(color = BorderSubtle)
             var dragTotal by remember { mutableStateOf(0f) }
             // Accept is enabled only for the FINAL result of the current
@@ -1079,6 +2237,12 @@ private fun PageEditorScreen(
                 suggestionForSelEnd == content.selection.end &&
                 suggestionForComposition == activeCompositionOf(content.composition) &&
                 activeCompositionOf(content.composition) == null
+            // Undo label uses the same pure gate as execution (packet S13 §4.6);
+            // execution-time re-check in undoOrDismissSuggestion() stays authoritative.
+            val canUndoSuggestion = editorUndoDecision(
+                lastBeforeAiAccept, lastAcceptedAfterText, lastAcceptedSelStart, lastAcceptedAtMs,
+                content.text, System.currentTimeMillis(),
+            ) == EditorUndoDecision.UNDO
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1107,7 +2271,7 @@ private fun PageEditorScreen(
                         suggestion.isNotBlank() && suggestionIsFinal -> "✦ $suggestion  →"
                         suggestion.isNotBlank() -> "✦ $suggestion"
                         loadingAi -> "✦ thinking..."
-                        lastBeforeAiAccept != null -> "← Swipe left to undo  ·  Tap to suggest"
+                        canUndoSuggestion -> "← Swipe left to undo  ·  Tap to suggest"
                         else -> "✦ Tap to suggest"
                     },
                     color = if (suggestion.isNotBlank()) Color(0xFFD6EAFF) else TextMuted,
@@ -1172,6 +2336,264 @@ private fun PageEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("Cancel", color = TextMuted, fontFamily = FontFamily.Monospace)
+                }
+            }
+        )
+    }
+
+    // Links sheet (packet S11 §4.3, AlertDialog fallback): outgoing links are
+    // computed from LIVE editor text; backlinks from the pages snapshot index.
+    val idx = linkIndex
+    if (showLinks && idx != null) {
+        val outgoing = remember(content.text, idx) {
+            PageLinks.extractAndResolve(page, content.text, idx)
+        }
+        val backlinks = remember(idx) { PageLinks.backlinksFor(page.path, idx) }
+        fun openLinked(path: String) {
+            showLinks = false
+            flushSave(content.text)
+            onOpenLinkedPage(path)
+        }
+        AlertDialog(
+            onDismissRequest = { showLinks = false },
+            containerColor = BgPanel,
+            title = { Text("Links", color = TextMain, fontFamily = FontFamily.Monospace) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (outgoing.isNotEmpty()) {
+                        Text(
+                            text = "OUTGOING LINKS (${outgoing.size})",
+                            color = Accent,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        outgoing.forEach { link ->
+                            val resolved = link.resolvedPath
+                            if (resolved != null) {
+                                Text(
+                                    text = link.target,
+                                    color = TextMain,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { openLinked(resolved) }
+                                        .padding(vertical = 4.dp),
+                                )
+                            } else {
+                                Text(
+                                    text = "${link.target} — not found",
+                                    color = TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (backlinks.isNotEmpty()) {
+                        Text(
+                            text = "BACKLINKS (${backlinks.size})",
+                            color = Accent,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        backlinks.forEach { source ->
+                            Text(
+                                text = "${source.title}  ·  ${source.collection}  ·  ${formatRelativeTime(source.updatedAtMs)}",
+                                color = TextMain,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { openLinked(source.path) }
+                                    .padding(vertical = 4.dp),
+                            )
+                        }
+                    }
+                    if (outgoing.isEmpty() && backlinks.isEmpty()) {
+                        Text(
+                            text = "No links found.",
+                            color = TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLinks = false }) {
+                    Text("Close", color = TextMuted, fontFamily = FontFamily.Monospace)
+                }
+            }
+        )
+    }
+
+    // Version history sheet (packet S23 §3.2; AlertDialog fallback pre-approved
+    // there instead of ModalBottomSheet). Dismiss ignored while restoring.
+    if (showHistory) {
+        AlertDialog(
+            onDismissRequest = { if (!restoreInFlight) showHistory = false },
+            containerColor = BgPanel,
+            title = {
+                Column {
+                    Text("Version history", color = TextMain, fontFamily = FontFamily.Monospace)
+                    Text(page.path, color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (historyMessage != null) {
+                        Text(
+                            text = historyMessage!!,
+                            color = Amber,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
+                        if (!page.hasConflict && isPaired && !historyLoading) {
+                            TextButton(onClick = { loadHistory() }) {
+                                Text("Retry", color = Accent, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    when {
+                        historyLoading -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Loading versions…",
+                                    color = TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                        historyVersions.isEmpty() && historyMessage == null -> {
+                            Text(
+                                text = "No saved versions yet. Versions are kept when a page is " +
+                                    "overwritten or deleted during sync. First creation saves none.",
+                                color = TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        historyVersions.isNotEmpty() -> {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                items(historyVersions, key = { it.id }) { v ->
+                                    val inFlight = restoringVersionId == v.id
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = !restoreInFlight) { pendingRestore = v }
+                                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = fmtHistoryDate(v.updatedAtMs),
+                                                color = TextMain,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                            )
+                                            Text(
+                                                text = fmtHistorySize(v.sizeBytes),
+                                                color = TextMuted,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                        Text(
+                                            text = if (inFlight) "Restoring…" else "Restore",
+                                            color = if (inFlight) TextMuted else Accent,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { if (!restoreInFlight) showHistory = false }) {
+                    Text("Close", color = TextMuted, fontFamily = FontFamily.Monospace)
+                }
+            }
+        )
+    }
+
+    // Restore confirm (packet S23 §3.3): substitutes for desktop tooltip preview
+    // (no version-content endpoint exists). DeletedRemote pages recreate (§1.1b).
+    pendingRestore?.let { v ->
+        AlertDialog(
+            onDismissRequest = { if (!restoreInFlight) pendingRestore = null },
+            containerColor = BgPanel,
+            title = { Text("Restore this version?", color = TextMain, fontFamily = FontFamily.Monospace) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "${fmtHistoryDate(v.updatedAtMs)} · ${fmtHistorySize(v.sizeBytes)}",
+                        color = TextMain,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                    )
+                    if (content.text != page.baseContent) {
+                        Text(
+                            text = "Your current text on this phone hasn't been synced. Restoring " +
+                                "replaces it here — that unsynced text is discarded. (The desktop " +
+                                "version is saved to history first, so restoring stays undoable.)",
+                            color = Amber,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    if (page.deletedRemote) {
+                        Text(
+                            text = "This page was deleted on desktop. Restoring recreates it.",
+                            color = Amber,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Text(
+                        text = "Restoring replaces the page on desktop with this version. " +
+                            "The current desktop version is saved to history first.",
+                        color = TextMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { confirmRestore(v) },
+                    enabled = !restoreInFlight,
+                ) {
+                    Text(
+                        text = if (restoreInFlight) "Restoring…" else "Restore",
+                        color = Danger,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (!restoreInFlight) pendingRestore = null }) {
                     Text("Cancel", color = TextMuted, fontFamily = FontFamily.Monospace)
                 }
             }
@@ -1487,6 +2909,12 @@ private fun SyncAndSettingsScreen(
     syncing: Boolean,
     currentThemeId: String,
     wallpaperEnabled: Boolean,
+    aiBaseUrl: String,
+    onAiBaseUrlChange: (String) -> Unit,
+    aiApiKey: String,
+    onAiApiKeyChange: (String) -> Unit,
+    aiModel: String,
+    onAiModelChange: (String) -> Unit,
     onSelectTheme: (String) -> Unit,
     onToggleWallpaper: (Boolean) -> Unit,
     onScanQr: () -> Unit,
@@ -1503,9 +2931,6 @@ private fun SyncAndSettingsScreen(
     var aiEnabled by remember { mutableStateOf(prefs.aiEnabled) }
     var aiContextTokens by remember { mutableStateOf(prefs.aiContextTokens) }
     var aiReasoningMode by remember { mutableStateOf(prefs.aiReasoningMode) }
-    var aiBaseUrl by remember { mutableStateOf(prefs.aiBaseUrl) }
-    var aiApiKey by remember { mutableStateOf(prefs.aiApiKey) }
-    var aiModel by remember { mutableStateOf(prefs.aiModel) }
     var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var modelsStatus by remember { mutableStateOf("") }
 
@@ -1693,12 +3118,12 @@ private fun SyncAndSettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 presets.forEach { (label, url) ->
-                    MonoChip(label, selected = aiBaseUrl.trimEnd('/') == url) { aiBaseUrl = url }
+                    MonoChip(label, selected = aiBaseUrl.trimEnd('/') == url) { onAiBaseUrlChange(url) }
                 }
             }
             OutlinedTextField(
                 value = aiBaseUrl,
-                onValueChange = { aiBaseUrl = it },
+                onValueChange = { onAiBaseUrlChange(it) },
                 label = { Text("Base URL", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
                 singleLine = true,
                 textStyle = TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp),
@@ -1707,7 +3132,7 @@ private fun SyncAndSettingsScreen(
             )
             OutlinedTextField(
                 value = aiApiKey,
-                onValueChange = { aiApiKey = it },
+                onValueChange = { onAiApiKeyChange(it) },
                 label = { Text("API Key", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
                 singleLine = true,
                 textStyle = TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp),
@@ -1717,7 +3142,7 @@ private fun SyncAndSettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = aiModel,
-                    onValueChange = { aiModel = it },
+                    onValueChange = { onAiModelChange(it) },
                     label = { Text("Model", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
                     singleLine = true,
                     textStyle = TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp),
@@ -1747,7 +3172,7 @@ private fun SyncAndSettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     fetchedModels.take(30).forEach { m ->
-                        MonoChip(m, selected = aiModel == m) { aiModel = m }
+                        MonoChip(m, selected = aiModel == m) { onAiModelChange(m) }
                     }
                 }
             }
@@ -1777,10 +3202,11 @@ private fun SyncAndSettingsScreen(
                 onClick = {
                     // Capture stored values before writing: clearing the
                     // latency latch + negative cache on Save is only
-                    // correct when model/baseUrl/reasoning/context/enabled
+                    // correct when apiKey/model/baseUrl/reasoning/context/enabled
                     // actually changed (unchanged saves keep the latch).
                     val prevEnabled = prefs.aiEnabled
                     val prevBaseUrl = prefs.aiBaseUrl
+                    val prevApiKey = prefs.aiApiKey
                     val prevModel = prefs.aiModel
                     val prevReasoningMode = prefs.aiReasoningMode
                     val prevContextTokens = prefs.aiContextTokens
@@ -1791,6 +3217,7 @@ private fun SyncAndSettingsScreen(
                     prefs.aiApiKey = aiApiKey
                     prefs.aiModel = aiModel
                     val aiConfigChanged = aiEnabled != prevEnabled ||
+                        aiApiKey != prevApiKey ||
                         aiBaseUrl.trim().trimEnd('/') != prevBaseUrl.trim().trimEnd('/') ||
                         aiModel.trim() != prevModel.trim() ||
                         aiReasoningMode.trim().lowercase() != prevReasoningMode.trim().lowercase() ||

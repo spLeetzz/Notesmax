@@ -31,7 +31,7 @@ ApplicationWindow {
     readonly property real textScale: backend.textScale
     readonly property int editorFontPixelSize: scaledSize(20)
     readonly property int footerHeight: scaledSize(32)
-    property bool sidebarOpen: false
+    property bool sidebarOpen: true
     property bool previewOpen: false
     // Alias for previewOpen, for readers that ask for the mode by name.
     readonly property bool previewMode: previewOpen
@@ -46,15 +46,32 @@ ApplicationWindow {
     readonly property int sidebarWidth: sidebarOpen
         ? Math.min(scaledSize(250), Math.round(width * 0.35))
         : 0
+    // Inline footer status gets only the space truly left after the
+    // buttons and pills in footerStatus, the gaps around the status,
+    // and the right-anchored word count (all measured, not a fixed
+    // reserve), capped as before. Below a readable minimum there is
+    // no honest inline room left — at 720px with the sidebar open the
+    // remainder is negative — so the status moves to a chip above the
+    // footer instead of running underneath the word count.
+    readonly property int footerStatusMinInlineWidth: scaledSize(120)
+    readonly property int footerStatusInlineWidth: Math.floor(Math.min(
+        scaledSize(360), width / 3,
+        Math.max(0, width - sidebarWidth - 12 - footerStatus.width
+                 - scaledSize(12) - scaledSize(12) - 12
+                 - wordCountLabel.implicitWidth)))
+    readonly property bool footerStatusChipMode:
+        footerStatusInlineWidth < footerStatusMinInlineWidth
     readonly property string breadcrumbText: {
         var tabs = backend.openTabs;
         var i = backend.activeTabIndex;
         if (i < 0 || i >= tabs.length)
             return "";
         var p = tabs[i].path || tabs[i].title || "";
-        if (p.startsWith("/"))
-            return p.split("/").pop();
-        return p.split("/").join(" \u203a ");
+        var segments = p.startsWith("/") ? [p.split("/").pop()] : p.split("/");
+        var lastSegment = segments[segments.length - 1];
+        if (lastSegment.toLowerCase().endsWith(".md"))
+            segments[segments.length - 1] = lastSegment.slice(0, -3);
+        return segments.join(" \u203a ");
     }
     // Never wider than the Flickable's viewport, whatever the floor asks for:
     // a tiling compositor can resize the window below its minimum width.
@@ -71,6 +88,8 @@ ApplicationWindow {
     property url pendingOpenUrl
     property string pendingAction: ""
     property int pendingCloseTab: -1
+    property string pendingDeletePath: ""
+    property url pendingDeleteUrl
     property bool replaceOpen: false
     property bool awaitingPendingSave: false
     property int lastWindowVisibility: Window.Windowed
@@ -95,9 +114,22 @@ ApplicationWindow {
     }
 
     function requestOpen(url) {
+        var target = url ? url.toString() : "";
+        if (target.length > 0 && target === backend.fileUrl.toString()) {
+            editor.forceActiveFocus();
+            return;
+        }
         saveTabCaret();
         if (!backend.modified) {
             backend.open(url);
+            return;
+        }
+        // A filed document auto-saves through Backend's switch guard, so
+        // opening another file needs no modal; untitled work and a
+        // suspended auto-save keep it.
+        if (backend.fileUrl.toString().startsWith("file://")
+                && !backend.autoSaveSuspended) {
+            backend.openInTab(url);
             return;
         }
         pendingOpenUrl = url;
@@ -120,6 +152,15 @@ ApplicationWindow {
                 backend.open(pendingOpenUrl);
             if (idx >= 0)
                 backend.closeTab(idx);
+        } else if (action === "deletePage") {
+            var deletePath = pendingDeletePath;
+            var deleteUrl = pendingDeleteUrl;
+            pendingDeletePath = "";
+            pendingDeleteUrl = "";
+            if (closeTabsForPage(deletePath, deleteUrl))
+                finishDeletePage(deletePath);
+            else
+                backend.setStatus(qsTr("Could not close %1; delete cancelled.").arg(deletePath));
         }
     }
 
@@ -182,13 +223,110 @@ ApplicationWindow {
         }
     }
 
+    // Deleting a page from the sidebar routes through here so its tabs
+    // close (and are verified gone) before anything unlinks; deleting
+    // first would leave the editor watching a missing file and report
+    // the user's own delete as an external removal.
+    function tabMatchesPage(tab, path, pageUrl) {
+        if (!tab)
+            return false;
+        var targetUrl = pageUrl ? pageUrl.toString() : "";
+        if (targetUrl.length > 0 && (tab.fileUrl || "").toString() === targetUrl)
+            return true;
+        return path && tab.path === path;
+    }
+
+    function tabIndexForPage(path, pageUrl) {
+        for (var i = 0; i < backend.openTabs.length; ++i) {
+            if (tabMatchesPage(backend.openTabs[i], path, pageUrl))
+                return i;
+        }
+        return -1;
+    }
+
+    function countTabsForPage(path, pageUrl) {
+        var count = 0;
+        for (var i = 0; i < backend.openTabs.length; ++i) {
+            if (tabMatchesPage(backend.openTabs[i], path, pageUrl))
+                ++count;
+        }
+        return count;
+    }
+
+    function closeTabsForPage(path, pageUrl) {
+        // Background matches first: closing a non-current tab never
+        // consumes a discard-armed switch, so a later active close in
+        // the same pass still gets it.
+        while (countTabsForPage(path, pageUrl) > 0) {
+            var idx = -1;
+            for (var i = 0; i < backend.openTabs.length; ++i) {
+                if (i !== backend.activeTabIndex
+                    && tabMatchesPage(backend.openTabs[i], path, pageUrl)) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0)
+                idx = tabIndexForPage(path, pageUrl);
+            if (idx < 0)
+                break;
+            var before = countTabsForPage(path, pageUrl);
+            closeTabAt(idx);
+            if (countTabsForPage(path, pageUrl) >= before)
+                break;
+        }
+        return countTabsForPage(path, pageUrl) === 0;
+    }
+
+    function finishDeletePage(path) {
+        if (!backend.vault)
+            return;
+        if (backend.vault.deletePage(path))
+            return;
+        backend.vault.refresh();
+        backend.setStatus(qsTr("Could not delete %1").arg(path));
+    }
+
+    function requestDeletePage(path, pageUrl) {
+        if (!path)
+            return;
+        if (countTabsForPage(path, pageUrl) === 0) {
+            finishDeletePage(path);
+            return;
+        }
+        var activeIdx = backend.activeTabIndex;
+        if (activeIdx >= 0 && activeIdx < backend.openTabs.length
+            && tabMatchesPage(backend.openTabs[activeIdx], path, pageUrl)
+            && backend.modified && backend.autoSaveSuspended) {
+            pendingDeletePath = path;
+            pendingDeleteUrl = pageUrl;
+            pendingAction = "deletePage";
+            unsavedChangesDialog.open();
+            return;
+        }
+        if (closeTabsForPage(path, pageUrl)) {
+            finishDeletePage(path);
+            return;
+        }
+        if (backend.modified) {
+            pendingDeletePath = path;
+            pendingDeleteUrl = pageUrl;
+            pendingAction = "deletePage";
+            unsavedChangesDialog.open();
+        } else {
+            backend.setStatus(qsTr("Could not close %1; delete cancelled.").arg(path));
+        }
+    }
+
     // Sidebar visibility rides the same QSettings file as the window
-    // geometry Backend restores (the window/* keys); an absent key leaves
-    // the sidebar closed, as it was before this was persisted.
+    // geometry Backend restores (the window/* keys). The Settings default
+    // applies only when no window/sidebarOpen key is stored; a stored
+    // value — including false from any past toggle — is loaded over it
+    // and applied in Component.onCompleted.
     Settings {
         id: appSettings
         category: "window"
-        property bool sidebarOpen: false
+        property bool sidebarOpen: true
     }
 
     onSidebarOpenChanged: appSettings.sidebarOpen = sidebarOpen
@@ -212,6 +350,13 @@ ApplicationWindow {
 
     function togglePreview() {
         previewOpen = !previewOpen;
+    }
+
+    function toggleGraph() {
+        if (graphDialog.opened)
+            graphDialog.close();
+        else
+            graphDialog.openGraph();
     }
 
     // External links leave the app; a relative .md link names a vault page.
@@ -251,6 +396,7 @@ ApplicationWindow {
     // without taking the writer's caret.
     function updateSearch(selectMatch) {
         searchDelay.stop();
+        searchFollowDelay.stop();
         var previous = searchMatchIndex >= 0 ? searchMatches[searchMatchIndex] : 0;
         searchMatches = backend.searchMatches(searchField.text);
         searchMatchIndex = selectMatch ? (searchMatches.length > 0 ? 0 : -1)
@@ -279,18 +425,25 @@ ApplicationWindow {
 
     // Typing in the search field waits for a pause before searching, so
     // anything that acts on the matches catches up with the field first.
+    // A pending document follow settles caret-preserving instead.
     function flushSearch() {
         if (searchDelay.running)
             updateSearch(true);
+        else if (searchFollowDelay.running)
+            updateSearch(false);
     }
 
     function moveSearch(direction) {
-        // A pending search lands on its first match, which is where the
-        // writer meant to go, rather than one past it.
+        // A pending field search lands on its first match, which is where
+        // the writer meant to go, rather than one past it. A pending
+        // document follow settles caret-preserving first, then the move
+        // advances from the followed match.
         if (searchDelay.running) {
             updateSearch(true);
             return;
         }
+        if (searchFollowDelay.running)
+            updateSearch(false);
         if (searchMatches.length === 0)
             return;
         searchMatchIndex = (searchMatchIndex + direction + searchMatches.length)
@@ -307,12 +460,14 @@ ApplicationWindow {
             replaceOpen = true;
         searchField.forceActiveFocus();
         searchField.selectAll();
-        // A search still waiting in an open bar lands on its first match.
+        // A field search still waiting lands on its first match; a pending
+        // document follow settles without taking the caret.
         updateSearch(searchDelay.running);
     }
 
     function closeSearch() {
         searchDelay.stop();
+        searchFollowDelay.stop();
         // Hand focus to the editor before hiding the bar. Hiding the field
         // that holds focus leaves the input method with nothing focused for
         // a moment, and fcitx5 can then miss the next Ctrl+F.
@@ -326,12 +481,57 @@ ApplicationWindow {
         replaceOpen = false;
     }
 
+    // The quick switcher steals the keyboard from the editor, so anything
+    // that could still accept input there — the wiki popup, the AI ghost —
+    // is dismissed before the palette input takes focus, and the find bar
+    // closes so the two overlays never stack.
+    function openQuickSwitch() {
+        editor.hideWikiPopup();
+        backend.ai.dismiss();
+        if (win.searchOpen)
+            win.closeSearch();
+        if (backend.vault)
+            backend.vault.refresh();
+        quickSwitchInput.text = "";
+        quickSwitchDebounce.stop();
+        quickSwitch.vaultRefreshPending = false;
+        quickSwitch.refreshPaletteItems(true);
+        quickSwitch.paletteOpen = true;
+        quickSwitchInput.forceActiveFocus();
+        quickSwitchInput.selectAll();
+    }
+
+    function closeQuickSwitch() {
+        quickSwitchDebounce.stop();
+        quickSwitch.vaultRefreshPending = false;
+        quickSwitch.paletteItems = [];
+        quickSwitchList.currentIndex = -1;
+        quickSwitch.paletteSelectedPath = "";
+        quickSwitch.paletteOpen = false;
+        win.returnEditorFocus();
+    }
+
+    function returnEditorFocus() {
+        if (win.previewOpen)
+            previewView.forceActiveFocus();
+        else
+            editor.forceActiveFocus();
+    }
+
     // Restyling a large document for each letter typed makes typing a word
-    // stall, so the search waits until the typing pauses.
+    // stall, so the search waits until the typing pauses. The field path
+    // selects the first match; the document path below only refreshes the
+    // matches, so editing while the bar is open never takes the caret.
     Timer {
         id: searchDelay
         interval: 150
         onTriggered: win.updateSearch(true)
+    }
+
+    Timer {
+        id: searchFollowDelay
+        interval: 150
+        onTriggered: win.updateSearch(false)
     }
 
     Shortcut {
@@ -341,7 +541,10 @@ ApplicationWindow {
 
     Shortcut {
         sequence: "Ctrl+H"
-        onActivated: win.openSearch(true)
+        onActivated: {
+            if (!quickSwitch.paletteOpen)
+                win.openSearch(true);
+        }
     }
 
     Shortcut {
@@ -390,16 +593,13 @@ ApplicationWindow {
         }
     }
 
-    // Quick switcher: Ctrl+O is the OS file picker, so this opens the
-    // collections sidebar with its filter already focused.
+    // Quick switcher: Ctrl+O is the OS file picker, so the palette that
+    // searches the vault rides Ctrl+Shift+O instead.
     Shortcut {
         sequence: "Ctrl+Shift+O"
         context: Qt.WindowShortcut
-        onActivated: {
-            win.sidebarOpen = true;
-            backend.vault.refresh();
-            vaultSidebar.focusFilter();
-        }
+        onActivated: quickSwitch.paletteOpen ? win.closeQuickSwitch()
+                                              : win.openQuickSwitch()
     }
 
     Shortcut {
@@ -433,7 +633,8 @@ ApplicationWindow {
             required property int index
             sequence: "Ctrl+" + (index + 1)
             context: Qt.WindowShortcut
-            onActivated: win.activateTabAt(index)
+            onActivated: win.activateTabAt(
+                             index === 8 ? backend.openTabs.length - 1 : index)
         }
     }
 
@@ -514,6 +715,15 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+Shift+G"
+        context: Qt.WindowShortcut
+        onActivated: {
+            if (!quickSwitch.paletteOpen)
+                win.toggleGraph();
+        }
+    }
+
+    Shortcut {
         sequence: "Ctrl+Shift+C"
         onActivated: backend.copyAsHtml()
     }
@@ -543,7 +753,10 @@ ApplicationWindow {
 
     Shortcut {
         sequence: "Ctrl+F"
-        onActivated: win.openSearch(false)
+        onActivated: {
+            if (!quickSwitch.paletteOpen)
+                win.openSearch(false);
+        }
     }
 
     Shortcut {
@@ -594,6 +807,8 @@ ApplicationWindow {
             // open it was for is off; a later save must not carry it out.
             win.awaitingPendingSave = false;
             win.pendingAction = "";
+            win.pendingDeletePath = "";
+            win.pendingDeleteUrl = "";
         }
 
         function onExternalChangeDetected(deleted, locallyModified) {
@@ -618,6 +833,8 @@ ApplicationWindow {
             if (forSave) {
                 win.awaitingPendingSave = false;
                 win.pendingAction = "";
+                win.pendingDeletePath = "";
+                win.pendingDeleteUrl = "";
             }
         }
 
@@ -625,6 +842,8 @@ ApplicationWindow {
             if (forSave) {
                 win.awaitingPendingSave = false;
                 win.pendingAction = "";
+                win.pendingDeletePath = "";
+                win.pendingDeleteUrl = "";
             }
             backend.setStatus(message);
         }
@@ -658,7 +877,11 @@ ApplicationWindow {
             win.awaitingPendingSave = true;
             backend.save();
         }
-        onCancelRequested: win.pendingAction = ""
+        onCancelRequested: {
+            win.pendingAction = "";
+            win.pendingDeletePath = "";
+            win.pendingDeleteUrl = "";
+        }
     }
 
     ExternalChangeDialog {
@@ -732,6 +955,30 @@ ApplicationWindow {
         onClosed: editor.forceActiveFocus()
     }
 
+    GraphDialog {
+        id: graphDialog
+        vault: backend.vault
+        activeFileUrl: backend.fileUrl.toString()
+        darkMode: win.darkMode
+        pageColor: win.pageColor
+        panelColor: win.panelColor
+        textColor: win.textColor
+        strongTextColor: win.textColor
+        mutedColor: win.mutedColor
+        accentColor: backend.themeAccent
+        textScale: backend.textScale
+        containerWidth: win.width
+        containerHeight: win.height
+        // Canonical signal only: openPageRequested is the same click
+        // emitted as an alias, so connecting both would open twice. The
+        // dialog closes itself before emitting, so requestOpen may open
+        // the unsaved-changes dialog without stacking modals.
+        onPageSelected: function(url) {
+            win.requestOpen(url);
+        }
+        onClosed: editor.forceActiveFocus()
+    }
+
     // Right-to-left languages mirror the window; the Translator sets the
     // application's layout direction.
     Item {
@@ -756,16 +1003,16 @@ ApplicationWindow {
                 fillMode: Image.PreserveAspectCrop
                 smooth: true
                 asynchronous: true
-                opacity: win.darkMode ? 0.18 : 0.12
+                opacity: 0.12
             }
 
             Rectangle {
                 anchors.fill: parent
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.5) }
-                    GradientStop { position: 0.55; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.75) }
-                    GradientStop { position: 1.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.9) }
+                    GradientStop { position: 0.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.75) }
+                    GradientStop { position: 0.55; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.9) }
+                    GradientStop { position: 1.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.97) }
                 }
             }
         }
@@ -789,6 +1036,9 @@ ApplicationWindow {
             textScale: win.textScale
             onOpenPageRequested: function(pageUrl) {
                 win.requestOpen(pageUrl);
+            }
+            onDeletePageRequested: function(path, pageUrl) {
+                win.requestDeletePage(path, pageUrl);
             }
             activeDocumentText: editor.text
             onHeadingJumpRequested: function(position) {
@@ -933,7 +1183,7 @@ ApplicationWindow {
                 }
 
                 Label {
-                    visible: win.breadcrumbText.length > 0
+                    visible: win.breadcrumbText.length > 0 && win.width >= 900
                     Layout.maximumWidth: win.scaledSize(320)
                     text: win.breadcrumbText
                     color: win.mutedColor
@@ -1313,7 +1563,9 @@ ApplicationWindow {
                 }
 
                 function trackAiMouseFlick(x, y) {
-                    var canAccept = aiGhostLayer.activeGhost;
+                    // A provisional suggestion is still streaming: flicking
+                    // it must neither accept a partial nor burn cooldown.
+                    var canAccept = aiGhostLayer.activeGhost && !backend.ai.provisional;
                     var canUndo = canUndoLastAiAccept();
                     if (!backend.ai.mouseFlickAccept || (!canAccept && !canUndo)) {
                         resetAiMouseFlick();
@@ -1662,6 +1914,22 @@ ApplicationWindow {
                         }
                     }
 
+                    if (noMod && event.key === Qt.Key_Escape && quickAskPalette.visible) {
+                        quickAskPalette.dismissedKey = quickAskPalette.selectionKey;
+                        event.accepted = true;
+                        return;
+                    }
+
+                    var altMod = (event.modifiers & Qt.AltModifier)
+                        && !(event.modifiers & (Qt.ControlModifier | Qt.MetaModifier | Qt.ShiftModifier));
+                    if (altMod && quickAskPalette.visible && !backend.ai.transformBusy
+                            && backend.ai.transformResult.length > 0
+                            && event.key >= Qt.Key_1 && event.key <= Qt.Key_3) {
+                        quickAskPalette.applyTransformResult(event.key - Qt.Key_1);
+                        event.accepted = true;
+                        return;
+                    }
+
                     if (noMod && event.key === Qt.Key_Tab && backend.ai.hasSuggestion
                             && !wikiPopup.popupVisible) {
                         if (acceptAiFull()) {
@@ -1749,7 +2017,7 @@ ApplicationWindow {
                                                     activeFocus);
                     }
                     if (win.searchOpen && contentChanged && !win.searchReplacing)
-                        searchDelay.restart();
+                        searchFollowDelay.restart();
                     updateWikiPopup();
                 }
 
@@ -1809,7 +2077,8 @@ ApplicationWindow {
                                 editor.trackAiMouseFlick(p.x, p.y);
                             }
                             onClicked: {
-                                editor.acceptAiFull();
+                                if (!backend.ai.provisional)
+                                    editor.acceptAiFull();
                                 editor.forceActiveFocus();
                             }
                         }
@@ -1843,7 +2112,8 @@ ApplicationWindow {
                                 editor.trackAiMouseFlick(p.x, p.y);
                             }
                             onClicked: {
-                                editor.acceptAiFull();
+                                if (!backend.ai.provisional)
+                                    editor.acceptAiFull();
                                 editor.forceActiveFocus();
                             }
                         }
@@ -1904,7 +2174,8 @@ ApplicationWindow {
                                 editor.trackAiMouseFlick(p.x, p.y);
                             }
                             onClicked: {
-                                editor.acceptAiFull();
+                                if (!backend.ai.provisional)
+                                    editor.acceptAiFull();
                                 editor.forceActiveFocus();
                             }
                         }
@@ -2153,6 +2424,7 @@ ApplicationWindow {
                     property string capturedText: ""
                     property int capturedStart: -1
                     property int capturedEnd: -1
+                    property string capturedKey: ""
                     property string dispatchedKey: ""
                     property string paletteError: ""
                     property string dismissedKey: ""
@@ -2162,7 +2434,8 @@ ApplicationWindow {
                     readonly property var anchorRect: selectionActive
                         ? editor.positionToRectangle(editor.selectionStart) : editor.cursorRectangle
                     visible: selectionActive && selectionKey !== dismissedKey
-                             && (editor.activeFocus || quickAskCustom.activeFocus)
+                             && (editor.activeFocus || quickAskCustom.activeFocus
+                                 || backend.ai.transformBusy || paletteError.length > 0)
                     x: Math.max(0, Math.min(anchorRect.x, editor.width - width - 8))
                     y: Math.max(0, anchorRect.y - height - 8)
                     z: 3
@@ -2185,6 +2458,7 @@ ApplicationWindow {
                                 capturedText = editor.selectedText;
                                 capturedStart = editor.selectionStart;
                                 capturedEnd = editor.selectionEnd;
+                                capturedKey = selectionKey;
                                 dispatchedKey = "";
                                 backend.ai.transformResult = "";
                             }
@@ -2194,10 +2468,29 @@ ApplicationWindow {
                             capturedText = editor.selectedText;
                             capturedStart = editor.selectionStart;
                             capturedEnd = editor.selectionEnd;
+                            capturedKey = selectionKey;
                             dispatchedKey = "";
                             paletteError = "";
                             backend.ai.transformResult = "";
                         }
+                    }
+
+                    function applyTransformResult(actionIndex) {
+                        var result = backend.ai.transformResult;
+                        var p = quickAskPalette;
+                        if (actionIndex === 2) {
+                            backend.copyTextToClipboard(result);
+                            return;
+                        }
+                        if (editor.getText(p.capturedStart, p.capturedEnd) !== p.capturedText) {
+                            backend.setStatus(qsTr("Selection changed — result not applied."));
+                            return;
+                        }
+                        if (actionIndex === 0)
+                            EditorMutations.replaceRange(editor, p.capturedStart, p.capturedEnd, result);
+                        else
+                            EditorMutations.replaceRange(editor, p.capturedEnd, p.capturedEnd, result);
+                        editor.forceActiveFocus();
                     }
 
                     Connections {
@@ -2205,6 +2498,18 @@ ApplicationWindow {
                         function onTransformFinished(ok) {
                             if (!ok)
                                 quickAskPalette.paletteError = backend.ai.lastError;
+                            // Disabling the custom input while busy drops
+                            // its focus; hand focus back to the editor
+                            // (keeps Alt+1..3 and Esc working) only when
+                            // nothing else holds it, so finishing never
+                            // steals focus from search or the quick switcher.
+                            if (quickAskPalette.selectionActive
+                                && quickAskPalette.selectionKey !== quickAskPalette.dismissedKey) {
+                                var focusItem = win.activeFocusItem;
+                                if (!focusItem || focusItem === editor
+                                    || focusItem === quickAskCustom)
+                                    editor.forceActiveFocus();
+                            }
                         }
                     }
 
@@ -2249,6 +2554,10 @@ ApplicationWindow {
                                         enabled: !backend.ai.transformBusy
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
+                                            if (quickAskPalette.selectionKey !== quickAskPalette.capturedKey) {
+                                                backend.setStatus(qsTr("Selection changed — result not applied."));
+                                                return;
+                                            }
                                             var presets = ["rewrite", "shorten", "expand", "fix"];
                                             quickAskPalette.dispatchedKey = quickAskPalette.selectionKey;
                                             quickAskPalette.paletteError = "";
@@ -2276,9 +2585,23 @@ ApplicationWindow {
                                 font.pixelSize: win.scaledSize(11)
                                 clip: true
                                 enabled: !backend.ai.transformBusy
+                                Keys.onPressed: function(event) {
+                                    var altMod = (event.modifiers & Qt.AltModifier)
+                                        && !(event.modifiers & (Qt.ControlModifier | Qt.MetaModifier | Qt.ShiftModifier));
+                                    if (altMod && quickAskPalette.visible && !backend.ai.transformBusy
+                                            && backend.ai.transformResult.length > 0
+                                            && event.key >= Qt.Key_1 && event.key <= Qt.Key_3) {
+                                        quickAskPalette.applyTransformResult(event.key - Qt.Key_1);
+                                        event.accepted = true;
+                                    }
+                                }
                                 Keys.onReturnPressed: {
                                     if (text.trim().length === 0)
                                         return;
+                                    if (quickAskPalette.selectionKey !== quickAskPalette.capturedKey) {
+                                        backend.setStatus(qsTr("Selection changed — result not applied."));
+                                        return;
+                                    }
                                     quickAskPalette.dispatchedKey = quickAskPalette.selectionKey;
                                     quickAskPalette.paletteError = "";
                                     backend.ai.transformSelection(quickAskPalette.capturedText,
@@ -2313,6 +2636,7 @@ ApplicationWindow {
                         Label {
                             Layout.fillWidth: true
                             visible: backend.ai.transformBusy
+                                     && backend.ai.transformResult.length === 0
                             text: qsTr("Thinking…")
                             color: win.mutedColor
                             font.family: "IBM Plex Mono"
@@ -2321,7 +2645,7 @@ ApplicationWindow {
 
                         Label {
                             Layout.fillWidth: true
-                            visible: !backend.ai.transformBusy && backend.ai.transformResult.length > 0
+                            visible: backend.ai.transformResult.length > 0
                             text: backend.ai.transformResult
                             color: win.textColor
                             font.family: "IBM Plex Mono"
@@ -2360,23 +2684,7 @@ ApplicationWindow {
                                     MouseArea {
                                         anchors.fill: parent
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            var result = backend.ai.transformResult;
-                                            var p = quickAskPalette;
-                                            if (index === 2) {
-                                                backend.copyTextToClipboard(result);
-                                                return;
-                                            }
-                                            if (editor.getText(p.capturedStart, p.capturedEnd) !== p.capturedText) {
-                                                backend.setStatus(qsTr("Selection changed — result not applied."));
-                                                return;
-                                            }
-                                            if (index === 0)
-                                                EditorMutations.replaceRange(editor, p.capturedStart, p.capturedEnd, result);
-                                            else
-                                                EditorMutations.replaceRange(editor, p.capturedEnd, p.capturedEnd, result);
-                                            editor.forceActiveFocus();
-                                        }
+                                        onClicked: quickAskPalette.applyTransformResult(index)
                                     }
                                 }
                             }
@@ -2453,6 +2761,8 @@ ApplicationWindow {
             // Rendered sibling of the source editor: same geometry inside
             // the same Flickable, fed live from the editor's text and
             // rendering Qt's markdown subset in place of the raw source.
+            // Proportional system sans here only; the source editor above
+            // keeps the mono editorFont.
             TextEdit {
                 id: previewView
                 objectName: "previewView"
@@ -2470,7 +2780,7 @@ ApplicationWindow {
                 color: win.textColor
                 selectedTextColor: win.selectionTextColor
                 selectionColor: win.selectionFill
-                font.family: backend.editorFont
+                font.family: "Sans Serif"
                 font.pixelSize: win.editorFontPixelSize
                 font.weight: Font.Normal
                 renderType: Screen.devicePixelRatio % 1 === 0 ? TextEdit.NativeRendering : TextEdit.QtRendering
@@ -2655,7 +2965,7 @@ ApplicationWindow {
                 Label {
                     id: aiQuickLabel
                     anchors.centerIn: parent
-                    text: backend.ai.active ? qsTr("AI On") : qsTr("AI Off")
+                    text: backend.ai.enabled ? qsTr("AI On") : qsTr("AI Off")
                     color: backend.ai.active ? backend.themeAccent : win.mutedColor
                     font.family: "IBM Plex Mono"
                     font.pixelSize: win.scaledSize(9)
@@ -2708,6 +3018,38 @@ ApplicationWindow {
                 }
             }
 
+            Rectangle {
+                id: graphToggle
+                objectName: "graphToggle"
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: graphLabel.implicitWidth + 12
+                implicitHeight: win.scaledSize(18)
+                color: graphDialog.opened
+                    ? Qt.rgba(backend.themeAccent.r, backend.themeAccent.g, backend.themeAccent.b, 0.22)
+                    : "transparent"
+                border.color: graphDialog.opened
+                    ? backend.themeAccent
+                    : (win.darkMode ? "#383838" : "#c8c8c8")
+                border.width: 1
+                radius: 3
+
+                Label {
+                    id: graphLabel
+                    anchors.centerIn: parent
+                    text: qsTr("Graph")
+                    color: graphDialog.opened ? backend.themeAccent : win.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(9)
+                    font.bold: graphDialog.opened
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: win.toggleGraph()
+                }
+            }
+
             Label {
                 visible: backend.ai.autoLatencyLimited
                 text: qsTr("AI paused — slow model")
@@ -2718,8 +3060,11 @@ ApplicationWindow {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: backend.ai.triggerNow(editor.rawText(), editor.cursorPosition,
-                                                     editor.selectionStart !== editor.selectionEnd)
+                    onClicked: {
+                        backend.ai.triggerNow(editor.rawText(), editor.cursorPosition,
+                                              editor.selectionStart !== editor.selectionEnd);
+                        editor.forceActiveFocus();
+                    }
                 }
             }
 
@@ -2748,17 +3093,55 @@ ApplicationWindow {
                 tooltipTextColor: win.textColor
                 onClicked: shortcutsDialog.open()
             }
+        }
+
+        // The status slot: inline at the end of the footer row while
+        // footerStatusInlineWidth is readable, otherwise a panel chip
+        // above the footer row (the autoSaveBanner pattern above),
+        // stacked over that banner when both show. One label, so the
+        // move never duplicates or hides the message.
+        Rectangle {
+            id: footerStatusSlot
+            objectName: "footerStatusSlot"
+            visible: backend.status.length > 0
+            z: 6
+            anchors.left: win.footerStatusChipMode ? parent.left : footerStatus.right
+            anchors.leftMargin: win.footerStatusChipMode
+                                ? win.sidebarWidth + 12 : win.scaledSize(12)
+            anchors.bottom: win.footerStatusChipMode ? parent.bottom : footerStatus.bottom
+            anchors.bottomMargin: win.footerStatusChipMode
+                ? win.footerHeight + win.scaledSize(4)
+                  + (autoSaveBanner.visible ? autoSaveBanner.height + win.scaledSize(8) : 0)
+                : (footerStatus.height - height) / 2
+            width: win.footerStatusChipMode
+                   ? Math.max(0, win.width - win.sidebarWidth - win.scaledSize(24))
+                   : win.footerStatusInlineWidth
+            height: statusLabel.implicitHeight
+                    + (win.footerStatusChipMode ? win.scaledSize(16) : 0)
+            color: win.footerStatusChipMode ? win.panelColor : "transparent"
+            border.color: win.footerStatusChipMode
+                          ? (win.darkMode ? "#383838" : "#c8c8c8") : "transparent"
+            border.width: win.footerStatusChipMode ? 1 : 0
+            radius: win.footerStatusChipMode ? 4 : 0
 
             Label {
+                id: statusLabel
+                objectName: "statusLabel"
+                anchors.fill: parent
+                anchors.leftMargin: win.footerStatusChipMode ? win.scaledSize(8) : 0
+                anchors.rightMargin: win.footerStatusChipMode ? win.scaledSize(8) : 0
+                anchors.topMargin: win.footerStatusChipMode ? win.scaledSize(8) : 0
+                anchors.bottomMargin: win.footerStatusChipMode ? win.scaledSize(8) : 0
+                verticalAlignment: Text.AlignVCenter
                 text: backend.status
-                color: win.mutedColor
-                opacity: 0.55
+                // Status carries refusals and guard messages, not just
+                // info, so it shows at any width while non-empty.
+                color: win.footerStatusChipMode ? win.textColor : win.mutedColor
+                opacity: win.footerStatusChipMode ? 0.9 : 0.55
                 font.family: "IBM Plex Mono"
                 font.pixelSize: win.scaledSize(11)
                 visible: text !== ""
                 elide: Text.ElideRight
-                width: Math.min(360, win.width / 3)
-                anchors.verticalCenter: parent.verticalCenter
             }
         }
 
@@ -2808,6 +3191,7 @@ ApplicationWindow {
         }
 
         Label {
+            id: wordCountLabel
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             anchors.rightMargin: 12
@@ -2825,7 +3209,7 @@ ApplicationWindow {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.topMargin: 12
-            anchors.leftMargin: 12
+            anchors.leftMargin: win.sidebarWidth + 12
             anchors.rightMargin: 12
             height: win.scaledSize(win.replaceOpen ? 104 : 56)
             visible: win.searchOpen
@@ -2984,6 +3368,331 @@ ApplicationWindow {
                     iconName: "close"
                     iconColor: win.darkMode ? win.textColor : "#62635f"
                     onClicked: win.closeSearch()
+                }
+            }
+        }
+
+        Rectangle {
+            id: quickSwitchBackdrop
+            objectName: "quickSwitchBackdrop"
+            anchors.fill: parent
+            visible: quickSwitch.paletteOpen
+            color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.25)
+            z: 19
+
+            MouseArea {
+                anchors.fill: parent
+                onClicked: win.closeQuickSwitch()
+            }
+        }
+
+        Rectangle {
+            id: quickSwitch
+            objectName: "quickSwitchPalette"
+            property bool paletteOpen: false
+            property var paletteItems: []
+            property string paletteSelectedPath: ""
+            property bool vaultRefreshPending: false
+            readonly property int paletteMaxSearch: 20
+            visible: paletteOpen
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.topMargin: win.scaledSize(48)
+            width: Math.max(0, Math.min(win.width - 32, win.scaledSize(600)))
+            height: quickSwitchColumn.implicitHeight + win.scaledSize(16)
+            z: 20
+            color: win.panelColor
+            border.color: win.darkMode ? "#383838" : "#c8c8c8"
+            border.width: 1
+            radius: 6
+            clip: true
+
+            function setPaletteSelection(idx) {
+                if (!paletteItems || idx < 0 || idx >= paletteItems.length) {
+                    quickSwitchList.currentIndex = -1;
+                    paletteSelectedPath = "";
+                    return;
+                }
+                quickSwitchList.currentIndex = idx;
+                var item = paletteItems[idx];
+                paletteSelectedPath =
+                    item && item.fileUrl ? String(item.fileUrl) : "";
+            }
+
+            function refreshPaletteItems(resetSelection) {
+                var prevIndex = quickSwitchList.currentIndex;
+                var prevPath = paletteSelectedPath;
+                if (!prevPath && prevIndex >= 0
+                        && prevIndex < paletteItems.length) {
+                    var prevItem = paletteItems[prevIndex];
+                    if (prevItem && prevItem.fileUrl)
+                        prevPath = String(prevItem.fileUrl);
+                }
+                var q = quickSwitchInput.text.trim();
+                var items = [];
+                if (backend.vault) {
+                    var activeUrl = backend.fileUrl.toString();
+                    var results = q.length === 0
+                        ? backend.vault.recentPages(12)
+                        : backend.vault.searchPages(q);
+                    var all = results || [];
+                    for (var i = 0; i < all.length; ++i) {
+                        if (!all[i] || all[i].fileUrl === activeUrl)
+                            continue;
+                        if (q.length > 0 && items.length >= paletteMaxSearch)
+                            break;
+                        items.push(all[i]);
+                    }
+                }
+                paletteItems = items;
+                if (items.length === 0) {
+                    quickSwitchList.currentIndex = -1;
+                    paletteSelectedPath = "";
+                } else if (resetSelection) {
+                    setPaletteSelection(0);
+                } else {
+                    var nextIndex = -1;
+                    if (prevPath) {
+                        for (var j = 0; j < items.length; ++j) {
+                            if (items[j] && items[j].fileUrl
+                                    && String(items[j].fileUrl) === prevPath) {
+                                nextIndex = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (nextIndex < 0)
+                        nextIndex = Math.max(0, Math.min(prevIndex, items.length - 1));
+                    setPaletteSelection(nextIndex);
+                }
+            }
+
+            function movePalette(delta) {
+                if (paletteItems.length === 0)
+                    return;
+                var n = paletteItems.length;
+                var next = quickSwitchList.currentIndex + delta;
+                if (next < 0)
+                    next = n - 1;
+                else if (next >= n)
+                    next = 0;
+                setPaletteSelection(next);
+            }
+
+            function activatePaletteItem(idx) {
+                var targetPath = "";
+                if (idx >= 0 && idx < paletteItems.length) {
+                    var tapped = paletteItems[idx];
+                    if (tapped && tapped.fileUrl)
+                        targetPath = String(tapped.fileUrl);
+                }
+                if (!targetPath && paletteSelectedPath)
+                    targetPath = paletteSelectedPath;
+                if (quickSwitchDebounce.running) {
+                    quickSwitchDebounce.stop();
+                    quickSwitch.vaultRefreshPending = false;
+                    quickSwitch.refreshPaletteItems(true);
+                }
+                if (!targetPath)
+                    return;
+                var foundIndex = -1;
+                for (var i = 0; i < paletteItems.length; ++i) {
+                    var candidate = paletteItems[i];
+                    if (candidate && candidate.fileUrl
+                            && String(candidate.fileUrl) === targetPath) {
+                        foundIndex = i;
+                        break;
+                    }
+                }
+                if (foundIndex < 0)
+                    return;
+                var url = paletteItems[foundIndex].fileUrl;
+                if (!url)
+                    return;
+                win.closeQuickSwitch();
+                win.requestOpen(url);
+            }
+
+            ColumnLayout {
+                id: quickSwitchColumn
+                anchors.fill: parent
+                anchors.margins: 8
+                spacing: 6
+
+                Item {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: win.scaledSize(28)
+
+                    TextInput {
+                        id: quickSwitchInput
+                        objectName: "quickSwitchInput"
+                        anchors.fill: parent
+                        verticalAlignment: TextInput.AlignVCenter
+                        activeFocusOnTab: false
+                        selectByMouse: true
+                        color: win.textColor
+                        selectionColor: win.selectionFill
+                        selectedTextColor: win.selectionTextColor
+                        font.family: "IBM Plex Mono"
+                        font.pixelSize: win.scaledSize(13)
+                        clip: true
+                        onTextChanged: {
+                            if (text.trim().length === 0) {
+                                quickSwitchDebounce.stop();
+                                quickSwitch.vaultRefreshPending = false;
+                                quickSwitch.refreshPaletteItems(true);
+                            } else {
+                                quickSwitch.vaultRefreshPending = false;
+                                quickSwitchDebounce.restart();
+                            }
+                        }
+                        Keys.onUpPressed: function(event) {
+                            quickSwitch.movePalette(-1);
+                            event.accepted = true;
+                        }
+                        Keys.onDownPressed: function(event) {
+                            quickSwitch.movePalette(1);
+                            event.accepted = true;
+                        }
+                        Keys.onReturnPressed: function(event) {
+                            quickSwitch.activatePaletteItem(quickSwitchList.currentIndex);
+                            event.accepted = true;
+                        }
+                        Keys.onEnterPressed: function(event) {
+                            quickSwitch.activatePaletteItem(quickSwitchList.currentIndex);
+                            event.accepted = true;
+                        }
+                        Keys.onEscapePressed: function(event) {
+                            win.closeQuickSwitch();
+                            event.accepted = true;
+                        }
+                        Keys.onTabPressed: function(event) {
+                            quickSwitch.activatePaletteItem(quickSwitchList.currentIndex);
+                            event.accepted = true;
+                        }
+                        Keys.onBacktabPressed: function(event) {
+                            quickSwitch.movePalette(-1);
+                            event.accepted = true;
+                        }
+                    }
+
+                    Label {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("Filter pages...")
+                        visible: quickSwitchInput.text.length === 0
+                        color: win.mutedColor
+                        font: quickSwitchInput.font
+                    }
+                }
+
+                ListView {
+                    id: quickSwitchList
+                    objectName: "quickSwitchList"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(contentHeight, win.scaledSize(288))
+                    clip: true
+                    model: quickSwitch.paletteItems
+                    currentIndex: -1
+                    boundsBehavior: Flickable.StopAtBounds
+                    highlightMoveDuration: 0
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        width: ListView.view.width
+                        implicitHeight: qsRow.implicitHeight + 10
+                        color: ListView.isCurrentItem
+                            ? Qt.rgba(backend.themeAccent.r, backend.themeAccent.g, backend.themeAccent.b, 0.22)
+                            : (qsMouse.containsMouse
+                               ? (win.darkMode ? "#1e1e1e" : "#ececec")
+                               : "transparent")
+
+                        ColumnLayout {
+                            id: qsRow
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            anchors.topMargin: 5
+                            anchors.bottomMargin: 5
+                            spacing: 2
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.title || modelData.path || ""
+                                    elide: Text.ElideRight
+                                    color: win.textColor
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: win.scaledSize(11)
+                                    font.bold: true
+                                }
+
+                                Label {
+                                    visible: (modelData.matchedIn || "").length > 0
+                                    text: modelData.matchedIn || ""
+                                    color: backend.themeAccent
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: win.scaledSize(9)
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: (modelData.snippet || "").length > 0
+                                         || (modelData.path || "").length > 0
+                                text: (modelData.snippet || "").length > 0
+                                      ? (modelData.snippet || "").replace(/\n/g, " ")
+                                      : (modelData.path || "")
+                                color: win.mutedColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: win.scaledSize(10)
+                                maximumLineCount: 1
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        MouseArea {
+                            id: qsMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: quickSwitch.setPaletteSelection(index)
+                            onClicked: quickSwitch.activatePaletteItem(index)
+                        }
+                    }
+                }
+
+                Label {
+                    objectName: "quickSwitchEmpty"
+                    visible: quickSwitch.paletteItems.length === 0
+                    text: qsTr("No results")
+                    color: win.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: win.scaledSize(11)
+                }
+            }
+
+            Timer {
+                id: quickSwitchDebounce
+                interval: 120
+                onTriggered: {
+                    var reset = !quickSwitch.vaultRefreshPending;
+                    quickSwitch.vaultRefreshPending = false;
+                    quickSwitch.refreshPaletteItems(reset);
+                }
+            }
+
+            Connections {
+                target: backend.vault ? backend.vault : null
+                function onVaultChanged() {
+                    if (quickSwitch.paletteOpen) {
+                        quickSwitch.vaultRefreshPending = true;
+                        quickSwitchDebounce.restart();
+                    }
                 }
             }
         }

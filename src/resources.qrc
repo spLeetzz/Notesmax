@@ -8,6 +8,7 @@
         <file alias="UnsavedChangesDialog.qml">UnsavedChangesDialog.qml</file>
         <file alias="ExternalChangeDialog.qml">ExternalChangeDialog.qml</file>
         <file alias="FontPicker.qml">FontPicker.qml</file>
+        <file alias="GraphDialog.qml">GraphDialog.qml</file>
         <file alias="ThemePicker.qml">ThemePicker.qml</file>
         <file alias="AiSettingsDialog.qml">AiSettingsDialog.qml</file>
         <file alias="VaultSidebar.qml">VaultSidebar.qml</file>

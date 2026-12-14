@@ -1,0 +1,35 @@
+# Maintainer: Notesmax contributors
+pkgname=notesmax
+# Manual sync: bump pkgver alongside each git tag. CMake derives
+# PROJECT_VERSION from `git describe` (e.g. v0.7.9-28-gc5b3be1 -> 0.7.9);
+# an in-tree makepkg run could derive it the same way, but pkgver stays
+# explicit here for reproducibility.
+pkgver=0.7.9
+pkgrel=1
+pkgdesc='Dead-simple Markdown writing app'
+arch=('x86_64')
+url='https://github.com/spLeetzz/Notesmax'
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'hicolor-icon-theme')
+makedepends=('cmake')
+optdepends=('xdg-desktop-portal: file picker backend (file picker falls back without it)')
+
+# No upstream tarball: this PKGBUILD lives in pkgbuild/ inside a checkout,
+# so the sources are the checkout itself at $startdir/.. Build it in place:
+#   cd pkgbuild && makepkg -si
+# Copying this file alone elsewhere will not work.
+source=()
+
+build() {
+  cmake -S "$startdir/.." -B "$srcdir/build" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build "$srcdir/build"
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+  # This PKGBUILD lives in pkgbuild/ inside the checkout, so $startdir/..
+  # is the checkout root and LICENSE sits at its top level.
+  install -Dm644 "$startdir/../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

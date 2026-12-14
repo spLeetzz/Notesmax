@@ -1,7 +1,16 @@
 package com.omacom.omawrite.data
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Log
 import org.json.JSONArray
+import java.security.KeyStore
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class PrefsStore(context: Context) {
     private val prefs = context.getSharedPreferences("omawrite_prefs", Context.MODE_PRIVATE)
@@ -21,8 +30,8 @@ class PrefsStore(context: Context) {
         }
 
     var deviceToken: String
-        get() = prefs.getString("device_token", "") ?: ""
-        set(value) = prefs.edit().putString("device_token", value.trim()).apply()
+        get() = readSecret("device_token")
+        set(value) = writeSecret("device_token", value)
 
     var deviceId: String
         get() = prefs.getString("device_id", "") ?: ""
@@ -55,8 +64,8 @@ class PrefsStore(context: Context) {
         set(value) = prefs.edit().putString("ai_base_url", value.trim().trimEnd('/')).apply()
 
     var aiApiKey: String
-        get() = prefs.getString("ai_api_key", "") ?: ""
-        set(value) = prefs.edit().putString("ai_api_key", value.trim()).apply()
+        get() = readSecret("ai_api_key")
+        set(value) = writeSecret("ai_api_key", value)
 
     var aiModel: String
         get() = prefs.getString("ai_model", "") ?: ""
@@ -132,6 +141,16 @@ class PrefsStore(context: Context) {
         get() = prefs.getString("last_clipboard_sha", "") ?: ""
         set(value) = prefs.edit().putString("last_clipboard_sha", value).apply()
 
+    /**
+     * Durable mirror of BackgroundSyncService's in-memory pending-clip-push
+     * flag, so a local copy awaiting push survives process death and is
+     * retried when the service next starts. Set true when a push becomes
+     * pending, false when it is pushed / already synced / skipped.
+     */
+    var pendingClipPush: Boolean
+        get() = prefs.getBoolean("pending_clip_push", false)
+        set(value) = prefs.edit().putBoolean("pending_clip_push", value).apply()
+
     var themeId: String
         get() = prefs.getString("appearance_theme_id", "swirl-buck") ?: "swirl-buck"
         set(value) = prefs.edit().putString("appearance_theme_id", value.trim()).apply()
@@ -160,6 +179,156 @@ class PrefsStore(context: Context) {
             .remove("last_sync_ms")
             .remove("vault_manifest_json")
             .remove("vault_etag")
+            .remove("ai_api_key")
+            .remove("pending_clip_push")
             .apply()
+    }
+
+    private fun readSecret(prefsKey: String): String {
+        val raw = prefs.getString(prefsKey, "") ?: ""
+        if (raw.isBlank()) return ""
+        if (isEncryptedFormat(raw)) {
+            return decryptSecret(prefsKey, raw) ?: ""
+        }
+        // Legacy plaintext: read-through upgrade. Return the raw value either
+        // way so pairing survives an upgrade-encryption failure; the next read
+        // retries. A failed upgrade is logged by encryptSecret.
+        val upgraded = encryptSecret(prefsKey, raw)
+        if (upgraded != null) {
+            prefs.edit().putString(prefsKey, upgraded).apply()
+        }
+        return raw
+    }
+
+    private fun writeSecret(prefsKey: String, value: String) {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(prefsKey).apply()
+            return
+        }
+        val encrypted = encryptSecret(prefsKey, trimmed)
+        if (encrypted != null) {
+            prefs.edit().putString(prefsKey, encrypted).apply()
+        } else {
+            // Fail closed: never fall back to plaintext. encryptSecret logged.
+            prefs.edit().remove(prefsKey).apply()
+        }
+    }
+
+    companion object {
+        private const val TAG = "PrefsStore"
+        private const val KEY_ALIAS = "omawrite_secret_v1"
+        private const val FORMAT_PREFIX = "v1:"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_TAG_BITS = 128
+        private const val GCM_IV_BYTES = 12
+        private val KEY_LOCK = Any()
+
+        private fun isEncryptedFormat(stored: String): Boolean =
+            stored.startsWith(FORMAT_PREFIX)
+
+        private fun fetchKey(): SecretKey? {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore")
+            keyStore.load(null)
+            val entry = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+            return entry?.secretKey
+        }
+
+        private fun getOrCreateKey(): SecretKey? {
+            synchronized(KEY_LOCK) {
+                // Absent entry (null, no throw) is the only safe signal to
+                // generate. A throwing fetch may mean a valid key exists but
+                // failed to load; generating then could overwrite it.
+                val existing = try {
+                    fetchKey()
+                } catch (fetchError: Exception) {
+                    try {
+                        fetchKey()
+                    } catch (retryError: Exception) {
+                        Log.w(TAG, "key fetch failed: ${retryError.javaClass.simpleName}")
+                        return null
+                    }
+                }
+                if (existing != null) return existing
+                return try {
+                    val generator = KeyGenerator.getInstance(
+                        KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore"
+                    )
+                    val spec = KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .setRandomizedEncryptionRequired(true)
+                        .build()
+                    generator.init(spec)
+                    (generator.generateKey() as? SecretKey) ?: fetchKey()
+                } catch (generateError: Exception) {
+                    // Generation race or transient failure: re-fetch once.
+                    try {
+                        fetchKey()
+                    } catch (refetchError: Exception) {
+                        null
+                    }
+                }
+            }
+        }
+
+        private fun encryptSecret(label: String, plaintext: String): String? {
+            try {
+                val key = getOrCreateKey()
+                if (key == null) {
+                    Log.w(TAG, "encrypt failed for $label: key unavailable")
+                    return null
+                }
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                cipher.updateAAD(label.toByteArray(Charsets.UTF_8))
+                val iv = cipher.iv
+                // Decrypt hardcodes a GCM_IV_BYTES split, so any other IV
+                // length would store a value it cannot decrypt.
+                if (iv == null || iv.size != GCM_IV_BYTES) {
+                    Log.w(TAG, "encrypt failed for $label: invalid IV")
+                    return null
+                }
+                val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+                val payload = ByteArray(iv.size + ciphertext.size)
+                iv.copyInto(payload)
+                ciphertext.copyInto(payload, iv.size)
+                return FORMAT_PREFIX + Base64.getEncoder().encodeToString(payload)
+            } catch (e: Exception) {
+                Log.w(TAG, "encrypt failed for $label: ${e.javaClass.simpleName}")
+                return null
+            }
+        }
+
+        private fun decryptSecret(label: String, stored: String): String? {
+            try {
+                if (!isEncryptedFormat(stored)) return null
+                val key = getOrCreateKey()
+                if (key == null) {
+                    Log.w(TAG, "decrypt failed for $label: key unavailable")
+                    return null
+                }
+                val payload = Base64.getDecoder().decode(
+                    stored.substring(FORMAT_PREFIX.length)
+                )
+                if (payload.size <= GCM_IV_BYTES) {
+                    Log.w(TAG, "decrypt failed for $label: malformed payload")
+                    return null
+                }
+                val iv = payload.copyOfRange(0, GCM_IV_BYTES)
+                val ciphertext = payload.copyOfRange(GCM_IV_BYTES, payload.size)
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.updateAAD(label.toByteArray(Charsets.UTF_8))
+                return String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+            } catch (e: Exception) {
+                Log.w(TAG, "decrypt failed for $label: ${e.javaClass.simpleName}")
+                return null
+            }
+        }
     }
 }

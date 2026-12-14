@@ -13,6 +13,7 @@
 #include <QVariantList>
 
 class QNetworkReply;
+class QNetworkRequest;
 
 class VaultManager : public QObject {
     Q_OBJECT
@@ -50,7 +51,12 @@ public:
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE QString createCollection(const QString &name);
+    // Create a page under a folder path: a plain collection name behaves
+    // as before, "Collection/Sub" creates nested parents. Each folder
+    // segment is sanitized; an invalid/empty segment rejects the call.
     Q_INVOKABLE QUrl createPage(const QString &collection, const QString &name);
+    // Delete the page at a vault-relative path of any depth
+    // (collection[/folder...]/name.md; every segment sanitized).
     Q_INVOKABLE bool deletePage(const QString &relPath);
 
     // Full-text search over title, tags, path and body (case-insensitive
@@ -84,9 +90,12 @@ public:
     Q_INVOKABLE QVariantList outgoingLinkTargetsFor(const QString &path);
     // The vault link graph as a one-element QVariantList holding a single
     // {"nodes": [...], "edges": [...]} map. Nodes are one map per indexed
-    // page: {path, title, collection, linksOut, linksIn}, where linksOut is
-    // the number of distinct resolved non-self targets and linksIn the
-    // number of distinct pages linking to it. Edges are deduplicated
+    // page: {path, fileUrl, title, collection, linksOut, linksIn}, where
+    // fileUrl is QUrl::fromLocalFile(vaultDir + "/" + path) — the
+    // authoritative encoded URL for the page, preferred over re-encoding
+    // path segments. linksOut is the number of distinct resolved
+    // non-self targets and linksIn the number of distinct pages linking
+    // to it. Edges are deduplicated
     // {source, target} vault-path maps for resolved, non-self links only.
     Q_INVOKABLE QVariantList graphData() const;
     // Page maps ordered by file modification time, newest first.
@@ -107,12 +116,21 @@ public:
     Q_INVOKABLE bool restoreVersion(const QString &relPath, const QString &versionId);
     // First ~400 characters of a stored version, for restore previews.
     Q_INVOKABLE QString pageVersionPreview(const QString &relPath, const QString &versionId);
-    // Rename a page within its collection (snapshotting the old path first,
+    // Rename a page within its folder (same parent directory, at any
+    // depth; snapshotting the old path first,
     // carrying that path's history dir to the new path, rewriting
-    // [[wikilinks]] that pointed at it, and notifying the sync daemon when
-    // a device token is configured). False when the source is missing, the
-    // name is invalid, or the target already exists.
+    // [[wikilinks]] that pointed at it, and notifying the sync daemon via
+    // its loopback /local adopt route). False when the source is missing,
+    // the name is invalid, or the target already exists.
     Q_INVOKABLE bool renamePage(const QString &relPath, const QString &newName);
+    // Move a page to a new vault-relative path, across folders (and
+    // collections) at any depth: same snapshot -> rename -> history-carry
+    // -> daemon-notify -> wikilink-rewrite pipeline as renamePage, with
+    // the target's parent dirs created. The target's ".md" suffix is
+    // appended when absent, like createPage/renamePage. False when either
+    // path is invalid, the source is missing, or the target already
+    // exists (no overwrite; moving a page onto itself is rejected).
+    Q_INVOKABLE bool movePage(const QString &fromRelPath, const QString &toRelPath);
     // Resolve a wikilink target to a vault-relative page path using the same
     // rules as the backlink index; sourceRelPath may be empty. "" when no
     // page matches. A "#heading" suffix on the target is ignored.
@@ -136,8 +154,10 @@ private:
     // never re-reads the vault. Entries are revalidated against the file's
     // mtime and size before a query answers (ensureIndexFresh).
     struct PageEntry {
-        QString path; // Vault-relative, "Collection/Name.md".
-        QString collection;
+        QString path; // Vault-relative, "Collection[/Folder...]/Name.md".
+        QString collection; // First path segment only.
+        QString folder; // Middle segments ("Sub/Deep"), "" for classic 2-segment pages.
+        int depth = 0; // Path segments - 2 (0 for classic 2-segment pages).
         QString name; // File name with extension.
         QString title; // First "# " heading, else the file name without ".md".
         QString fileUrl;
@@ -153,8 +173,43 @@ private:
     };
 
     void rebuildWatches();
+    // One recursive vault walk shared by refresh(), incrementalRefresh()
+    // and rebuildWatches(): every ".md" page (case-sensitive suffix,
+    // <=8 path segments total, daemon MAX_SEGMENTS parity) below a
+    // top-level collection dir (dot-segments and directory symlinks
+    // skipped; root-level files ignored), the top-level collection
+    // names in Name|IgnoreCase order (empty collections included), and
+    // every watchable directory (root + all non-hidden dirs, any depth).
+    struct ScanHit {
+        QString relPath; // Vault-relative, any depth.
+        QString absPath;
+        QString collection; // First path segment.
+        QString name; // Basename.
+        QString folder; // Middle segments, "" at depth 0.
+        int depth = 0;
+        qint64 modifiedMs = 0;
+        qint64 sizeBytes = 0;
+    };
+    struct VaultScan {
+        QList<ScanHit> pages;
+        QStringList collections;
+        QStringList dirs; // Absolute paths, root first.
+    };
+    VaultScan scanVault() const;
     QString daemonBaseUrl() const;
+    // Reads <vaultDir>/.notesmax-sync/local-admin.token fresh on every
+    // call (the daemon may mint it after this process launched, and a
+    // manual rotation must apply without a restart). "" when the file
+    // is absent/unreadable; callers then send no header and the daemon
+    // answers 401. The token is daemon-owned: never generated here,
+    // never cached, never logged, never exposed to QML.
+    QString localAdminToken() const;
+    void applyLocalAdminHeader(QNetworkRequest &req) const;
     static QString sanitizeSegment(const QString &raw);
+    // sanitizeSegment applied to every '/'-separated segment of a
+    // vault-relative folder/path argument; {} when any segment fails
+    // (empty, ".", "..", or dot-prefixed), so no segment can traverse.
+    static QStringList sanitizePathSegments(const QString &path);
     bool ensureIndexFresh() const;
     QVariantMap pageMapFor(const PageEntry &entry) const;
     const PageEntry *findEntryForPath(const QString &path) const;
@@ -162,11 +217,20 @@ private:
     void ensureLinkIndexes() const;
     void incrementalRefresh();
     QString resolveLinkTarget(const QString &rawTarget, const PageEntry *source) const;
-    // Fire-and-forget POST /api/page/rename {from, to, force:false} to the
-    // sync daemon, only when a device token is configured (there is no
-    // other credential path in this class; see the .cpp). A 409 is never
+    // Fire-and-forget POST /local/page/rename {from, to, force:false} to
+    // the sync daemon's loopback surface, authenticated with the
+    // metaDir admin-token header like every other /local call. The
+    // daemon adopts the already-moved file. A non-2xx reply is never
     // retried with force: it surfaces through syncError/syncChanged.
     void notifyDaemonOfRename(const QString &fromRel, const QString &toRel);
+    // Shared rename/move tail: snapshot, unlink-free rename with target
+    // parent creation, history carry, daemon notify, wikilink rewrite,
+    // refresh. fromRel/toRel are pre-validated vault-relative paths.
+    bool renameInternal(const QString &rel, const QString &newRel);
+    // Fire-and-forget POST /local/page/delete {path} after a local unlink,
+    // same authenticated loopback surface. A non-2xx reply surfaces
+    // through syncError/syncChanged (adopt routes have no 409 semantics).
+    void notifyDaemonOfDelete(const QString &relPath);
 
     QString m_vaultDir;
     QString m_vaultAbsPath; // QDir(m_vaultDir).absolutePath(), cached at construction.
@@ -183,7 +247,6 @@ private:
 
     QNetworkAccessManager m_network;
     int m_syncPort = 47821;
-    QString m_syncDeviceToken;
     bool m_syncOnline = false;
     QStringList m_syncUrls;
     QString m_qrDataUri;

@@ -709,7 +709,18 @@ void Backend::attachDocument(QObject *textDocument) {
             });
 
     applyDocumentTypography();
-    restoreRecovery();
+    const bool recovered = restoreRecovery();
+    if (m_pendingDocumentLoad) {
+        const QString pendingText = m_pendingDocumentText;
+        m_pendingDocumentText.clear();
+        m_pendingDocumentLoad = false;
+        // A recovered draft wins over a load stashed before attach. The
+        // ordinary pre-attach open() cleared the snapshot first, so
+        // recovery is a no-op there and the stashed text is the latest
+        // intent.
+        if (!recovered)
+            loadDocumentText(pendingText);
+    }
 }
 
 void Backend::openDialog() {
@@ -1772,7 +1783,12 @@ void Backend::documentFontChanged() {
 
 void Backend::loadDocumentText(const QString &text) {
     if (!m_document) {
-        setStatus(tr("Could not attach the Markdown renderer."));
+        // No document to load into yet (a load can arrive before
+        // attachDocument): stash the text for replay on attach instead of
+        // dropping it while the caller files the still-blank editor under
+        // the opened path with auto-save armed.
+        m_pendingDocumentText = text;
+        m_pendingDocumentLoad = true;
         return;
     }
 
@@ -1930,7 +1946,10 @@ void Backend::scheduleAutoSave() {
     // manual save so auto-save never silently opens a file picker or creates a
     // file the writer did not name; crash recovery still covers them. A named
     // file that does not exist yet waits for an explicit save (see autoSave()).
-    if (m_fileUrl.isLocalFile() && !m_autoSaveSuspended && !m_autoSaveHeld)
+    // A load stashed before attach has not reached the editor yet, so there
+    // is nothing truthful to save.
+    if (!m_pendingDocumentLoad && m_fileUrl.isLocalFile() && !m_autoSaveSuspended
+        && !m_autoSaveHeld)
         m_autoSaveTimer.start();
 }
 
@@ -1943,7 +1962,8 @@ void Backend::holdAutoSave(bool held) {
 }
 
 void Backend::autoSave() {
-    if (!m_modified || !m_fileUrl.isLocalFile() || m_autoSaveSuspended || m_autoSaveHeld)
+    if (!m_modified || m_pendingDocumentLoad || !m_fileUrl.isLocalFile()
+        || m_autoSaveSuspended || m_autoSaveHeld)
         return;
 
     // Never write over a version we have not seen. The watcher normally
@@ -2029,15 +2049,15 @@ void Backend::writeRecovery() {
     file.commit();
 }
 
-void Backend::restoreRecovery() {
+bool Backend::restoreRecovery() {
     QFile file(m_recoveryPath);
     if (!file.open(QIODevice::ReadOnly))
-        return;
+        return false;
     const QJsonDocument json = QJsonDocument::fromJson(file.readAll());
     if (!json.isObject() || !json.object().contains(QStringLiteral("text"))) {
         // Unreadable now means unreadable every launch; do not keep claiming it.
         file.remove();
-        return;
+        return false;
     }
     const QJsonObject recovery = json.object();
     loadDocumentText(recovery.value(QStringLiteral("text")).toString());
@@ -2056,6 +2076,7 @@ void Backend::restoreRecovery() {
     watchCurrentFile();
     setModified(true);
     setStatus(tr("Recovered unsaved changes"));
+    return true;
 }
 
 void Backend::clearRecovery() {

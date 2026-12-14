@@ -3,6 +3,7 @@ name: Build Android APK
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   workflow_dispatch:
 
 concurrency:
@@ -14,6 +15,10 @@ permissions:
 
 jobs:
   build-apk:
+    # Branch/tag filters are workflow-level only: without this guard the new
+    # tags trigger would also run this job on tag pushes (double build).
+    # Branch pushes and workflow_dispatch on a branch are unaffected.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -21,16 +26,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: "8.10.2"
 
@@ -41,7 +46,7 @@ jobs:
       # reinstall is needed again.
       - name: Restore stable signing keystore
         id: signing-key
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: android/notesmax.keystore
           key: notesmax-stable-signing-key-v1
@@ -66,16 +71,119 @@ jobs:
           CI: "true"
         run: gradle assembleDebug assembleRelease
 
+      # Checksum the release APK (basename entries only, so the file verifies
+      # next to the downloaded APK). Runs before uploads so a failed checksum
+      # fails the build instead of publishing an unverifiable artifact.
+      - name: Compute release APK checksum
+        run: |
+          cd "$GITHUB_WORKSPACE/android/app/build/outputs/apk/release"
+          sha256sum *.apk > "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+          cat "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+
       - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: notesmax-android-debug-apk
+          name: notesmax-android-debug-apk-${{ github.run_number }}
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 30
 
       - name: Upload Release APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: notesmax-android-release-apk
+          name: notesmax-android-release-apk-${{ github.run_number }}
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload release APK checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: notesmax-android-release-sha256sums-${{ github.run_number }}
+          path: SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  # Tag pushes only. Publishing needs contents:write; that grant is scoped
+  # to this job alone, so build-apk keeps the workflow-level contents:read.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          gradle-version: "8.10.2"
+
+      # Same stable signing keystore (and cache key) as build-apk, so the
+      # published release APK installs over CI builds signed with it.
+      - name: Restore stable signing keystore
+        id: signing-key
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: android/notesmax.keystore
+          key: notesmax-stable-signing-key-v1
+
+      - name: Generate stable signing keystore
+        if: steps.signing-key.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -keystore notesmax.keystore -storetype PKCS12 \
+            -storepass notesmax -alias notesmax -keypass notesmax \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Notesmax" -noprompt
+
+      - name: Build Android release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/android/notesmax.keystore
+          KEYSTORE_PASSWORD: notesmax
+          KEY_ALIAS: notesmax
+          KEY_PASSWORD: notesmax
+          CI_RUN_NUMBER: ${{ github.run_number }}
+          CI: "true"
+        run: gradle assembleRelease
+
+      # Same basename-entry checksum as build-apk, so the file verifies
+      # next to the downloaded APK. Runs before publishing so a failed
+      # checksum fails the job instead of publishing an unverifiable APK.
+      - name: Compute release APK checksum
+        run: |
+          cd "$GITHUB_WORKSPACE/android/app/build/outputs/apk/release"
+          sha256sum *.apk > "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+          cat "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+
+      # gh is preinstalled on GitHub-hosted ubuntu runners; no extra action
+      # pin needed. GH_REPO pins the target repo instead of relying on the
+      # checkout remote. Re-runs upload with --clobber instead of failing
+      # on a release that already exists for the tag.
+      - name: Publish GitHub Release
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              android/app/build/outputs/apk/release/*.apk \
+              SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG_NAME" \
+              android/app/build/outputs/apk/release/*.apk \
+              SHA256SUMS.txt --title "$TAG_NAME" --generate-notes
+          fi

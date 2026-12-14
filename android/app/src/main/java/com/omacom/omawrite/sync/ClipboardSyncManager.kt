@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import android.os.PersistableBundle
 import android.util.Base64
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.omacom.omawrite.data.PrefsStore
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,16 @@ class ClipboardSyncManager(
     private val prefs: PrefsStore,
 ) {
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+    companion object {
+        private const val TAG = "ClipboardSyncManager"
+
+        /** Mirrors sync-daemon clipboard.ts MAX_TEXT_BYTES (512 KiB of UTF-8). */
+        const val MAX_TEXT_BYTES = 512 * 1024
+
+        /** Mirrors sync-daemon clipboard.ts MAX_IMAGE_BYTES (12 MiB). */
+        const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
+    }
 
     /** Distinguishes the reasons [pushLocalClipboardResult] did not push. */
     enum class PushResult {
@@ -90,7 +101,7 @@ class ClipboardSyncManager(
                     context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 }.getOrNull() ?: return@withContext PushResult.FAILED
                 if (bytes.isEmpty()) return@withContext PushResult.FAILED
-                if (bytes.size > 12 * 1024 * 1024) return@withContext PushResult.SKIPPED
+                if (bytes.size > MAX_IMAGE_BYTES) return@withContext PushResult.SKIPPED
                 val sha = sha256Hex(bytes)
                 if (sha == prefs.lastClipboardSha) return@withContext PushResult.ALREADY_SYNCED
 
@@ -108,7 +119,7 @@ class ClipboardSyncManager(
         val text = runCatching { item.coerceToText(context)?.toString() }.getOrNull().orEmpty()
         if (text.isBlank()) return@withContext PushResult.SKIPPED
         val bytes = text.toByteArray(Charsets.UTF_8)
-        if (bytes.size > 512 * 1024) return@withContext PushResult.SKIPPED
+        if (bytes.size > MAX_TEXT_BYTES) return@withContext PushResult.SKIPPED
         val sha = sha256Hex(bytes)
         if (sha == prefs.lastClipboardSha) return@withContext PushResult.ALREADY_SYNCED
 
@@ -147,6 +158,13 @@ class ClipboardSyncManager(
             val b64 = item.optString("dataBase64")
             if (b64.isBlank()) return@withContext null
             val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return@withContext null
+            // Cap enforced BEFORE writeBytes/setPrimaryClip: oversize pulls
+            // are skipped whole (no partial file, no clipboard write, no
+            // lastClipboardSha update), never logged with clip content.
+            if (bytes.size > MAX_IMAGE_BYTES) {
+                Log.w(TAG, "Skipping oversized pulled image: ${bytes.size} bytes > MAX_IMAGE_BYTES ($MAX_IMAGE_BYTES)")
+                return@withContext null
+            }
             val ext = when {
                 mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
                 mime.contains("webp") -> "webp"
@@ -182,6 +200,14 @@ class ClipboardSyncManager(
         if (kind == "text") {
             val text = item.optString("text")
             if (text.isBlank()) return@withContext null
+            // Cap is on UTF-8 encoded bytes (mirrors daemon), checked BEFORE
+            // lastClipboardSha/setPrimaryClip: oversize pulls are skipped
+            // whole (no partial clipboard write), never logged with content.
+            val utf8Size = text.toByteArray(Charsets.UTF_8).size
+            if (utf8Size > MAX_TEXT_BYTES) {
+                Log.w(TAG, "Skipping oversized pulled text: $utf8Size UTF-8 bytes > MAX_TEXT_BYTES ($MAX_TEXT_BYTES)")
+                return@withContext null
+            }
             prefs.lastClipboardSha = sha
             withContext(Dispatchers.Main) {
                 clipboard.setPrimaryClip(sensitiveClip(ClipData.newPlainText("Omawrite PC", text)))
@@ -222,16 +248,20 @@ class ClipboardSyncManager(
     }
 
     private fun putClipboard(baseUrl: String, payload: JSONObject): Boolean = runCatching {
+        // Raw HttpURLConnection path (not SyncEngine.httpRequest): declare the
+        // exact body length up front instead of chunked streaming.
+        val bodyBytes = payload.toString().toByteArray(Charsets.UTF_8)
         val conn = (URL("$baseUrl/api/clipboard").openConnection() as HttpURLConnection).apply {
             requestMethod = "PUT"
             connectTimeout = 4000
             readTimeout = 8000
             doOutput = true
+            setFixedLengthStreamingMode(bodyBytes.size)
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Authorization", "Bearer ${prefs.deviceToken}")
         }
-        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+        conn.outputStream.use { it.write(bodyBytes) }
         val ok = conn.responseCode in 200..299
         conn.disconnect()
         ok

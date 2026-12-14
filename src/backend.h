@@ -224,7 +224,7 @@ private:
     void scheduleAutoSave();
     void autoSave();
     void suspendAutoSave();
-    void restoreRecovery();
+    bool restoreRecovery();
     void clearRecovery();
     bool diskMatchesKnownContents() const;
     void reportExternalChange(bool deleted);
@@ -278,6 +278,11 @@ private:
     QPointer<MarkdownHighlighter> m_highlighter;
     int m_caretPosition = 0;
     QString m_lastDocumentText;
+    // A load requested before attachDocument() has a document to load into
+    // is stashed here and replayed on attach, rather than dropped while
+    // the caller files the blank editor under the opened path.
+    QString m_pendingDocumentText;
+    bool m_pendingDocumentLoad = false;
     QByteArray m_lastKnownFileContents;
     QString m_lastKnownFileText;
     bool m_hasKnownFileContents = false;

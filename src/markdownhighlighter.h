@@ -95,7 +95,6 @@ private:
     QString m_customCodeBackground;
     QTextCharFormat m_markerFormat;
     QTextCharFormat m_hiddenMarkerFormat;
-    QTextCharFormat m_headingFormat;
     QTextCharFormat m_heading1Format;
     QTextCharFormat m_heading2Format;
     QTextCharFormat m_heading3Format;

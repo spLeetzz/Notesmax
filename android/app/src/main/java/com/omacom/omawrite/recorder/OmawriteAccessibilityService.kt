@@ -100,6 +100,14 @@ class OmawriteAccessibilityService : AccessibilityService() {
     private var loadingAi: Boolean = false
 
     /**
+     * Transient status hint shown in the gesture chip (pill mirror of the
+     * editor's aiStatusHint). Set on tap-on-preview; expires after
+     * [AI_STATUS_HINT_MS] unless final/cancel/new-request clears it first.
+     */
+    private var aiStatusHint: String? = null
+    private var aiStatusHintUntilMs: Long = 0L
+
+    /**
      * Monotonic AI request generation. Every new request (and every cancel)
      * increments it; callbacks captured with an older generation — streamed
      * partials posted to [mainHandler], final results, completion handlers —
@@ -587,6 +595,8 @@ class OmawriteAccessibilityService : AccessibilityService() {
     private fun clearAiSuggestionBinding() {
         currentAiSuggestion = ""
         currentAiPreview = ""
+        aiStatusHint = null
+        aiStatusHintUntilMs = 0L
         aiFinalGeneration = -1L
         aiSuggestionFieldId = ""
         aiSuggestionSelStart = -1
@@ -628,11 +638,15 @@ class OmawriteAccessibilityService : AccessibilityService() {
             // not accept it) until the final value lands.
             val hasFinalSuggestion =
                 currentAiSuggestion.isNotBlank() && aiFinalGeneration == aiGeneration
+            // Unexpired tap-on-preview hint. Final wins so the accept
+            // affordance is never masked by a stale hint.
+            val activeAiHint = aiStatusHint?.takeIf { System.currentTimeMillis() < aiStatusHintUntilMs }
             val aiLabel = when {
                 hasFinalSuggestion -> {
                     val preview = currentAiSuggestion.take(28) + if (currentAiSuggestion.length > 28) "…" else ""
                     "✦ $preview →"
                 }
+                activeAiHint != null -> "✦ $activeAiHint"
                 currentAiPreview.isNotBlank() -> {
                     val preview = currentAiPreview.take(28) + if (currentAiPreview.length > 28) "…" else ""
                     "✦ $preview …"
@@ -659,9 +673,27 @@ class OmawriteAccessibilityService : AccessibilityService() {
                         when {
                             hasFinalSuggestion -> acceptAiSuggestion()
                             // Preview-only / still loading: accepting is
-                            // disabled until the final result arrives, and a
-                            // duplicate manual request would only churn.
-                            loadingAi || currentAiPreview.isNotBlank() -> Unit
+                            // disabled until the final result arrives (never
+                            // accept a partial), and a duplicate manual
+                            // request would only churn. Instead of a silent
+                            // no-op, show the transient hint in this chip
+                            // (editor parity: "Thinking…"). Later partials
+                            // keep it until expiry; final/cancel/new-request
+                            // clears it. Token-checked expiry so a stale
+                            // timer cannot clear a newer hint.
+                            loadingAi || currentAiPreview.isNotBlank() -> {
+                                val hintUntilMs = System.currentTimeMillis() + AI_STATUS_HINT_MS
+                                aiStatusHint = "Thinking… swipe ← to dismiss"
+                                aiStatusHintUntilMs = hintUntilMs
+                                refreshPillUi()
+                                mainHandler.postDelayed({
+                                    if (aiStatusHintUntilMs == hintUntilMs) {
+                                        aiStatusHint = null
+                                        aiStatusHintUntilMs = 0L
+                                        refreshPillUi()
+                                    }
+                                }, AI_STATUS_HINT_MS)
+                            }
                             else -> scheduleAiSuggestionForActiveField(immediate = true, manual = true)
                         }
                     },
@@ -701,6 +733,15 @@ class OmawriteAccessibilityService : AccessibilityService() {
                         cancelAiRequest()
                         refreshPillUi()
                     } else {
+                        // Off -> on transition (`on` was the pre-toggle
+                        // value): clear the shared latch + negative cache,
+                        // mirroring the editor toggle. Instance accessors
+                        // delegate to companion state, so this clears both
+                        // surfaces.
+                        if (!on) {
+                            aiClient.clearLatencyLatch()
+                            aiClient.clearNegativeCache()
+                        }
                         refreshPillUi()
                         scheduleAiSuggestionForActiveField(immediate = false, manual = true)
                     }
@@ -1021,6 +1062,10 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     }
                 })
                 if (gen != aiGeneration) return@launch
+                // Final outcome (accepted or retracted): a tap-on-preview
+                // hint must not mask it.
+                aiStatusHint = null
+                aiStatusHintUntilMs = 0L
                 if (liveNodeForSnapshot(
                         fieldId, capturedSelStart, capturedSelEnd, expectedText = fullText
                     ) != null
@@ -1546,6 +1591,9 @@ class OmawriteAccessibilityService : AccessibilityService() {
 
         /** Delay before restoring the user's prior clip after a paste. */
         private const val PASTE_RESTORE_DELAY_MS: Long = 400L
+
+        /** How long a tap-on-preview status hint stays in the pill chip. */
+        private const val AI_STATUS_HINT_MS: Long = 1_800L
     }
 
     private fun resolveAppLabel(pkg: String): String = runCatching {

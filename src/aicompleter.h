@@ -135,6 +135,8 @@ private:
     void abortTransformRequest();
     void sendPendingCompletion(bool allowRetry = true, bool manual = false,
                                bool omitReasoningEffort = false, bool isRetry = false);
+    void sendTransformRequest(const QString &cleanText, const QString &preset,
+                              bool omitReasoningEffort = false, bool allowRetry = true);
     bool canTriggerAt(const QString &text, int cursorPosition, bool hasSelection,
                       bool manual = false) const;
     void recordLatency(qint64 elapsedMs, bool manual, bool success, bool isRetryLeg = false);
@@ -185,6 +187,8 @@ private:
     QString m_lastDocumentText;
     int m_lastCursorPosition = -1;
     quint64 m_requestGeneration = 0;
+    qint64 m_lastPreviewEmitMs = 0; // last ghost preview emit; 0 = none this request
+    qint64 m_lastTransformPreviewEmitMs = 0; // last transform preview emit; 0 = none this request
     bool m_suppressNextEditTrigger = false;
     bool m_consumingAcceptedChunk = false;
 };

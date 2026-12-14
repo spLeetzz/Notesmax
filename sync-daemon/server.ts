@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { hostname, homedir, networkInterfaces } from "node:os";
 import { basename, dirname, join, normalize, relative, resolve, sep } from "node:path";
 import { ClipboardBridge, type ClipboardProvider } from "./clipboard";
@@ -38,6 +38,19 @@ interface PageIndexEntry {
   title: string;
 }
 
+// Cached GET /api/vault snapshot (everything except serverTimeMs, which is
+// generated fresh per 200 response). See the cache state in createSyncDaemon.
+interface VaultCacheSnapshot {
+  pages: PageManifest[];
+  collections: string[];
+  tombstones: Record<string, number>;
+  collectionTombstoneNames: string[];
+  etagHex: string;
+  generation: number;
+  dirStamp: string;
+  builtAtMs: number;
+}
+
 export interface SyncServerOptions {
   vaultDir?: string;
   port?: number;
@@ -55,6 +68,12 @@ interface PendingPair {
   expiresAtMs: number;
   /** Total failed attempts against this pending pair, across all IPs. */
   totalFailures: number;
+  /**
+   * QR payload minted for this pair. Stored so repeat /local/pair-qr
+   * calls while unexpired return the existing payload instead of
+   * replacing the pending pair and killing the first phone's pairing.
+   */
+  payload: string;
 }
 
 interface SyncSettings {
@@ -74,6 +93,7 @@ const HISTORY_RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const HISTORY_RECENT_MIN_GAP_MS = 60 * 1000;
 const HISTORY_OLD_MIN_GAP_MS = 24 * 60 * 60 * 1000;
 const HISTORY_VERSION_LIMIT = 200;
+const HISTORY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_RECONCILE_INTERVAL_MS = 5000;
 const DEVICE_LAST_SEEN_PERSIST_MIN_ADVANCE_MS = 60_000;
 const GLOBAL_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
@@ -82,6 +102,12 @@ const PAGE_MAX_BODY_BYTES = 4 * 1024 * 1024;
 const CLIPBOARD_MAX_BODY_BYTES = 20 * 1024 * 1024;
 const SMALL_JSON_MAX_BODY_BYTES = 64 * 1024;
 const TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// Nested page paths (packet §2): collection + up to 6 folders + file.
+const MAX_SEGMENTS = 8;
+// Startup history sweep bounds: construction depth under historyDir is 2
+// (per-page dir + version files); cap depth and total visited entries.
+const SWEEP_HISTORY_MAX_DEPTH = 3;
+const SWEEP_HISTORY_MAX_ENTRIES = 10000;
 
 export function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
@@ -92,19 +118,27 @@ function sha1Hex(input: string): string {
 }
 
 // Weak validator for GET /api/vault: sha256 hex over (a) the "path:sha256;"
-// page entries in response order, (b) sorted "path:deletedAtMs;" tombstone
-// entries, and (c) sorted collection names. Tombstones/collections are
-// folded in because a tombstone-only change (delete/adopt/GC) or a
-// collection create/delete leaves the page list unchanged, and a pages-only
-// ETag would let a client's If-None-Match 304 keep stale tombstones/
-// collections forever. listPages() already carries each page's sha256 from
-// the in-memory index, and tombstones/collections are already in memory /
-// already listed for the response, so this adds no file reads.
+// page entries sorted by path, (b) sorted "path:deletedAtMs;" tombstone
+// entries, (c) sorted collection names, and (d) sorted collection
+// tombstone names. Pages are sorted by path (on a copy; response order is
+// unchanged) so the ETag is stable regardless of the by-updatedAtMs
+// response order. Tombstones/collections are folded in because a
+// tombstone-only change (delete/adopt/GC) or a collection create/delete
+// leaves the page list unchanged, and a pages-only ETag would let a
+// client's If-None-Match 304 keep stale tombstones/collections forever.
+// listPages() already carries each page's sha256 from the in-memory index,
+// and tombstones/collections are already in memory / already listed for
+// the response, so this adds no file reads.
 function vaultEtagHex(
   pages: PageManifest[],
   tombstones: Record<string, number>,
   collections: string[],
+  collectionTombstones: Record<string, number>,
 ): string {
+  const pagePart = [...pages]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((p) => `${p.path}:${p.sha256};`)
+    .join("");
   const tombstonePart = Object.entries(tombstones)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([path, deletedAtMs]) => `${path}:${deletedAtMs};`)
@@ -113,9 +147,11 @@ function vaultEtagHex(
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     .map((name) => `${name};`)
     .join("");
-  return sha256Hex(
-    `${pages.map((p) => `${p.path}:${p.sha256};`).join("")}|${tombstonePart}|${collectionPart}`,
-  );
+  const collectionTombstonePart = Object.keys(collectionTombstones)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((name) => `${name};`)
+    .join("");
+  return sha256Hex(`${pagePart}|${tombstonePart}|${collectionPart}|${collectionTombstonePart}`);
 }
 
 // If-None-Match may carry a comma-separated list; an entry matches when
@@ -149,20 +185,37 @@ export function sanitizeCollectionName(raw: string): string | null {
 export function normalizePagePath(raw: string): string | null {
   const unified = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
   if (!unified || unified.includes("\0")) return null;
-  const parts = unified.split("/").filter(Boolean);
-  if (parts.length !== 2) return null;
-  const [collection, rawFile] = parts;
-  if (!collection || !rawFile) return null;
-  if (collection.startsWith(".") || rawFile.startsWith(".")) return null;
-  if (collection === ".." || rawFile === ".." || collection === "." || rawFile === ".") return null;
-  if (/[\\/:*?"<>|]/.test(collection) || /[\\/:*?"<>|]/.test(rawFile)) return null;
-  const fileName = rawFile.endsWith(".md") ? rawFile : `${rawFile}.md`;
-  return `${collection}/${fileName}`;
+  const parts = unified.split("/");
+  // Nested grammar: collection + up to 6 folders + file (2..MAX_SEGMENTS).
+  // Empty segments are rejected, not filtered: "Col//a.md" or a trailing
+  // "/" must not silently alias a classic path. Root pages (1 segment) stay
+  // rejected; resolveInsideVault remains the traversal backstop.
+  if (parts.length < 2 || parts.length > MAX_SEGMENTS) return null;
+  for (const part of parts) {
+    if (!part || part === "." || part === ".." || part.startsWith(".")) return null;
+    if (/[\\/:*?"<>|]/.test(part)) return null;
+  }
+  const last = parts[parts.length - 1];
+  if (!last) return null;
+  const fileName = last.endsWith(".md") ? last : `${last}.md`;
+  return [...parts.slice(0, -1), fileName].join("/");
 }
 
 function extractTitle(fileName: string, content: string): string {
-  const firstHeading = content.match(/^#\s+(.+)$/m);
-  if (firstHeading?.[1]?.trim()) return firstHeading[1].trim();
+  // Parity with desktop C++ titleFromText (src/vaultmanager.cpp): scan the
+  // first 12 lines, each trimmed; the first line starting with "# " wins
+  // and its remainder, trimmed, is the title (an empty remainder does not
+  // stop the scan). Fallback is unchanged: file name without a trailing
+  // ".md" (case-insensitive).
+  const lines = content.split("\n");
+  const limit = Math.min(12, lines.length);
+  for (let i = 0; i < limit; i++) {
+    const line = (lines[i] ?? "").trim();
+    if (line.startsWith("# ")) {
+      const heading = line.slice(2).trim();
+      if (heading) return heading;
+    }
+  }
   return fileName.replace(/\.md$/i, "");
 }
 
@@ -361,9 +414,11 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   const metaDir = join(vaultDir, SYNC_META_DIR);
   const devicesFile = join(metaDir, "devices.json");
   const tombstonesFile = join(metaDir, "tombstones.json");
+  const collectionTombstonesFile = join(metaDir, "collection-tombstones.json");
   const manifestFile = join(metaDir, "manifest.json");
   const historyDir = join(metaDir, "history");
   const settingsFile = join(metaDir, "settings.json");
+  const localAdminTokenFile = join(metaDir, "local-admin.token");
   const notesmaxConfCandidates = [
     join(homedir(), ".config", "Notesmax", "notesmax.conf"),
     join(homedir(), ".config", "Omacom", "omawrite.conf"),
@@ -387,16 +442,21 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   mkdirSync(metaDir, { recursive: true, mode: 0o700 });
 
   // Startup permission sweep for pre-existing trees created before the
-  // restrictive umask/explicit modes above: metaDir -> 0700, and under
-  // historyDir every directory -> 0700 and every file -> 0600. Best
-  // effort per entry: missing/unreadable/vanished entries are skipped
-  // and must never prevent startup.
+  // restrictive umask/explicit modes above: metaDir -> 0700, metaDir
+  // top-level files -> 0600, under historyDir every directory -> 0700 and
+  // every file -> 0600, collection dirs under vaultDir -> 0700 and *.md
+  // files directly in collections -> 0600. Bounded walk (meta files and
+  // collections one level; only history recurses, lstat-based with depth
+  // and entry caps so a symlink or pathological tree cannot make startup
+  // chase the filesystem). Best effort per entry: missing/unreadable/
+  // vanished/symlinked entries are skipped and must never prevent startup.
   try {
     if (existsSync(metaDir)) chmodSync(metaDir, 0o700);
   } catch {
     // Best-effort sweep.
   }
-  const sweepHistoryDir = (dir: string): void => {
+  let sweepHistoryVisited = 0;
+  const sweepHistoryDir = (dir: string, depth: number): void => {
     let names: string[];
     try {
       names = readdirSync(dir);
@@ -404,16 +464,21 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
       return;
     }
     for (const name of names) {
+      if (sweepHistoryVisited >= SWEEP_HISTORY_MAX_ENTRIES) return;
+      sweepHistoryVisited++;
       const entryPath = join(dir, name);
       try {
-        const st = statSync(entryPath);
+        // lstat, not stat: never follow a symlink out of historyDir (its
+        // target gets neither chmod'ed nor recursed into).
+        const st = lstatSync(entryPath);
+        if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) {
           try {
             chmodSync(entryPath, 0o700);
           } catch {
             // Best-effort per entry.
           }
-          sweepHistoryDir(entryPath);
+          if (depth < SWEEP_HISTORY_MAX_DEPTH) sweepHistoryDir(entryPath, depth + 1);
         } else if (st.isFile()) {
           try {
             chmodSync(entryPath, 0o600);
@@ -433,7 +498,58 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
       } catch {
         // Best-effort sweep.
       }
-      sweepHistoryDir(historyDir);
+      sweepHistoryDir(historyDir, 0);
+    }
+  } catch {
+    // Best-effort sweep.
+  }
+  try {
+    // metaDir top-level files -> 0600 (history subdir handled above;
+    // do not recurse into meta subdirectories here).
+    try {
+      for (const name of readdirSync(metaDir)) {
+        const entryPath = join(metaDir, name);
+        try {
+          if (!statSync(entryPath).isFile()) continue;
+          try {
+            chmodSync(entryPath, 0o600);
+          } catch {
+            // Best-effort per entry.
+          }
+        } catch {
+          // Vanished/unreadable entry: skip it.
+        }
+      }
+    } catch {
+      // Best-effort sweep.
+    }
+    // Collection dirs -> 0700 and *.md files directly in them -> 0600.
+    // One level only: nested dirs/files under a collection are untouched.
+    try {
+      for (const entry of readdirSync(vaultDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        const colDir = join(vaultDir, entry.name);
+        try {
+          chmodSync(colDir, 0o700);
+        } catch {
+          // Best-effort per entry.
+        }
+        try {
+          for (const fileEntry of readdirSync(colDir, { withFileTypes: true })) {
+            if (!fileEntry.isFile()) continue;
+            if (!fileEntry.name.toLowerCase().endsWith(".md")) continue;
+            try {
+              chmodSync(join(colDir, fileEntry.name), 0o600);
+            } catch {
+              // Best-effort per entry.
+            }
+          }
+        } catch {
+          // Best-effort per entry.
+        }
+      }
+    } catch {
+      // Best-effort sweep.
     }
   } catch {
     // Best-effort sweep.
@@ -506,10 +622,124 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     }
   }
   let tombstones: Record<string, number> = loadJson<Record<string, number>>(tombstonesFile, {});
+  let collectionTombstones: Record<string, number> = loadJson<Record<string, number>>(
+    collectionTombstonesFile,
+    {},
+  );
+  if (
+    !collectionTombstones ||
+    typeof collectionTombstones !== "object" ||
+    Array.isArray(collectionTombstones)
+  ) {
+    collectionTombstones = {};
+  }
+  // Collection dirs known at startup (seeded below) / after the last
+  // snapshot reconcile pass, plus API-created ones. The snapshot reconciler
+  // diffs this (unioned with manifest collections) against disk so a
+  // vanished dir mints a collection tombstone even for empty collections
+  // the manifest never tracked.
+  let knownCollections = new Set<string>();
   let manifest: Record<string, string> = loadJson<Record<string, string>>(manifestFile, {});
   let settings: SyncSettings = loadJson<SyncSettings>(settingsFile, { shareAiOnPair: false });
+
+  // Per-vault /local admin token (packet R6D6 §6.1): same-UID-only secret
+  // in metaDir (0700 dir, 0600 file) that only the vault owner's UID can
+  // read, unlike loopback reachability which every local UID has. The
+  // daemon is the single writer; the desktop re-reads this file per
+  // request (R6B30). Never logged and never returned in any response.
+  // Load-or-create runs here — after metaDir creation/sweep and before
+  // Bun.serve below — so there is no startup window serving /local/*
+  // unauthenticated, and a provisioning failure throws out of
+  // createSyncDaemon (fail closed) instead of serving open admin routes.
+  function loadOrCreateLocalAdminToken(): string {
+    let existing: string | null = null;
+    try {
+      existing = readFileSync(localAdminTokenFile, "utf8").trim();
+    } catch (e) {
+      // Read errors other than ENOENT (unreadable token file): throw and
+      // abort startup rather than regenerate around a file we could not
+      // inspect — fail closed per packet §8.
+      if ((e as { code?: string })?.code !== "ENOENT") throw e;
+    }
+    if (existing && /^[0-9a-f]{64}$/i.test(existing)) {
+      try {
+        chmodSync(localAdminTokenFile, 0o600);
+      } catch {
+        // Best-effort: the startup sweep above already repairs meta modes.
+      }
+      return existing;
+    }
+    if (existing !== null) {
+      // Readable but corrupt (empty/short/not 64-hex): remove it so the
+      // wx creation below can replace it with a fresh token. Re-read
+      // immediately before unlinking and only unlink if the content is
+      // still exactly the corrupt content observed above: a concurrent
+      // starter may already have unlinked the corrupt file and wx-created
+      // a valid token, and unlinking blindly would delete that valid
+      // file while this starter goes on serving its own different token
+      // (desktop re-reads the file per request and would then 401
+      // against us). If the content changed, skip the unlink — the wx
+      // creation below then EEXISTs and adopts the winner's valid token.
+      // Residual window: a concurrent starter can still replace the file
+      // between the compare and the unlink; that window is the gap
+      // between the two syscalls and cannot be closed without a lock.
+      // Unreadable re-reads stay fail-closed (throw), as at first read.
+      let current: string | null = null;
+      try {
+        current = readFileSync(localAdminTokenFile, "utf8").trim();
+      } catch (e) {
+        if ((e as { code?: string })?.code !== "ENOENT") throw e;
+        current = null; // already gone (concurrent starter unlinked it)
+      }
+      if (current !== null && current === existing) {
+        unlinkSync(localAdminTokenFile);
+      }
+    }
+    const token = randomBytes(32).toString("hex");
+    try {
+      // mode at creation so the file is never briefly group/world-readable;
+      // wx means a concurrent starter's token is adopted, never clobbered.
+      writeFileSync(localAdminTokenFile, token + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    } catch (e) {
+      if ((e as { code?: string })?.code === "EEXIST") {
+        const winner = readFileSync(localAdminTokenFile, "utf8").trim();
+        if (/^[0-9a-f]{64}$/i.test(winner)) {
+          try {
+            chmodSync(localAdminTokenFile, 0o600);
+          } catch {
+            // Best-effort, as above.
+          }
+          return winner;
+        }
+      }
+      throw e;
+    }
+    return token;
+  }
+  const localAdminToken = loadOrCreateLocalAdminToken();
   // In-memory page index keyed by relPath; populated lazily by listPages().
   const pageIndex = new Map<string, PageIndexEntry>();
+  // GET /api/vault snapshot cache, so unchanged 304 polls skip listPages()'s
+  // per-file stat scan. A snapshot is served only while ALL hold: generation
+  // unchanged (every API/local page, tombstone or collection mutation bumps
+  // it synchronously via persistManifest/persistTombstones/
+  // persistCollectionTombstones, and ensureCollectionDir for a brand-new
+  // empty collection), age < vaultCacheMaxAgeMs, and the directory stamp
+  // (vault + every walkable dir's ino/mtime/ctime/size) is unchanged.
+  // Staleness bound: API/local writes 0 (next poll rebuilds); external
+  // create/delete/rename at any depth, next poll via the stamp; external
+  // in-place content edits (dir stamp unchanged) at most
+  // vaultCacheMaxAgeMs from cache build — the reconcile interval when the
+  // reconciler is enabled (default 5000ms), since its forced rescan
+  // refreshes this cache. Reconciler disabled (0): cache bypassed entirely,
+  // full scan per poll exactly as before. serverTimeMs is never cached.
+  const vaultCacheMaxAgeMs = reconcileIntervalMs > 0 ? reconcileIntervalMs : 0;
+  let vaultCacheGeneration = 0;
+  let vaultCache: VaultCacheSnapshot | null = null;
+
+  function bumpVaultCacheGeneration() {
+    vaultCacheGeneration++;
+  }
   let pendingPair: PendingPair | null = null;
   const pairAttemptsByIp = new Map<
     string,
@@ -565,7 +795,16 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   }
 
   function persistTombstones() {
+    // Bump before the write (and regardless of its outcome): in-memory
+    // tombstones (already mutated by the caller) are part of the cached
+    // vault snapshot + ETag, so the next poll must rebuild.
+    bumpVaultCacheGeneration();
     saveJson(tombstonesFile, tombstones, false);
+  }
+
+  function persistCollectionTombstones() {
+    bumpVaultCacheGeneration();
+    saveJson(collectionTombstonesFile, collectionTombstones, false);
   }
 
   function persistSettings() {
@@ -580,11 +819,83 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     return abs;
   }
 
+  // Wire contract: collection is the first path segment only, at any depth.
+  function collectionOf(relPath: string): string {
+    const idx = relPath.indexOf("/");
+    return idx === -1 ? relPath : relPath.slice(0, idx);
+  }
+
+  // Ensure absDir (a page's parent dir, any depth, or a top-level
+  // collection dir) exists and clear any stale collection tombstone for
+  // `collection`: a daemon-created/touched collection dir is live by
+  // definition, and with the reconciler disabled nothing else clears the
+  // tombstone — a phone honouring it would delete its local collection.
+  // Clearing here (every PUT/restore/rename mkdir site) mirrors the
+  // reconciler's disk-present-supersedes-tombstone rule. Bumps the vault
+  // cache generation when the top-level dir is brand new (the collections
+  // list changed even if no page/tombstone persist follows, e.g. POST
+  // /api/collection); a cleared tombstone bumps via its persist.
+  function ensureCollectionDir(collection: string, absDir: string): void {
+    if (!collection) {
+      mkdirSync(absDir, { recursive: true });
+      return;
+    }
+    const existed = existsSync(resolveInsideVault(collection));
+    mkdirSync(absDir, { recursive: true });
+    if (!existed) bumpVaultCacheGeneration();
+    knownCollections.add(collection);
+    if (collection in collectionTombstones) {
+      delete collectionTombstones[collection];
+      persistCollectionTombstones();
+    }
+  }
+
   function listCollections(): string[] {
     return readdirSync(vaultDir, { withFileTypes: true })
       .filter((d) => d.isDirectory() && !d.name.startsWith("."))
       .map((d) => d.name)
       .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  }
+
+  // Recursive page-file walk (nested vaults): every *.md file under each
+  // top-level collection, at any folder depth the path grammar admits.
+  // Hidden entries are skipped at every level, symlinked dirs/files are
+  // never followed (Dirent type checks), and descent stops where a file
+  // would exceed MAX_SEGMENTS segments, so deeper on-disk files stay
+  // invisible exactly as subdir files were before nesting. Vanished dirs
+  // are treated as empty; other readdir errors propagate like the old
+  // per-collection readdirSync did.
+  function scanPageFiles(): Array<{ relPath: string; collection: string; name: string; abs: string }> {
+    const found: Array<{ relPath: string; collection: string; name: string; abs: string }> = [];
+    const walk = (absDir: string, relDir: string, dirSegments: number): void => {
+      let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
+      try {
+        entries = readdirSync(absDir, { withFileTypes: true });
+      } catch (e) {
+        if (isVanishedFileError(e)) return;
+        throw e;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue;
+        const abs = join(absDir, entry.name);
+        if (entry.isDirectory()) {
+          // Files inside would have dirSegments + 2 segments.
+          if (dirSegments + 2 <= MAX_SEGMENTS) walk(abs, `${relDir}/${entry.name}`, dirSegments + 1);
+          continue;
+        }
+        if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+        found.push({
+          relPath: `${relDir}/${entry.name}`,
+          collection: collectionOf(relDir),
+          name: entry.name,
+          abs,
+        });
+      }
+    };
+    for (const collection of listCollections()) {
+      walk(join(vaultDir, collection), collection, 1);
+    }
+    return found;
   }
 
   // Directory listings stay authoritative for new/deleted pages, and every
@@ -598,72 +909,149 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   function listPages(): PageManifest[] {
     const pages: PageManifest[] = [];
     const seen = new Set<string>();
-    for (const collection of listCollections()) {
-      const colDir = join(vaultDir, collection);
-      for (const entry of readdirSync(colDir, { withFileTypes: true })) {
-        if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".md")) continue;
-        const relPath = `${collection}/${entry.name}`;
-        seen.add(relPath);
-        const abs = join(colDir, entry.name);
-        let st: ReturnType<typeof statSync>;
-        try {
-          st = statSync(abs);
-        } catch (e) {
-          if (isVanishedFileError(e)) {
-            pageIndex.delete(relPath);
-            continue;
-          }
-          throw e;
-        }
-        const cached = pageIndex.get(relPath);
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.sizeBytes === st.size) {
-          pages.push({
-            path: relPath,
-            collection,
-            name: entry.name,
-            title: cached.title,
-            updatedAtMs: Math.round(st.mtimeMs),
-            sha256: cached.sha256,
-            size: st.size,
-          });
+    for (const file of scanPageFiles()) {
+      const { relPath, collection, abs } = file;
+      const entryName = file.name;
+      seen.add(relPath);
+      let st: ReturnType<typeof statSync>;
+      try {
+        st = statSync(abs);
+      } catch (e) {
+        if (isVanishedFileError(e)) {
+          pageIndex.delete(relPath);
           continue;
         }
-        let content: string;
-        try {
-          content = readFileSync(abs, "utf8");
-        } catch (e) {
-          if (isVanishedFileError(e)) {
-            pageIndex.delete(relPath);
-            continue;
-          }
-          throw e;
-        }
-        const sha256 = sha256Hex(content);
-        const title = extractTitle(entry.name, content);
-        pageIndex.set(relPath, {
-          mtimeMs: st.mtimeMs,
-          sizeBytes: st.size,
-          sha256,
-          collection,
-          name: entry.name,
-          title,
-        });
+        throw e;
+      }
+      const cached = pageIndex.get(relPath);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.sizeBytes === st.size) {
         pages.push({
           path: relPath,
           collection,
-          name: entry.name,
-          title,
+          name: entryName,
+          title: cached.title,
           updatedAtMs: Math.round(st.mtimeMs),
-          sha256,
+          sha256: cached.sha256,
           size: st.size,
         });
+        continue;
       }
+      let content: string;
+      try {
+        content = readFileSync(abs, "utf8");
+      } catch (e) {
+        if (isVanishedFileError(e)) {
+          pageIndex.delete(relPath);
+          continue;
+        }
+        throw e;
+      }
+      const sha256 = sha256Hex(content);
+      const title = extractTitle(entryName, content);
+      pageIndex.set(relPath, {
+        mtimeMs: st.mtimeMs,
+        sizeBytes: st.size,
+        sha256,
+        collection,
+        name: entryName,
+        title,
+      });
+      pages.push({
+        path: relPath,
+        collection,
+        name: entryName,
+        title,
+        updatedAtMs: Math.round(st.mtimeMs),
+        sha256,
+        size: st.size,
+      });
     }
     for (const relPath of pageIndex.keys()) {
       if (!seen.has(relPath)) pageIndex.delete(relPath);
     }
     pages.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
     return pages;
+  }
+
+  // Cheap stamp for the vault cache: vault dir + every dir the page walker
+  // can enter (hidden/symlink entries skipped, same cap), by
+  // ino/mtime/ctime/size. Entry create/delete/rename at any depth changes
+  // its parent dir's mtime/ctime, so this catches structural changes
+  // without stat'ing every page file. In-place content edits do not move
+  // it — those are bounded by vaultCacheMaxAgeMs (see cache state comment).
+  function computeVaultDirStamp(): string {
+    const parts: string[] = [];
+    const stampDir = (abs: string, label: string): void => {
+      try {
+        const st = statSync(abs);
+        parts.push(`${label}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`);
+      } catch {
+        parts.push(`${label}:missing`);
+      }
+    };
+    stampDir(vaultDir, "vault");
+    const walkDirs = (absDir: string, relDir: string, dirSegments: number): void => {
+      let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
+      try {
+        entries = readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        parts.push(`${relDir}:list-error`);
+        return;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        const relPath = `${relDir}/${entry.name}`;
+        stampDir(join(absDir, entry.name), relPath);
+        if (dirSegments + 1 <= MAX_SEGMENTS - 1) {
+          walkDirs(join(absDir, entry.name), relPath, dirSegments + 1);
+        }
+      }
+    };
+    walkDirs(vaultDir, "", 0);
+    return parts.join("|");
+  }
+
+  function storeVaultCacheSnapshot(
+    pages: PageManifest[],
+    collections: string[],
+    dirStamp: string,
+  ): VaultCacheSnapshot {
+    const snapshot: VaultCacheSnapshot = {
+      pages,
+      collections,
+      tombstones: { ...tombstones },
+      collectionTombstoneNames: Object.keys(collectionTombstones).sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      ),
+      etagHex: vaultEtagHex(pages, tombstones, collections, collectionTombstones),
+      generation: vaultCacheGeneration,
+      dirStamp,
+      builtAtMs: Date.now(),
+    };
+    vaultCache = snapshot;
+    return snapshot;
+  }
+
+  function getVaultCacheSnapshot(): VaultCacheSnapshot {
+    const dirStamp = vaultCacheMaxAgeMs > 0 ? computeVaultDirStamp() : "";
+    const nowMs = Date.now();
+    if (
+      vaultCacheMaxAgeMs > 0 &&
+      vaultCache !== null &&
+      vaultCache.generation === vaultCacheGeneration &&
+      nowMs - vaultCache.builtAtMs >= 0 &&
+      nowMs - vaultCache.builtAtMs < vaultCacheMaxAgeMs &&
+      dirStamp === vaultCache.dirStamp
+    ) {
+      return vaultCache;
+    }
+    // Stamp/generation captured before the scan (all synchronous, so no
+    // in-process writer can interleave); an external structural change
+    // during the scan moves the stamp, so the next poll rebuilds instead
+    // of trusting this snapshot, and a content change is age-bounded.
+    const pages = listPages();
+    const collections = listCollections();
+    return storeVaultCacheSnapshot(pages, collections, dirStamp);
   }
 
   function historyDirFor(relPath: string): string {
@@ -673,7 +1061,6 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   function pruneHistory(dir: string) {
     try {
       const names = readdirSync(dir).filter((name) => /^\d+-[0-9a-f]{64}\.md$/.test(name));
-      if (names.length <= HISTORY_KEEP_NEWEST) return;
       const entries = names.map((name) => {
         let fileMtimeMs = 0;
         try {
@@ -690,11 +1077,15 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
       // Time-thinning relative to the newest version: keep the newest 10,
       // then keep a version only if it is at least 60s older than the last
       // kept newer one (for versions within 24h of the newest) or at least
-      // 24h older (for older versions), up to the hard cap.
+      // 24h older (for older versions), up to the hard cap. Independently
+      // of thinning, versions older than HISTORY_MAX_AGE_MS (by their
+      // embedded timestamp) are always dropped below.
       const newestMs = entries[0]?.updatedAtMs ?? 0;
+      const nowMs = Date.now();
       const keepNames = new Set<string>();
       let lastKeptMs: number | null = null;
       for (const entry of entries) {
+        if (nowMs - entry.updatedAtMs > HISTORY_MAX_AGE_MS) continue;
         if (keepNames.size >= HISTORY_VERSION_LIMIT) break;
         if (keepNames.size < HISTORY_KEEP_NEWEST || lastKeptMs === null) {
           keepNames.add(entry.name);
@@ -723,11 +1114,21 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     }
   }
 
-  function storeVersion(relPath: string, content: string, updatedAtMs: number) {
+  // The embedded filename timestamp is the daemon store time (Date.now),
+  // for every caller (PUT/DELETE/restore/rename outgoing snapshots and the
+  // reconciler's post-edit snapshot). Embedding the source file mtime, as
+  // before, self-purged the undo copy in pruneHistory's same-call max-age
+  // sweep when snapshotting a page untouched for >30d. Consequences, all
+  // uniform because prune/list already treat the embed as version time:
+  // daemon versions sort/age by when the daemon stored them (reconciler
+  // post-edit snapshots sort as newest observed, still correct); desktop
+  // snapshots sharing this dir embed source mtime (vaultmanager.cpp), so
+  // mixed embeds coexist and the same bytes can appear under two embeds.
+  function storeVersion(relPath: string, content: string) {
     try {
       const dir = historyDirFor(relPath);
       mkdirSync(dir, { recursive: true });
-      const dest = join(dir, `${Math.round(updatedAtMs)}-${sha256Hex(content)}.md`);
+      const dest = join(dir, `${Date.now()}-${sha256Hex(content)}.md`);
       if (!existsSync(dest)) {
         const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`;
         writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
@@ -743,7 +1144,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     try {
       const abs = resolveInsideVault(relPath);
       if (!existsSync(abs)) return;
-      storeVersion(relPath, readFileSync(abs, "utf8"), Math.round(statSync(abs).mtimeMs));
+      storeVersion(relPath, readFileSync(abs, "utf8"));
     } catch {
       // Best-effort, see storeVersion.
     }
@@ -801,6 +1202,9 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   }
 
   function persistManifest() {
+    // Bump even if the write below fails (swallowed): the page change that
+    // prompted this persist already happened on disk / in memory.
+    bumpVaultCacheGeneration();
     try {
       saveJson(manifestFile, manifest, false);
     } catch {
@@ -824,6 +1228,74 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     }
   }
 
+  // Carry history to the new path: rename the per-page history dir, or
+  // merge it into the target's when both exist. History filenames are
+  // timestamp+sha256, so a colliding filename is identical content and is
+  // left in place to be removed with the source dir. Best-effort.
+  function carryPageHistory(fromRel: string, toRel: string) {
+    try {
+      const fromHistoryDir = historyDirFor(fromRel);
+      const toHistoryDir = historyDirFor(toRel);
+      if (existsSync(fromHistoryDir)) {
+        if (!existsSync(toHistoryDir)) {
+          renameSync(fromHistoryDir, toHistoryDir);
+        } else {
+          for (const name of readdirSync(fromHistoryDir)) {
+            const destPath = join(toHistoryDir, name);
+            if (!existsSync(destPath)) renameSync(join(fromHistoryDir, name), destPath);
+          }
+          rmSync(fromHistoryDir, { recursive: true, force: true });
+        }
+        pruneHistory(toHistoryDir);
+      }
+    } catch {
+      // History carry is best-effort, like storeVersion.
+    }
+  }
+
+  // Shared rename core for /api/page/rename (after its CAS checks) and
+  // /local/page/rename (no CAS; desktop already moved the file or not, see
+  // the /local adopt branch): version-store outgoing bytes, move the file,
+  // carry history, then manifest/tombstone bookkeeping. Callers handle
+  // validation, existence/conflict checks and response shaping.
+  function performPageRename(args: {
+    fromRel: string;
+    toRel: string;
+    fromAbs: string;
+    toAbs: string;
+    targetExists: boolean;
+    sourceSha256: string;
+  }) {
+    const { fromRel, toRel, fromAbs, toAbs, targetExists, sourceSha256 } = args;
+    // Version-store outgoing bytes first so the rename (and a forced
+    // overwrite of the target) is undoable, mirroring PUT/DELETE.
+    storeCurrentVersion(fromRel);
+    if (targetExists) storeCurrentVersion(toRel);
+
+    ensureCollectionDir(collectionOf(toRel), dirname(toAbs));
+    // Rename creates no tmp file (it moves the source in place,
+    // keeping its mode); tighten the target to match PUT/restore.
+    renameSync(fromAbs, toAbs);
+    try {
+      chmodSync(toAbs, 0o600);
+    } catch {
+      // Best-effort permissions.
+    }
+
+    carryPageHistory(fromRel, toRel);
+
+    pageIndex.delete(fromRel);
+    pageIndex.delete(toRel);
+    delete manifest[fromRel];
+    manifest[toRel] = sourceSha256;
+    persistManifest();
+
+    const renamedAtMs = Date.now();
+    tombstones[fromRel] = renamedAtMs;
+    if (toRel in tombstones) delete tombstones[toRel];
+    persistTombstones();
+  }
+
   // Reconciler: manifest is the last-known page -> sha256 map. Runs once at
   // startup and, unless NOTESMAX_RECONCILE_MS=0, periodically thereafter to
   // pick up external edits/deletes/renames made directly on disk while the
@@ -840,7 +1312,12 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     try {
       const previous = manifest;
       const onDisk = new Map<string, string>();
-      for (const page of listPages()) {
+      // Forced full scan (bypasses the vault cache on purpose — this pass
+      // is what detects external edits); its result refreshes the cache
+      // at the end of a successful pass, stamped from before the scan.
+      const dirStampBeforeScan = vaultCacheMaxAgeMs > 0 ? computeVaultDirStamp() : "";
+      const scannedPages = listPages();
+      for (const page of scannedPages) {
         onDisk.set(page.path, page.sha256);
       }
 
@@ -901,6 +1378,50 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         }
       }
 
+      // Collection tombstones (snapshot pass only, mirroring page
+      // tombstones above): a collection dir present on disk supersedes its
+      // tombstone; a previously known collection (tracked knownCollections
+      // unioned with collections from the previous manifest, so empty
+      // collections are covered too) whose dir vanished from disk with no
+      // tombstone mints one, to propagate the delete to phones.
+      let collectionTombstonesChanged = false;
+      if (snapshotChangedFiles) {
+        const diskCollections = new Set(listCollections());
+        for (const name of diskCollections) {
+          if (name in collectionTombstones) {
+            delete collectionTombstones[name];
+            collectionTombstonesChanged = true;
+          }
+        }
+        const previouslyKnownCollections = new Set<string>(knownCollections);
+        for (const relPath of Object.keys(previous)) {
+          const collection = relPath.split("/")[0];
+          if (collection) previouslyKnownCollections.add(collection);
+        }
+        for (const name of previouslyKnownCollections) {
+          if (!diskCollections.has(name) && !(name in collectionTombstones)) {
+            collectionTombstones[name] = now;
+            collectionTombstonesChanged = true;
+          }
+        }
+        knownCollections = diskCollections;
+        // Collection-tombstone GC, mirroring page tombstones below (same
+        // retention): without it this map grows forever. Tradeoff: a
+        // phone offline past retention can re-POST the collection on its
+        // next sync and recreate the (empty) dir; while the pages' own
+        // tombstones survive, Android still hard-deletes/conflict-gates
+        // the stale local pages, but if both expired together (a forced
+        // collection delete mints both at the same instant) stale local
+        // copies can resurrect — the same accepted risk as page GC.
+        const collectionTombstoneCutoffMs = now - TOMBSTONE_RETENTION_MS;
+        for (const [name, deletedAtMs] of Object.entries(collectionTombstones)) {
+          if (deletedAtMs < collectionTombstoneCutoffMs) {
+            delete collectionTombstones[name];
+            collectionTombstonesChanged = true;
+          }
+        }
+      }
+
       // GC: drop tombstones older than the retention window. Runs after
       // mint/adopt above so an expired tombstone still suppresses a fresh
       // mint for its (already rebuilt-away) manifest path in this pass.
@@ -921,7 +1442,17 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
       // churn manifest.json/tombstones.json (and their mtimes) forever.
       if (manifestChanged) persistManifest();
       if (tombstonesChanged) persistTombstones();
+      if (collectionTombstonesChanged) persistCollectionTombstones();
+      // Refresh the vault cache from this pass's scan + post-pass
+      // tombstones, so external edits surface within one reconcile
+      // interval instead of waiting for cache age expiry.
+      if (vaultCacheMaxAgeMs > 0) {
+        storeVaultCacheSnapshot(scannedPages, listCollections(), dirStampBeforeScan);
+      }
     } catch (e) {
+      // A failed pass may have partially mutated in-memory tombstones;
+      // invalidate any cached snapshot rather than risk serving it torn.
+      bumpVaultCacheGeneration();
       console.error(
         `[notesmax-sync] reconcile pass failed, will retry on next pass: ${e instanceof Error ? e.message : String(e)}`,
       );
@@ -972,6 +1503,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   // down. When the periodic reconciler is enabled this startup pass is that
   // same pass (including changed-file snapshots); when disabled
   // (NOTESMAX_RECONCILE_MS=0) it stays exactly the legacy one-shot startup pass.
+  knownCollections = new Set(listCollections());
   reconcileManifestWithDisk(reconcileIntervalMs > 0);
 
   const server = Bun.serve({
@@ -1013,6 +1545,14 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         ) {
           return json({ error: "Content-Type must be application/json" }, 403);
         }
+        // Admin-token gate, after the 403 guard family above and before
+        // all /local routing: loopback alone is not authorization, any
+        // local UID can connect. 401 (not 403) distinguishes "loopback
+        // but not authorized" from the browser/proxy attack shapes.
+        const providedLocalToken = (req.headers.get("x-notesmax-admin-token") || "").trim();
+        if (!localAdminToken || !timingSafeStringEqual(providedLocalToken, localAdminToken)) {
+          return json({ error: "Unauthorized" }, 401);
+        }
 
         if (req.method === "GET" && pathname === "/local/status") {
           return json({
@@ -1023,6 +1563,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             clipboardProvider: clipboard.providerName,
             urls: discoverUrls(srv.port, tlsEnabled),
             shareAiOnPair: settings.shareAiOnPair,
+            failedPairAttempts: pendingPair ? pendingPair.totalFailures : 0,
             pairedDevices: devices.map((d) => ({
               id: d.id,
               name: d.name,
@@ -1033,10 +1574,22 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         }
 
         if (req.method === "POST" && pathname === "/local/pair-qr") {
+          // Stability: while a pending pair is unexpired, return its
+          // existing payload instead of replacing it, so a second QR
+          // generation does not kill the first phone's pairing.
+          if (pendingPair && pendingPair.expiresAtMs > Date.now()) {
+            const payload = pendingPair.payload;
+            return json({
+              payload,
+              shortCode: pendingPair.shortCode,
+              urls: discoverUrls(srv.port, tlsEnabled),
+              expiresAtMs: pendingPair.expiresAtMs,
+              qrPngBase64: generateQrPngBase64(payload),
+            });
+          }
           const token = randomBytes(24).toString("hex");
           const shortCode = generateShortCode();
           const expiresAtMs = Date.now() + PAIR_TTL_MS;
-          pendingPair = { token, shortCode, expiresAtMs, totalFailures: 0 };
           const urls = discoverUrls(srv.port, tlsEnabled);
           const payloadObj = {
             v: 1,
@@ -1045,6 +1598,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             name: hostname(),
           };
           const payload = JSON.stringify(payloadObj);
+          pendingPair = { token, shortCode, expiresAtMs, totalFailures: 0, payload };
           const qrPngBase64 = generateQrPngBase64(payload);
           return json({
             payload,
@@ -1080,6 +1634,123 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           devices = devices.filter((d) => d.id !== id);
           if (devices.length !== before) persistDevices(true);
           return json({ ok: true, removed: devices.length !== before });
+        }
+
+        // Desktop rename notification (packet A1): desktop has usually
+        // already moved the file on the shared vault disk before calling,
+        // so this is adopt-first. No device token / CAS here: the /local
+        // guard above is the trust boundary. Phone-facing
+        // /api/page/rename keeps its exact semantics (missing source 404).
+        if (req.method === "POST" && pathname === "/local/page/rename") {
+          if (contentLengthExceeds(req, SMALL_JSON_MAX_BODY_BYTES)) {
+            return json({ error: "Request body too large" }, 413);
+          }
+          const body = (await req.json().catch(() => null)) as
+            | { from?: string; to?: string; force?: boolean }
+            | null;
+          const fromRel = normalizePagePath(typeof body?.from === "string" ? body.from : "");
+          const toRel = normalizePagePath(typeof body?.to === "string" ? body.to : "");
+          if (!fromRel || !toRel) return json({ error: "Invalid page path" }, 400);
+          if (fromRel === toRel) {
+            return json({ error: "Source and target are the same" }, 400);
+          }
+          const fromAbs = resolveInsideVault(fromRel);
+          const toAbs = resolveInsideVault(toRel);
+          const fromExists = existsSync(fromAbs);
+          const toExists = existsSync(toAbs);
+          if (!fromExists && !toExists) return json({ error: "Page not found" }, 404);
+          if (!fromExists && toExists) {
+            // Adopt: desktop already moved the file (and usually carried
+            // history); update manifest/tombstones to match disk now
+            // instead of waiting for the reconciler.
+            const content = readFileSync(toAbs, "utf8");
+            const sha256 = sha256Hex(content);
+            const st = statSync(toAbs);
+            ensureCollectionDir(collectionOf(toRel), dirname(toAbs));
+            manifest[toRel] = sha256;
+            delete manifest[fromRel];
+            const adoptedAtMs = Date.now();
+            tombstones[fromRel] = adoptedAtMs;
+            delete tombstones[toRel];
+            persistManifest();
+            persistTombstones();
+            pageIndex.delete(fromRel);
+            pageIndex.delete(toRel);
+            // Best-effort merge of any stray from-history (desktop
+            // usually already carried it to the target dir).
+            carryPageHistory(fromRel, toRel);
+            return json({
+              ok: true,
+              adopted: true,
+              path: toRel,
+              sha256,
+              updatedAtMs: Math.round(st.mtimeMs),
+              conflict: false,
+            });
+          }
+          // From exists: full rename via the shared core (no CAS here).
+          // Both exist without force mirrors /api target-conflict 409.
+          if (toExists && !body?.force) {
+            const targetContent = readFileSync(toAbs, "utf8");
+            const targetSha256 = sha256Hex(targetContent);
+            const st = statSync(toAbs);
+            return json(
+              {
+                conflict: true,
+                path: toRel,
+                serverContent: targetContent,
+                serverSha256: targetSha256,
+                serverUpdatedAtMs: Math.round(st.mtimeMs),
+              },
+              409,
+            );
+          }
+          const sourceContent = readFileSync(fromAbs, "utf8");
+          const sourceSha256 = sha256Hex(sourceContent);
+          performPageRename({
+            fromRel,
+            toRel,
+            fromAbs,
+            toAbs,
+            targetExists: toExists,
+            sourceSha256,
+          });
+          const st = statSync(toAbs);
+          return json({
+            ok: true,
+            adopted: false,
+            path: toRel,
+            sha256: sourceSha256,
+            updatedAtMs: Math.round(st.mtimeMs),
+            conflict: false,
+          });
+        }
+
+        if (req.method === "POST" && pathname === "/local/page/delete") {
+          if (contentLengthExceeds(req, SMALL_JSON_MAX_BODY_BYTES)) {
+            return json({ error: "Request body too large" }, 413);
+          }
+          const body = (await req.json().catch(() => null)) as { path?: string } | null;
+          const rel = normalizePagePath(typeof body?.path === "string" ? body.path : "");
+          if (!rel) return json({ error: "Invalid page path" }, 400);
+          const abs = resolveInsideVault(rel);
+          if (existsSync(abs)) {
+            // Mirror /api DELETE success path (version-store, then unlink).
+            storeCurrentVersion(rel);
+            unlinkSync(abs);
+            forgetPage(rel);
+            const deletedAtMs = Date.now();
+            tombstones[rel] = deletedAtMs;
+            persistTombstones();
+            return json({ ok: true, path: rel, deletedAtMs });
+          }
+          // Already gone on disk (desktop deleted it): ensure the
+          // tombstone + manifest cleanup so phones do not resurrect it.
+          forgetPage(rel);
+          const deletedAtMs = Date.now();
+          tombstones[rel] = deletedAtMs;
+          persistTombstones();
+          return json({ ok: true, adopted: true, path: rel, deletedAtMs });
         }
 
         return json({ error: "Not found" }, 404);
@@ -1144,6 +1815,26 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         // Single-use token consumed.
         pendingPair = null;
 
+        // Consume-before-mint: persist shareAiOnPair=false BEFORE minting
+        // or persisting the new device, so a crash/failure between mint
+        // and consumption cannot leave the one-shot AI key armed for a
+        // second pairing. If that persist fails, fail the pair request
+        // rather than minting (the flag stays armed in memory and on
+        // disk, so a retry with a fresh QR can still consume it once).
+        const shouldShareAiOnPair = settings.shareAiOnPair;
+        if (shouldShareAiOnPair) {
+          settings.shareAiOnPair = false;
+          try {
+            persistSettings();
+          } catch (e) {
+            settings.shareAiOnPair = true;
+            console.error(
+              `[notesmax-sync] failed to persist shareAiOnPair consumption before minting device: ${e instanceof Error ? e.message : String(e)}`,
+            );
+            return json({ error: "Failed to persist pairing settings" }, 503);
+          }
+        }
+
         const deviceToken = randomBytes(32).toString("hex");
         const deviceId = randomBytes(8).toString("hex");
         const now = Date.now();
@@ -1159,12 +1850,13 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         persistDevices(true);
 
         // One-shot sharing: the key goes out exactly once per explicit
-        // desktop opt-in. Consume the flag in finally so the null
-        // (no/unusable AI config on disk) and throw (unreadable conf)
-        // paths cannot leave it armed for a later pairing; a read
-        // failure just pairs without AI config instead of failing a
-        // pairing whose device token was already minted and persisted.
-        const shouldShareAiOnPair = settings.shareAiOnPair;
+        // desktop opt-in. The flag was already consumed and persisted
+        // before minting above; consuming again in finally is
+        // belt-and-braces so the null (no/unusable AI config on disk)
+        // and throw (unreadable conf) paths cannot leave it armed for a
+        // later pairing; a read failure just pairs without AI config
+        // instead of failing a pairing whose device token was already
+        // minted and persisted.
         let aiConfig: ReturnType<typeof readNotesmaxAiConfig> = null;
         try {
           aiConfig = shouldShareAiOnPair ? readNotesmaxAiConfig(notesmaxConfPath) : null;
@@ -1244,9 +1936,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         }
 
         if (req.method === "GET" && pathname === "/api/vault") {
-          const pages = listPages();
-          const collections = listCollections();
-          const etagHex = vaultEtagHex(pages, tombstones, collections);
+          const snapshot = getVaultCacheSnapshot();
+          const { pages, collections, etagHex } = snapshot;
           const etag = `W/"${etagHex}"`;
           const cacheHeaders = {
             ETag: etag,
@@ -1259,7 +1950,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             JSON.stringify({
               collections,
               pages,
-              tombstones,
+              tombstones: snapshot.tombstones,
+              collectionTombstones: snapshot.collectionTombstoneNames,
               serverTimeMs: Date.now(),
             }),
             {
@@ -1279,7 +1971,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           if (!existsSync(abs)) return json({ error: "Page not found" }, 404);
           const content = readFileSync(abs, "utf8");
           const st = statSync(abs);
-          const [collection, name] = rel.split("/");
+          const collection = collectionOf(rel);
+          const name = rel.slice(rel.lastIndexOf("/") + 1);
           return json({
             path: rel,
             collection,
@@ -1361,55 +2054,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             }
           }
 
-          // Version-store outgoing bytes first so the rename (and a forced
-          // overwrite of the target) is undoable, mirroring PUT/DELETE.
-          storeCurrentVersion(fromRel);
-          if (targetExists) storeCurrentVersion(toRel);
-
-          mkdirSync(dirname(toAbs), { recursive: true });
-          // Rename creates no tmp file (it moves the source in place,
-          // keeping its mode); tighten the target to match PUT/restore.
-          renameSync(fromAbs, toAbs);
-          try {
-            chmodSync(toAbs, 0o600);
-          } catch {
-            // Best-effort permissions.
-          }
-
-          // Carry history to the new path: rename the per-page history dir,
-          // or merge it into the target's when both exist (including the
-          // forced-overwrite snapshot just stored). History filenames are
-          // timestamp+sha256, so a colliding filename is identical content
-          // and is left in place to be removed with the source dir.
-          try {
-            const fromHistoryDir = historyDirFor(fromRel);
-            const toHistoryDir = historyDirFor(toRel);
-            if (existsSync(fromHistoryDir)) {
-              if (!existsSync(toHistoryDir)) {
-                renameSync(fromHistoryDir, toHistoryDir);
-              } else {
-                for (const name of readdirSync(fromHistoryDir)) {
-                  const destPath = join(toHistoryDir, name);
-                  if (!existsSync(destPath)) renameSync(join(fromHistoryDir, name), destPath);
-                }
-                rmSync(fromHistoryDir, { recursive: true, force: true });
-              }
-              pruneHistory(toHistoryDir);
-            }
-          } catch {
-            // History carry is best-effort, like storeVersion.
-          }
-
-          pageIndex.delete(fromRel);
-          pageIndex.delete(toRel);
-          delete manifest[fromRel];
-          manifest[toRel] = sourceSha256;
-          persistManifest();
-
-          const renamedAtMs = Date.now();
-          tombstones[fromRel] = renamedAtMs;
-          if (toRel in tombstones) delete tombstones[toRel];
-          persistTombstones();
+          performPageRename({ fromRel, toRel, fromAbs, toAbs, targetExists, sourceSha256 });
 
           const st = statSync(toAbs);
           return json({
@@ -1432,7 +2077,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             return json({ error: "Invalid page payload" }, 400);
           }
           const abs = resolveInsideVault(rel);
-          mkdirSync(dirname(abs), { recursive: true });
+          ensureCollectionDir(collectionOf(rel), dirname(abs));
 
           if (!body.force && existsSync(abs)) {
             const current = readFileSync(abs, "utf8");
@@ -1508,7 +2153,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             storeCurrentVersion(rel);
           }
 
-          mkdirSync(dirname(abs), { recursive: true });
+          ensureCollectionDir(collectionOf(rel), dirname(abs));
           const tmp = `${abs}.tmp-${process.pid}-${Date.now()}`;
           writeFileSync(tmp, restored, { encoding: "utf8", mode: 0o600 });
           renameSync(tmp, abs);
@@ -1601,7 +2246,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           const body = (await req.json().catch(() => null)) as { name?: string } | null;
           const name = sanitizeCollectionName(body?.name || "");
           if (!name) return json({ error: "Invalid collection name" }, 400);
-          mkdirSync(resolveInsideVault(name), { recursive: true });
+          ensureCollectionDir(name, resolveInsideVault(name));
           return json({ ok: true, name });
         }
 
@@ -1609,24 +2254,37 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           const name = sanitizeCollectionName(url.searchParams.get("name") || "");
           if (!name) return json({ error: "Invalid collection name" }, 400);
           const abs = resolveInsideVault(name);
-          if (!existsSync(abs)) return json({ ok: true, name });
+          if (!existsSync(abs)) {
+            // Already gone (e.g. removed externally): still record the
+            // delete intent so phones drop their copy of the collection.
+            collectionTombstones[name] = Date.now();
+            knownCollections.delete(name);
+            persistCollectionTombstones();
+            return json({ ok: true, name });
+          }
           const entries = readdirSync(abs);
           if (entries.length > 0 && url.searchParams.get("force") !== "1") {
             return json({ error: "Collection is not empty" }, 409);
           }
           const now = Date.now();
-          for (const file of entries) {
-            if (file.endsWith(".md")) {
-              // Version-store each page before the recursive delete below.
-              storeCurrentVersion(`${name}/${file}`);
-              tombstones[`${name}/${file}`] = now;
-              delete manifest[`${name}/${file}`];
-              pageIndex.delete(`${name}/${file}`);
-            }
+          // Tombstone every page in the subtree (any depth) before the
+          // recursive delete below, reusing the listPages walker so the
+          // hidden/symlink/depth policy matches exactly; pages deeper
+          // than the grammar cap were never listed, so need no tombstone.
+          for (const file of scanPageFiles()) {
+            if (file.collection !== name) continue;
+            // Version-store each page before the recursive delete below.
+            storeCurrentVersion(file.relPath);
+            tombstones[file.relPath] = now;
+            delete manifest[file.relPath];
+            pageIndex.delete(file.relPath);
           }
           rmSync(abs, { recursive: true, force: true });
+          collectionTombstones[name] = now;
+          knownCollections.delete(name);
           persistManifest();
           persistTombstones();
+          persistCollectionTombstones();
           return json({ ok: true, name });
         }
 

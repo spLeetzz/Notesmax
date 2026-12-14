@@ -30,8 +30,14 @@ android {
         targetSdk = 35
         // CI passes its run number (monotonic per repo) so each CI build
         // upgrades in place; local builds fall back to 1.
+        // Trap: that local versionCode=1 fallback is a downgrade relative to
+        // any CI build (versionCode = run number, grows past 1 fast), so
+        // Android refuses to install a local APK over a CI build. Either
+        // uninstall first, or set CI_RUN_NUMBER locally to a number higher
+        // than the last CI run.
         versionCode = System.getenv("CI_RUN_NUMBER")?.toIntOrNull() ?: 1
-        versionName = "0.1.0"
+        // Same derivation for display: "0.1.<run>" in CI, "0.1.0" local.
+        versionName = System.getenv("CI_RUN_NUMBER")?.toIntOrNull()?.let { "0.1.$it" } ?: "0.1.0"
     }
 
     signingConfigs {

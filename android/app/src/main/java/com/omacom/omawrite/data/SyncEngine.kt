@@ -2,6 +2,7 @@ package com.omacom.omawrite.data
 
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -194,28 +195,72 @@ class SyncEngine(
         }
 
         val vaultObj = JSONObject(manifestJson)
-        val remoteCols = mutableSetOf<String>()
+        val rawRemoteCols = mutableListOf<String>()
         vaultObj.optJSONArray("collections")?.let { arr ->
             for (i in 0 until arr.length()) {
-                val name = arr.optString(i)
-                if (name.isNotBlank()) {
-                    remoteCols += name
-                    db.ensureCollection(name)
-                }
+                rawRemoteCols += arr.optString(i)
             }
         }
 
-        // Push local-only collections
-        for (localCol in db.listCollections()) {
-            if (localCol !in remoteCols) {
-                httpRequest(
-                    "POST",
-                    "$activeBase/api/collection",
-                    JSONObject().put("name", localCol).toString(),
-                    token
-                )
+        // Any failed push (page PUT, page DELETE, collection POST) or pull
+        // fetch (page GET returning null) makes the report not-ok below;
+        // never report a false success.
+        var pushFailures = 0
+        var pullFailures = 0
+
+        // Server-tombstoned collections (absent field = empty, defensively:
+        // older daemons do not send it) must be honoured locally and never
+        // re-POSTed, or the collection would resurrect on the server.
+        val remoteCollectionTombstones = mutableSetOf<String>()
+        vaultObj.optJSONArray("collectionTombstones")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val name = arr.optString(i)
+                if (name.isNotBlank()) {
+                    OmawriteDb.sanitizeSegment(name)?.let { remoteCollectionTombstones += it }
+                }
             }
         }
+        val sanitizedColTombstones = remoteCollectionTombstones.toList()
+        // Ensures/deletes execute first; posts are decided from a re-read
+        // afterwards. ensureCollection sanitizes the raw name, so it can
+        // insert a local name absent from the RAW remote set (daemon
+        // "Foo:Bar" -> local "Foo-Bar"); the pre-extraction code read
+        // listCollections() after ensuring and POSTed such names in the same
+        // sync (C92 claim 4) — a pre-execution read defers that POST, and
+        // its pushFailures timing, to the next sync. The re-read stays after
+        // deletes: an ensure-inserted tombstoned name (raw "Ideas " -> local
+        // "Ideas", tombstone "Ideas" — C04 raw/sanitized miss) is deleted
+        // again before posts are decided, and is tombSet-excluded regardless.
+        // A name also listed in `collections` is live (stale tombstone
+        // loses); tombstoned collections are deleted before any POST and
+        // excluded from posts, so they can never be re-POSTed.
+        val collectionPlan = SyncDecide.decideCollections(
+            rawRemoteCols,
+            sanitizedColTombstones,
+            emptyList(),
+        )
+        for (d in collectionPlan.decisions) {
+            when (d) {
+                is CollectionDecision.EnsureCollection -> db.ensureCollection(d.rawName)
+                is CollectionDecision.DeleteCollection -> db.deleteCollection(d.name)
+                is CollectionDecision.PushCollection -> Unit // none: posts decided post-ensure below
+            }
+        }
+        val postCollectionPlan = SyncDecide.decideCollections(
+            rawRemoteCols,
+            sanitizedColTombstones,
+            db.listCollections(),
+        )
+        for (d in postCollectionPlan.decisions.filterIsInstance<CollectionDecision.PushCollection>()) {
+            val colRes = httpRequest(
+                "POST",
+                "$activeBase/api/collection",
+                JSONObject().put("name", d.name).toString(),
+                token
+            )
+            if (colRes.code != 200) pushFailures++
+        }
+        val vault = VaultIndex(collectionPlan.remoteCollectionNames, sanitizedColTombstones.toSet())
 
         data class RemoteMeta(
             val path: String,
@@ -259,160 +304,37 @@ class SyncEngine(
         var conflicts = 0
 
         for (path in allPaths) {
-            val local = localPages[path]
-            val remote = remotePages[path]
+            val localPage = localPages[path]
+            val remoteMeta = remotePages[path]
             val tombstoneMs = remoteTombstones[path] ?: 0L
-
-            // Skip pages already waiting on user conflict resolution
-            if (local != null && local.hasConflict) {
-                conflicts++
-                continue
-            }
-
-            // Local deletion -> delete on desktop, unless desktop edited since base
-            if (local != null && local.deleted) {
-                if (remote != null && remote.sha256 != local.baseSha256) {
-                    // Delete-vs-edit: this page was deleted on the phone while
-                    // desktop changed it since the last synced base. Deleting
-                    // blindly would destroy the desktop edits, so convert the
-                    // deletion to a user-visible conflict instead: undelete
-                    // locally (deleted=false, dirty=true) with the pre-delete
-                    // text as the phone side and the current desktop content
-                    // as conflictRemoteContent. Resolver semantics then stay
-                    // usable, though murky for a deletion: Keep Phone re-pushes
-                    // the pre-delete text (undoing the phone deletion), Keep
-                    // Desktop pushes the desktop text back (discarding the
-                    // deletion), and Edit Merged writes a merged text. Either
-                    // way the user decides and no edit is lost silently;
-                    // leaving deleted=true would loop forever or hard-delete.
-                    val fetched = fetchRemotePage(activeBase, token, path)
-                    if (fetched != null) {
-                        db.upsertPage(
-                            local.copy(
-                                deleted = false,
-                                dirty = true,
-                                conflictRemoteContent = fetched.content,
-                                conflictRemoteSha256 = fetched.baseSha256,
-                            )
-                        )
-                    }
-                    // Fetch failed (page vanished, or a transient error we
-                    // cannot distinguish from it here): leave deleted+dirty
-                    // untouched so the next sync retries, rather than deleting
-                    // a remote page that may have changed.
-                    conflicts++
-                } else if (remote != null) {
-                    val enc = URLEncoder.encode(path, "UTF-8")
-                    val delRes = httpRequest("DELETE", "$activeBase/api/page?path=$enc", null, token)
-                    if (delRes.code == 200) {
-                        db.hardDeletePage(path)
-                        pushed++
-                    }
-                } else {
-                    db.hardDeletePage(path)
-                }
-                continue
-            }
-
-            // Remote deleted cleanly while local wasn't edited
-            if (remote == null && local != null && !local.dirty && tombstoneMs > 0L) {
-                db.hardDeletePage(path)
-                continue
-            }
-
-            // Only exists on desktop -> pull
-            if (local == null && remote != null) {
-                val fetched = fetchRemotePage(activeBase, token, path)
-                if (fetched != null) {
-                    db.upsertPage(fetched)
-                    pulled++
-                }
-                continue
-            }
-
-            // Only exists locally (created offline) -> push, unless tombstoned
-            if (local != null && remote == null) {
-                if (tombstoneMs > 0L) {
-                    // Desktop deleted this path. The clean case is handled by
-                    // the remote-deleted branch above (remote==null && !dirty
-                    // && tombstone -> hard-delete), so a tombstone reaching
-                    // here means the local page is dirty (edited/created since
-                    // base): pushing would resurrect a desktop-deleted page.
-                    // Do not push. No deleted-remote marker exists in the local
-                    // schema (hasConflict is conflictRemoteContent != null), so
-                    // keep the page dirty with no conflict content and count a
-                    // conflict on this sync; the same guard re-counts (and
-                    // still does not push) on later syncs until the user
-                    // deletes the page locally (next sync hard-deletes it,
-                    // remote being null) or desktop recreates the path (the
-                    // both-present branch then pushes/pulls/conflicts
-                    // normally). Using conflictRemoteContent="" as a marker
-                    // instead would conflate "deleted" with an empty remote
-                    // file, break Keep Desktop (it would push "" and recreate
-                    // an empty page), and strand the page in the resolver even
-                    // after desktop recreates it.
-                    if (local.dirty) {
-                        conflicts++
-                    } else {
-                        db.hardDeletePage(path)
-                    }
-                    continue
-                }
-                val pushResult = pushLocalPage(activeBase, token, local, force = false)
-                when (pushResult) {
-                    PushOutcome.PUSHED -> pushed++
-                    PushOutcome.CONFLICT -> conflicts++
-                    PushOutcome.ERROR -> Unit
-                }
-                continue
-            }
-
-            if (local != null && remote != null) {
-                val localSha = OmawriteDb.sha256Hex(local.content)
-                if (localSha == remote.sha256) {
-                    // Already identical — mark clean & synced
-                    if (local.dirty || local.baseSha256 != remote.sha256) {
-                        db.upsertPage(
-                            local.copy(
-                                baseContent = local.content,
-                                baseSha256 = remote.sha256,
-                                dirty = false,
-                                conflictRemoteContent = null,
-                                conflictRemoteSha256 = null,
-                            )
-                        )
-                    }
-                    continue
-                }
-
-                if (!local.dirty) {
-                    // Clean locally, changed on desktop -> fast-forward pull
-                    val fetched = fetchRemotePage(activeBase, token, path)
-                    if (fetched != null) {
-                        db.upsertPage(fetched)
-                        pulled++
-                    }
-                } else if (remote.sha256 == local.baseSha256) {
-                    // Edited locally, unchanged on desktop -> fast-forward push
-                    when (pushLocalPage(activeBase, token, local, force = false)) {
-                        PushOutcome.PUSHED -> pushed++
-                        PushOutcome.CONFLICT -> conflicts++
-                        PushOutcome.ERROR -> Unit
-                    }
-                } else {
-                    // BOTH devices edited offline -> Git-like conflict! Keep both for user resolution.
-                    val fetched = fetchRemotePage(activeBase, token, path)
-                    if (fetched != null) {
-                        db.upsertPage(
-                            local.copy(
-                                conflictRemoteContent = fetched.content,
-                                conflictRemoteSha256 = fetched.baseSha256,
-                            )
-                        )
-                        conflicts++
-                    }
-                }
-            }
+            val localSha =
+                if (localPage != null && remoteMeta != null) OmawriteDb.sha256Hex(localPage.content) else ""
+            val decision = SyncDecide.decidePage(
+                path,
+                localPage?.let { LocalPageSnap.fromPage(it) },
+                remoteMeta?.let { RemotePageSnap(it.path, it.collection, it.sha256) },
+                tombstoneMs,
+                vault,
+                localSha,
+            )
+            val (effective, freshPage) = if (decision is PageDecision.NeedsFreshLocalRead) {
+                // `localPages` is a snapshot from the top of the loop; earlier
+                // iterations may have taken seconds, during which a Keep-mine
+                // upsert or an edit could land. Re-read the fresh row so the
+                // gate/mark/push below act on current state, not the snapshot.
+                val cur = db.getPage(path)
+                SyncDecide.decideLocalOnlyFresh(
+                    path,
+                    cur?.let { LocalPageSnap.fromPage(it) },
+                    tombstoneMs,
+                ) to cur
+            } else decision to null
+            val delta = executePageDecision(effective, localPage, freshPage, activeBase, token)
+            pulled += delta.pulled
+            pushed += delta.pushed
+            conflicts += delta.conflicts
+            pushFailures += delta.pushFailures
+            pullFailures += delta.pullFailures
         }
 
         // AI config arrives once, in the pair response. There is deliberately
@@ -420,12 +342,154 @@ class SyncEngine(
         // desktop key forever.
 
         prefs.lastSyncMs = System.currentTimeMillis()
+        val ok = pushFailures == 0 && pullFailures == 0
         val summary = buildString {
-            append("Synced (↓$pulled ↑$pushed")
+            append(if (ok) "Synced (↓$pulled ↑$pushed" else "Sync incomplete (↓$pulled ↑$pushed")
             if (conflicts > 0) append(" · ⚠ $conflicts conflict${if (conflicts == 1) "" else "s"}")
+            if (pushFailures > 0) append(" · ✕ $pushFailures push failure${if (pushFailures == 1) "" else "s"}")
+            if (pullFailures > 0) append(" · ✕ $pullFailures pull failure${if (pullFailures == 1) "" else "s"}")
             append(")")
         }
-        SyncReport(true, summary, pulled, pushed, conflicts, activeBase)
+        SyncReport(ok, summary, pulled, pushed, conflicts, activeBase)
+    }
+
+    private data class CounterDelta(
+        val pulled: Int = 0,
+        val pushed: Int = 0,
+        val conflicts: Int = 0,
+        val pushFailures: Int = 0,
+        val pullFailures: Int = 0,
+    )
+
+    private fun executePageDecision(
+        decision: PageDecision,
+        snapshotPage: NotePage?,
+        freshPage: NotePage?,
+        baseUrl: String,
+        token: String,
+    ): CounterDelta = when (decision) {
+        is PageDecision.Push -> {
+            val row = when (decision.reason) {
+                PushReason.FAST_FORWARD -> snapshotPage ?: return CounterDelta()
+                PushReason.LOCAL_ONLY_FRESH -> freshPage ?: return CounterDelta()
+            }
+            when (pushLocalPage(baseUrl, token, row, force = false)) {
+                PushOutcome.PUSHED -> CounterDelta(pushed = 1)
+                PushOutcome.CONFLICT -> CounterDelta(conflicts = 1)
+                PushOutcome.ERROR -> CounterDelta(pushFailures = 1)
+            }
+        }
+        is PageDecision.RecreatePush -> {
+            val row = freshPage ?: return CounterDelta()
+            when (pushLocalPage(baseUrl, token, row, force = decision.forcePayload)) {
+                PushOutcome.PUSHED -> CounterDelta(pushed = 1)
+                PushOutcome.CONFLICT -> CounterDelta(conflicts = 1)
+                PushOutcome.ERROR -> CounterDelta(pushFailures = 1)
+            }
+        }
+        is PageDecision.Pull -> {
+            val fetched = fetchRemotePage(baseUrl, token, decision.path)
+            if (fetched != null) {
+                db.upsertPage(fetched)
+                CounterDelta(pulled = 1)
+            } else {
+                CounterDelta(pullFailures = 1)
+            }
+        }
+        is PageDecision.FetchConflict -> {
+            val local = snapshotPage ?: return CounterDelta()
+            val fetched = fetchRemotePage(baseUrl, token, decision.path)
+            when (decision.kind) {
+                ConflictKind.DELETE_VS_EDIT -> {
+                    // Undelete locally (deleted=false, dirty=true) with the
+                    // pre-delete text as the phone side and the current
+                    // desktop content as conflictRemoteContent, so the
+                    // resolver stays usable; leaving deleted=true would loop
+                    // forever or hard-delete. Fetch failure leaves the row
+                    // untouched so the next sync retries, and counts as a
+                    // pull failure so the report is not-ok.
+                    if (fetched != null) {
+                        db.upsertPage(
+                            local.copy(
+                                deleted = false,
+                                dirty = true,
+                                conflictRemoteContent = fetched.content,
+                                conflictRemoteSha256 = fetched.baseSha256,
+                                deletedRemote = false,
+                                forceRecreate = false,
+                            )
+                        )
+                        CounterDelta(conflicts = 1)
+                    } else {
+                        CounterDelta(conflicts = 1, pullFailures = 1)
+                    }
+                }
+                ConflictKind.BOTH_EDITED -> {
+                    if (fetched != null) {
+                        db.upsertPage(
+                            local.copy(
+                                conflictRemoteContent = fetched.content,
+                                conflictRemoteSha256 = fetched.baseSha256,
+                                deletedRemote = false,
+                                forceRecreate = false,
+                            )
+                        )
+                        CounterDelta(conflicts = 1)
+                    } else {
+                        CounterDelta(pullFailures = 1)
+                    }
+                }
+            }
+        }
+        is PageDecision.DeleteRemote -> {
+            val enc = URLEncoder.encode(decision.path, "UTF-8")
+            val delRes = httpRequest("DELETE", "$baseUrl/api/page?path=$enc", null, token)
+            if (delRes.code == 200) {
+                db.hardDeletePage(decision.path)
+                CounterDelta(pushed = 1)
+            } else {
+                CounterDelta(pushFailures = 1)
+            }
+        }
+        is PageDecision.DeleteLocal -> {
+            db.hardDeletePage(decision.path)
+            CounterDelta()
+        }
+        is PageDecision.MarkDeletedRemote -> {
+            // Dedicated deletedRemote column: conflictRemoteContent stays
+            // null (hasConflict stays false), so this re-evaluates every sync
+            // until the page is deleted locally, pushed, or recreated.
+            val cur = freshPage ?: return CounterDelta()
+            if (decision.write) {
+                db.upsertPage(
+                    cur.copy(
+                        deletedRemote = true,
+                        conflictRemoteContent = null,
+                        conflictRemoteSha256 = null,
+                        forceRecreate = false,
+                    )
+                )
+            }
+            CounterDelta(conflicts = 1)
+        }
+        is PageDecision.MarkCleanSynced -> {
+            val local = snapshotPage ?: return CounterDelta()
+            db.upsertPage(
+                local.copy(
+                    baseContent = local.content,
+                    baseSha256 = decision.remoteSha256,
+                    dirty = false,
+                    conflictRemoteContent = null,
+                    conflictRemoteSha256 = null,
+                    deletedRemote = false,
+                    forceRecreate = false,
+                )
+            )
+            CounterDelta()
+        }
+        is PageDecision.SkipPendingConflict -> CounterDelta(conflicts = 1)
+        is PageDecision.Noop -> CounterDelta()
+        is PageDecision.NeedsFreshLocalRead -> CounterDelta()
     }
 
     suspend fun resolveConflict(path: String, resolvedContent: String): SyncReport =
@@ -440,6 +504,8 @@ class SyncEngine(
                 dirty = true,
                 conflictRemoteContent = null,
                 conflictRemoteSha256 = null,
+                deletedRemote = false,
+                forceRecreate = false,
             )
             db.upsertPage(updated)
 
@@ -450,7 +516,67 @@ class SyncEngine(
             if (outcome == PushOutcome.PUSHED) {
                 SyncReport(true, "Conflict resolved & synced.", pushed = 1, activeUrl = activeBase)
             } else {
-                SyncReport(false, "Saved locally; push failed.", activeUrl = activeBase)
+                SyncReport(false, "Saved locally; push failed (1 failure).", activeUrl = activeBase)
+            }
+        }
+
+    suspend fun listPageHistory(path: String): HistoryOutcome<List<PageVersion>> =
+        withContext(Dispatchers.IO) {
+            if (!prefs.isPaired) return@withContext HistoryOutcome.Unpaired
+            val base = findReachableBaseUrl() ?: return@withContext HistoryOutcome.Offline
+            val enc = URLEncoder.encode(path, "UTF-8")
+            val res = httpRequest("GET", "$base/api/page/history?path=$enc", null, prefs.deviceToken)
+            HistoryPayload.mapList(res.code, res.body)
+        }
+
+    suspend fun restorePageVersion(path: String, versionId: String): HistoryOutcome<RestoredPage> =
+        withContext(Dispatchers.IO) {
+            if (!prefs.isPaired) return@withContext HistoryOutcome.Unpaired
+            if (!HistoryPayload.VERSION_ID.matches(versionId)) {
+                return@withContext HistoryOutcome.Error("Invalid version.")
+            }
+            val cur = db.getPage(path)
+                ?: return@withContext HistoryOutcome.Error("Page not found on this phone.")
+            if (cur.hasConflict) {
+                return@withContext HistoryOutcome.Error("Resolve the sync conflict first.")
+            }
+            val baseSha = cur.baseSha256
+            val base = findReachableBaseUrl() ?: return@withContext HistoryOutcome.Offline
+            val token = prefs.deviceToken
+            val res = httpRequest(
+                "POST",
+                "$base/api/page/restore",
+                HistoryPayload.restoreRequestBody(path, versionId, baseSha),
+                token,
+            )
+            val mapped = HistoryPayload.mapRestore(res.code, res.body, versionId)
+            val restored = when (mapped) {
+                is HistoryOutcome.Ok -> mapped.value
+                else -> return@withContext mapped
+            }
+            var fetched: NotePage? = null
+            for (attempt in 0 until 3) {
+                fetched = runCatching { fetchRemotePage(base, token, path) }.getOrNull()
+                if (fetched != null) break
+                if (attempt < 2) delay(300)
+            }
+            if (fetched != null) {
+                db.upsertPage(fetched)
+                HistoryOutcome.Ok(
+                    RestoredPage(
+                        sha256 = fetched.baseSha256,
+                        updatedAtMs = fetched.updatedAtMs,
+                        fetched = true,
+                    )
+                )
+            } else {
+                HistoryOutcome.Ok(
+                    RestoredPage(
+                        sha256 = restored.sha256,
+                        updatedAtMs = restored.updatedAtMs,
+                        fetched = false,
+                    )
+                )
             }
         }
 
@@ -476,6 +602,8 @@ class SyncEngine(
                     dirty = false,
                     conflictRemoteContent = null,
                     conflictRemoteSha256 = null,
+                    deletedRemote = false,
+                    forceRecreate = false,
                 )
             )
             return PushOutcome.PUSHED
@@ -486,6 +614,8 @@ class SyncEngine(
                 page.copy(
                     conflictRemoteContent = obj.optString("serverContent"),
                     conflictRemoteSha256 = obj.optString("serverSha256"),
+                    deletedRemote = false,
+                    forceRecreate = false,
                 )
             )
             return PushOutcome.CONFLICT
@@ -512,6 +642,8 @@ class SyncEngine(
             updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
             dirty = false,
             deleted = false,
+            deletedRemote = false,
+            forceRecreate = false,
         )
     }
 
