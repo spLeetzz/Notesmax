@@ -1495,7 +1495,10 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 hint.isNotEmpty() || desc.isNotEmpty() -> "x:$hint|$desc"
                 else -> {
                     val rect = Rect()
-                    val hasBounds = runCatching { node.getBoundsInScreen(rect) }.getOrDefault(false)
+                    val hasBounds = runCatching {
+                        node.getBoundsInScreen(rect)
+                        true
+                    }.getOrDefault(false)
                     if (hasBounds && (rect.right > rect.left || rect.bottom > rect.top)) {
                         val bucket = 200
                         val centerX = ((rect.left + rect.right) / 2) / bucket

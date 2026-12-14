@@ -78,7 +78,7 @@ class ClipboardSyncManager(
         if (clip.itemCount == 0) return@withContext PushResult.FAILED
         // Password-manager / sensitive clips never leave this device.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && clip.description?.hasExtra(ClipDescription.EXTRA_IS_SENSITIVE) == true)
+                && clip.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true)
             return@withContext PushResult.SKIPPED
 
         val item = clip.getItemAt(0)
