@@ -74,6 +74,23 @@ public:
     // A limit of 0 or less means 10.
     Q_INVOKABLE QVariantList recentPages(int limit);
 
+    // Snapshot a vault page's current on-disk bytes into the shared history
+    // store (.notesmax-sync/history/<sha1(path)>/), same layout the sync
+    // daemon uses, so desktop autosaves are recoverable too. Best-effort:
+    // failures are silent and never block the triggering write.
+    Q_INVOKABLE void snapshotForHistory(const QString &relPath);
+    void snapshotForFileUrl(const QUrl &url);
+    // Stored versions of a page, newest first: {id, updatedAtMs, sha256, sizeBytes}.
+    Q_INVOKABLE QVariantList pageHistory(const QString &relPath);
+    // Restore one stored version over the page (snapshotting current bytes
+    // first, so a restore is itself undoable). False when the version or
+    // page path is invalid, or the write fails.
+    Q_INVOKABLE bool restoreVersion(const QString &relPath, const QString &versionId);
+    // Resolve a wikilink target to a vault-relative page path using the same
+    // rules as the backlink index; sourceRelPath may be empty. "" when no
+    // page matches. A "#heading" suffix on the target is ignored.
+    Q_INVOKABLE QString resolveWikilink(const QString &target, const QString &sourceRelPath);
+
     Q_INVOKABLE void refreshSyncStatus();
     Q_INVOKABLE void generatePairQr();
     Q_INVOKABLE void setShareAiOnPair(bool share);
@@ -123,7 +140,7 @@ private:
     QString m_qrDataUri;
     QString m_pairShortCode;
     QString m_pairPayload;
-    bool m_shareAiOnPair = true;
+    bool m_shareAiOnPair = false;
     QVariantList m_pairedDevices;
     QString m_syncError;
 };

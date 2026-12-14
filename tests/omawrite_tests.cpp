@@ -1743,7 +1743,11 @@ private slots:
             const auto formats = highlightedFormats(text, caret);
             for (int i : {2, 3, 5, 6}) {
                 QVERIFY(formats.at(i).fontPointSize() != 1.0);
-                QCOMPARE(formats.at(i).foreground().color(), QColor(QStringLiteral("#4f525a")));
+                const QColor markerColor = formats.at(i).foreground().color();
+                QCOMPARE(markerColor.red(), 0x4f);
+                QCOMPARE(markerColor.green(), 0x52);
+                QCOMPARE(markerColor.blue(), 0x5a);
+                QVERIFY(markerColor.alphaF() < 1.0);
             }
             QCOMPARE(formats.at(4).fontWeight(), int(QFont::Bold));
         }
@@ -5110,6 +5114,28 @@ private slots:
             }
         }
         QVERIFY(sawIdeasTag);
+
+        // History snapshots capture pre-edit bytes and restore brings them back.
+        vault.snapshotForHistory(QStringLiteral("Inbox/Alpha.md"));
+        const QVariantList hist = vault.pageHistory(QStringLiteral("Inbox/Alpha.md"));
+        QCOMPARE(hist.size(), 1);
+        const QString versionId = hist.first().toMap().value(QStringLiteral("id")).toString();
+        QVERIFY(!versionId.isEmpty());
+        writePage(QStringLiteral("Inbox/Alpha.md"),
+                  QStringLiteral("# Alpha\n\nrewritten without the old body\n"));
+        QVERIFY(vault.restoreVersion(QStringLiteral("Inbox/Alpha.md"), versionId));
+        QFile restoredFile(root.filePath(QStringLiteral("Inbox/Alpha.md")));
+        QVERIFY(restoredFile.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(restoredFile.readAll()).contains(QStringLiteral("unicornword")));
+        QVERIFY(vault.pageHistory(QStringLiteral("Inbox/Alpha.md")).size() >= 2);
+
+        // Wikilink resolution: path form, bare name, heading form, missing.
+        QCOMPARE(vault.resolveWikilink(QStringLiteral("Ideas/Beta"), QStringLiteral("Inbox/Alpha.md")),
+                 QStringLiteral("Ideas/Beta.md"));
+        QCOMPARE(vault.resolveWikilink(QStringLiteral("Beta#Heading"), QStringLiteral("Inbox/Alpha.md")),
+                 QStringLiteral("Ideas/Beta.md"));
+        QCOMPARE(vault.resolveWikilink(QStringLiteral("Nope"), QStringLiteral("Inbox/Alpha.md")),
+                 QString());
     }
 
     void backendTabsHistoryAndModifiedGuard() {
@@ -5300,7 +5326,9 @@ private slots:
         QVERIFY(!seenBodies.at(1).contains(QStringLiteral("reasoning_effort")));
         QVERIFY(!seenBodies.at(0).contains(QStringLiteral("temperature")));
         QVERIFY(!seenBodies.at(0).contains(QStringLiteral("max_tokens")));
-        QVERIFY(ai->autoLatencyLimited());
+        // The fast retry leg (effort dropped) clears the latch its slow first
+        // attempt just set.
+        QVERIFY(!ai->autoLatencyLimited());
 
         // Dismissing negative-caches this exact spot: no auto re-fire.
         ai->dismiss();

@@ -6,7 +6,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -71,13 +70,18 @@ class OmawriteAccessibilityService : AccessibilityService() {
     private var activeFieldText: String = ""
     private var focusedNode: AccessibilityNodeInfo? = null
 
-    /** fieldId (pkg|viewId|class|left,top) of the field last observed here. */
+    /**
+     * fieldId v2 (package|windowId|viewIdResourceName|className|screenTitle)
+     * of the field last observed here. Updated only AFTER recorder calls, so
+     * a switch-flush deletion from the old field is never bound to the new one.
+     */
     private var currentFieldId: String = ""
 
     /**
-     * Packages that must never be recorded or shown a pill, matched as
-     * substrings of the lowercase package name — banking, OTP, password
-     * managers/vaults. Checked before any recorder/pill work, like passwords.
+     * Packages that must never be recorded or shown a pill: exact matches in
+     * [PrefsStore.vaultExcludedPackages], or substrings of the lowercase
+     * package name — banking, OTP, password managers/vaults. Checked before
+     * any recorder/pill work, like passwords.
      */
     private val excludedPackageFragments =
         listOf("bank", "otp", "pass", "password", "vault", "keepass", "bitwarden")
@@ -153,15 +157,21 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     db.insertClearedSnapshot(sessionKey, appPackage, appLabel, screenTitle, clearedText, timestampMs)
                 }
             },
-            onRecoverableDelete = { deleted ->
+            onRecoverableDelete = { deleted, deletedFieldId ->
                 mainHandler.post {
-                    lastDeletedSnippet = deleted
-                    // Bind the snippet to the field it was deleted from (the
-                    // last field this service observed) so Restore can refuse
-                    // to paste it into a different app/field.
-                    lastDeletedFieldId = currentFieldId
-                    refreshPillUi()
-                    showOverlayTemporarily()
+                    // Bind the snippet to the fieldId the recorder captured
+                    // at emit time (a switch-flush passes the OLD field's id,
+                    // before the recorder switches). Empty ids never arm a
+                    // restore, and if the service has already moved on to a
+                    // different field by the time this runs, the deletion
+                    // belongs to the previous field — drop it rather than
+                    // offering a dead/misbound Restore chip here.
+                    if (deletedFieldId.isNotEmpty() && deletedFieldId == currentFieldId) {
+                        lastDeletedSnippet = deleted
+                        lastDeletedFieldId = deletedFieldId
+                        refreshPillUi()
+                        showOverlayTemporarily()
+                    }
                 }
             }
         )
@@ -209,35 +219,61 @@ class OmawriteAccessibilityService : AccessibilityService() {
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 val title = event.text?.firstOrNull()?.toString()?.trim().orEmpty()
-                if (title.isNotBlank()) currentScreenTitle = title.take(64)
-                if (pkg != currentAppPkg) {
+                val newTitle = title.take(64)
+                val titleChanged = newTitle.isNotBlank() && newTitle != currentScreenTitle
+                if (titleChanged) currentScreenTitle = newTitle
+                val pkgChanged = pkg != currentAppPkg
+                if (pkgChanged) {
                     currentAppPkg = pkg
-                    currentFieldId = ""
-                    currentAiSuggestion = ""
-                    // A restore snippet from the previous app must not
-                    // survive into this one.
-                    lastDeletedSnippet = ""
-                    lastDeletedFieldId = ""
-                    aiJob?.cancel()
                     drawerExpanded = false
                     setOverlayVisible(false)
+                }
+                if (pkgChanged || titleChanged) {
+                    // Field ids embed package + screen title, so a package or
+                    // screen-title change is a different field context: a
+                    // restore snippet or AI-undo binding from the previous
+                    // app/screen must not survive into this one.
+                    currentFieldId = ""
+                    clearDeletedBinding()
+                    clearUndoBinding()
+                    currentAiSuggestion = ""
+                    aiJob?.cancel()
+                    if (!pkgChanged) refreshPillUi()
                 }
             }
 
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
                 val src = event.source ?: return
-                if (src.isEditable && !src.isPassword) {
+                if (src.isEditable && (src.isPassword || event.isPassword)) {
+                    // Editable password field focused: notify the recorder
+                    // (flushes + resets, records nothing), clear bindings,
+                    // and hide the pill.
+                    val now = System.currentTimeMillis()
+                    val passwordFieldId = computeFieldId(pkg, src)
+                    val label = resolveAppLabel(pkg)
+                    recorder.onContextChanged(
+                        newAppPackage = pkg,
+                        newAppLabel = label,
+                        newScreenTitle = currentScreenTitle.ifBlank { label },
+                        nowMs = now,
+                        isPassword = true,
+                        fieldId = passwordFieldId,
+                    )
+                    // Service field id updates only AFTER the recorder call.
+                    currentFieldId = passwordFieldId
+                    currentAppPkg = pkg
+                    focusedNode = src
+                    activeFieldText = ""
+                    currentAiSuggestion = ""
+                    loadingAi = false
+                    aiJob?.cancel()
+                    clearDeletedBinding()
+                    clearUndoBinding()
+                    setOverlayVisible(false)
+                } else if (src.isEditable) {
                     val now = System.currentTimeMillis()
                     val newFieldId = computeFieldId(pkg, src)
-                    if (newFieldId.isNotEmpty() && currentFieldId.isNotEmpty() &&
-                        newFieldId != currentFieldId
-                    ) {
-                        // Focus moved to a different field: any pending
-                        // restore snippet belongs to the old field — drop it.
-                        lastDeletedSnippet = ""
-                        lastDeletedFieldId = ""
-                    }
-                    if (newFieldId.isNotEmpty()) currentFieldId = newFieldId
+                    val previousFieldId = currentFieldId
                     // Recorder flushes + resets field state only when the
                     // field actually changed (same-field refocus keeps its
                     // baseline; its pending burst flushes on schedule).
@@ -249,6 +285,15 @@ class OmawriteAccessibilityService : AccessibilityService() {
                         nowMs = now,
                         fieldId = newFieldId,
                     )
+                    // Update the service field id only AFTER the recorder
+                    // call, so a switch-flush deletion from the old field is
+                    // bound to the old field, never pre-bound to this one.
+                    currentFieldId = newFieldId
+                    if (previousFieldId.isNotEmpty() && newFieldId != previousFieldId) {
+                        // Focus moved to a different field: any pending
+                        // restore snippet belongs to the old field — drop it.
+                        clearDeletedBinding()
+                    }
                     focusedNode = src
                     currentAppPkg = pkg
                     activeFieldText = readNodeText(src)
@@ -256,7 +301,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                         refreshPillUi()
                         setOverlayVisible(true)
                     }
-                } else if (!src.isEditable) {
+                } else {
                     // User tapped outside editable fields
                     mainHandler.postDelayed(hideOverlayRunnable, 1200L)
                 }
@@ -275,7 +320,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     if (text != activeFieldText) {
                         activeFieldText = text
                         val fieldId = computeFieldId(pkg, node)
-                        if (fieldId.isNotEmpty()) currentFieldId = fieldId
+                        val previousFieldId = currentFieldId
                         val label = resolveAppLabel(pkg)
                         recorder.onFieldTextObserved(
                             newAppPackage = pkg,
@@ -286,6 +331,11 @@ class OmawriteAccessibilityService : AccessibilityService() {
                             isPassword = node.isPassword,
                             fieldId = fieldId,
                         )
+                        // Service field id updates only AFTER the recorder call.
+                        currentFieldId = fieldId
+                        if (previousFieldId.isNotEmpty() && fieldId != previousFieldId) {
+                            clearDeletedBinding()
+                        }
                         scheduleRecorderFlush()
                     }
                 }
@@ -300,6 +350,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     // and records nothing) instead of silently returning, so
                     // a previous field's baseline can't bleed into this one.
                     // The password text itself is never passed along.
+                    val passwordFieldId = computeFieldId(pkg, src)
                     val label = resolveAppLabel(pkg)
                     recorder.onFieldTextObserved(
                         newAppPackage = pkg,
@@ -308,8 +359,12 @@ class OmawriteAccessibilityService : AccessibilityService() {
                         currentText = "",
                         nowMs = System.currentTimeMillis(),
                         isPassword = isPwd,
-                        fieldId = computeFieldId(pkg, src),
+                        fieldId = passwordFieldId,
                     )
+                    // Service field id updates only AFTER the recorder call.
+                    currentFieldId = passwordFieldId
+                    clearDeletedBinding()
+                    clearUndoBinding()
                     setOverlayVisible(false)
                     return
                 }
@@ -320,7 +375,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 activeFieldText = text
                 currentAppPkg = pkg
                 val fieldId = computeFieldId(pkg, src)
-                if (fieldId.isNotEmpty()) currentFieldId = fieldId
+                val previousFieldId = currentFieldId
 
                 val label = resolveAppLabel(pkg)
                 val screen = currentScreenTitle.ifBlank { label }
@@ -333,6 +388,15 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     isPassword = isPwd,
                     fieldId = fieldId,
                 )
+                // Service field id updates only AFTER the recorder call, so a
+                // switch-flush deletion is bound to the old field (captured
+                // by the recorder at emit time), not pre-bound to this one.
+                // An empty id (null-node fallback) clears it: empty never
+                // matches a bound snippet.
+                currentFieldId = fieldId
+                if (previousFieldId.isNotEmpty() && fieldId != previousFieldId) {
+                    clearDeletedBinding()
+                }
                 scheduleRecorderFlush()
 
                 // Clear undo record if user moved on and edited text differently
@@ -423,8 +487,21 @@ class OmawriteAccessibilityService : AccessibilityService() {
         mainHandler.postDelayed(hideOverlayRunnable, 12_000L)
     }
 
+    private fun clearDeletedBinding() {
+        lastDeletedSnippet = ""
+        lastDeletedFieldId = ""
+    }
+
+    private fun clearUndoBinding() {
+        lastAcceptedBeforeText = null
+        lastAcceptedAfterText = null
+        lastAcceptedFieldId = ""
+        lastAcceptedAtMs = 0L
+    }
+
     private fun canUndoAiAccept(): Boolean {
         return lastAcceptedBeforeText != null &&
+            lastAcceptedFieldId.isNotEmpty() &&
             lastAcceptedFieldId == currentFieldId &&
             (System.currentTimeMillis() - lastAcceptedAtMs) <= 8_000L
     }
@@ -692,11 +769,9 @@ class OmawriteAccessibilityService : AccessibilityService() {
 
     private fun undoLastAiAccept() {
         val prev = lastAcceptedBeforeText ?: return
-        val fieldMatches = currentFieldId == lastAcceptedFieldId
-        lastAcceptedBeforeText = null
-        lastAcceptedAfterText = null
-        lastAcceptedFieldId = ""
-        lastAcceptedAtMs = 0L
+        // Empty bound ids never match ("" == "" must not pass anywhere).
+        val fieldMatches = lastAcceptedFieldId.isNotEmpty() && currentFieldId == lastAcceptedFieldId
+        clearUndoBinding()
         currentAiSuggestion = ""
         aiJob?.cancel()
         // Undo is bound to the field the suggestion was accepted into:
@@ -714,7 +789,8 @@ class OmawriteAccessibilityService : AccessibilityService() {
         val snippet = lastDeletedSnippet
         if (snippet.isBlank()) return
         lastDeletedSnippet = ""
-        val fieldMatches = currentFieldId == lastDeletedFieldId
+        // Empty bound ids never match ("" == "" must not pass anywhere).
+        val fieldMatches = lastDeletedFieldId.isNotEmpty() && currentFieldId == lastDeletedFieldId
         lastDeletedFieldId = ""
         if (!fieldMatches) {
             // Snippet came from a different field/app than the one now
@@ -903,26 +979,31 @@ class OmawriteAccessibilityService : AccessibilityService() {
     }
 
     private fun isExcludedPackage(pkg: String): Boolean {
+        // Exact-match layer from prefs (lead UI wiring: see PrefsStore
+        // vaultExcludedPackages), on top of the default substring tokens.
+        if (::prefs.isInitialized && pkg.lowercase() in prefs.vaultExcludedPackages) return true
         val lower = pkg.lowercase()
         return excludedPackageFragments.any { lower.contains(it) }
     }
 
     /**
-     * Stable identity for an editable node:
-     * `package|viewIdResourceName|className|left,top` (bounds in screen).
-     * Same app/screen but different fields (e.g. two message boxes) produce
-     * different ids; a null node (event-text fallback) yields "" — the
-     * recorder treats empty as "no field change" rather than resetting.
+     * Stable field identity v2:
+     * `package|windowId|viewIdResourceName|className|screenTitle`.
+     * Deliberately no screen bounds: keyboard resize/scroll moves a box
+     * without changing the field, so bounds split one field into many.
+     * Screen title separates the same compose box in different
+     * chats/screens of the same app and window. A null node (event-text
+     * fallback) yields "" — an unknown field the recorder treats
+     * fail-closed (no diffing against the previous field's text).
      */
     private fun computeFieldId(pkg: String, node: AccessibilityNodeInfo?): String {
         if (node == null) return ""
-        val bounds = Rect()
-        runCatching { node.getBoundsInScreen(bounds) }
         return listOf(
             pkg,
+            node.windowId.toString(),
             node.viewIdResourceName.orEmpty(),
             node.className?.toString().orEmpty(),
-            "${bounds.left},${bounds.top}",
+            currentScreenTitle,
         ).joinToString("|")
     }
 

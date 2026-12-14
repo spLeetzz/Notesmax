@@ -27,13 +27,25 @@ Rectangle {
     property var backlinksList: []
     property var outgoingList: []
     property var outlineList: []
+    property var searchResultsList: []
+    property var historyList: []
 
     signal openPageRequested(url pageUrl)
     signal syncRequested()
     signal headingJumpRequested(int position)
+    signal restoreVersionRequested(string versionId)
 
     onActiveFileUrlChanged: refreshContextSections()
-    onActiveDocumentTextChanged: refreshOutline()
+    onActiveDocumentTextChanged: {
+        refreshOutline();
+        contextRefreshTimer.restart();
+    }
+
+    Timer {
+        id: contextRefreshTimer
+        interval: 800
+        onTriggered: root.refreshContextSections()
+    }
 
     function scaled(px) {
         return Math.max(1, Math.round(px * textScale));
@@ -80,6 +92,16 @@ Rectangle {
         return "";
     }
 
+    function relPathForUrl(url) {
+        if (!url || !root.vault)
+            return "";
+        var p = decodeURIComponent(url.toString().replace(/^file:\/\//, ""));
+        var rootPath = root.vault.vaultDir || "";
+        if (rootPath.length > 0 && p.indexOf(rootPath + "/") === 0)
+            return p.slice(rootPath.length + 1);
+        return "";
+    }
+
     function pageMatches(page) {
         var q = filterInput.text.trim();
         if (q.length === 0)
@@ -93,6 +115,7 @@ Rectangle {
         var q = filterInput.text.trim();
         if (q.length === 0 || !root.vault) {
             root.searchResultPaths = null;
+            root.searchResultsList = [];
             return;
         }
         var set = {};
@@ -100,6 +123,7 @@ Rectangle {
         for (var i = 0; i < res.length; ++i)
             set[res[i].path] = true;
         root.searchResultPaths = set;
+        root.searchResultsList = res;
     }
 
     function refreshContextSections() {
@@ -119,6 +143,8 @@ Rectangle {
             root.backlinksList = [];
             root.outgoingList = [];
         }
+        var rel = root.relPathForUrl(root.activeFileUrl);
+        root.historyList = rel ? root.vault.pageHistory(rel) : [];
     }
 
     function refreshOutline() {
@@ -290,6 +316,7 @@ Rectangle {
 
         // Collections + pages list
         Flickable {
+            visible: filterInput.text.trim().length === 0
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: root.scaled(120)
@@ -481,6 +508,97 @@ Rectangle {
             }
         }
 
+        // Ranked full-text results while the filter is non-empty
+        Flickable {
+            id: searchFlick
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: filterInput.text.trim().length > 0
+            contentWidth: width
+            contentHeight: searchColumn.implicitHeight + 12
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            ColumnLayout {
+                id: searchColumn
+                width: parent.width
+                spacing: 2
+
+                Label {
+                    visible: root.searchResultsList.length === 0
+                    Layout.leftMargin: 12
+                    Layout.topMargin: 8
+                    text: qsTr("No results")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(11)
+                }
+
+                Repeater {
+                    model: root.searchResultsList
+
+                    Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: searchRow.implicitHeight + 10
+                        color: searchMouse.containsMouse
+                            ? (root.darkMode ? "#1e1e1e" : "#ececec") : "transparent"
+
+                        ColumnLayout {
+                            id: searchRow
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            anchors.topMargin: 5
+                            anchors.bottomMargin: 5
+                            spacing: 2
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: parent.parent.modelData.title
+                                    elide: Text.ElideRight
+                                    color: root.strongTextColor
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: root.scaled(11)
+                                    font.bold: true
+                                }
+
+                                Label {
+                                    text: parent.parent.modelData.matchedIn
+                                    color: root.accentColor
+                                    font.family: "IBM Plex Mono"
+                                    font.pixelSize: root.scaled(9)
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: (parent.parent.modelData.snippet || "").length > 0
+                                text: (parent.parent.modelData.snippet || "").replace(/\n/g, " ")
+                                color: root.mutedColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: root.scaled(10)
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        MouseArea {
+                            id: searchMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.openPageRequested(parent.modelData.fileUrl)
+                        }
+                    }
+                }
+            }
+        }
+
         // Context sections: recent, tags, backlinks, outgoing links, outline
         Component {
             id: contextPageRow
@@ -529,7 +647,7 @@ Rectangle {
             implicitHeight: visible ? root.scaled(250) : 0
             visible: root.recentList.length > 0 || root.tagsList.length > 0
                      || root.backlinksList.length > 0 || root.outgoingList.length > 0
-                     || root.outlineList.length > 0
+                     || root.historyList.length > 0 || root.outlineList.length > 0
             contentWidth: width
             contentHeight: contextColumn.implicitHeight + 12
             clip: true
@@ -636,6 +754,74 @@ Rectangle {
                 Repeater {
                     model: root.outgoingList
                     delegate: contextPageRow
+                }
+
+                Label {
+                    visible: root.historyList.length > 0
+                    Layout.leftMargin: 12
+                    Layout.topMargin: 10
+                    Layout.bottomMargin: 2
+                    text: qsTr("HISTORY")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaled(10)
+                    font.bold: true
+                }
+                Repeater {
+                    model: root.historyList
+
+                    Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: root.scaled(24)
+                        color: historyMouse.containsMouse
+                            ? (root.darkMode ? "#1e1e1e" : "#ececec") : "transparent"
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 24
+                            anchors.rightMargin: 10
+                            spacing: 8
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: Qt.formatDateTime(new Date(parent.modelData.updatedAtMs), "yyyy-MM-dd HH:mm")
+                                color: root.textColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: root.scaled(11)
+                                elide: Text.ElideRight
+                            }
+
+                            Label {
+                                text: Math.round(parent.modelData.sizeBytes / 1024) + " KB"
+                                color: root.mutedColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: root.scaled(10)
+                            }
+
+                            Label {
+                                text: qsTr("Restore")
+                                color: root.accentColor
+                                font.family: "IBM Plex Mono"
+                                font.pixelSize: root.scaled(10)
+                                font.bold: true
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.restoreVersionRequested(parent.modelData.id)
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: historyMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.restoreVersionRequested(modelData.id)
+                        }
+                    }
                 }
 
                 Label {

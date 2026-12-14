@@ -56,12 +56,12 @@ describe("notesmax sync daemon", () => {
     const paired = (await pairRes.json()) as {
       deviceId: string;
       deviceToken: string;
-      aiConfig: { baseUrl: string; model: string; apiKey: string };
+      aiConfig: { baseUrl: string; model: string; apiKey: string } | null;
     };
     expect(paired.deviceToken.length).toBeGreaterThan(30);
-    expect(paired.aiConfig.baseUrl).toBe("https://api.subq.ai/v1");
-    expect(paired.aiConfig.model).toBe("subq-savant-1.4");
-    expect(paired.aiConfig.apiKey).toBe("sk-test-secret");
+    // AI key sharing is opt-in on the desktop and off by default: a fresh
+    // pairing must not receive the API key.
+    expect(paired.aiConfig).toBeNull();
 
     // 4. Reusing same QR token fails (single-use)
     const replay = await fetch(`${baseUrl}/api/pair`, {
@@ -134,6 +134,30 @@ describe("notesmax sync daemon", () => {
       body: JSON.stringify({ shortCode: qr2.shortCode.toLowerCase(), deviceName: "LAN Phone" }),
     });
     expect(lanPair.status).toBe(200);
+
+    // 6d. Opting in on desktop shares the AI key on the next pairing only.
+    const shareRes = await fetch(`${baseUrl}/local/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareAiOnPair: true }),
+    });
+    expect(shareRes.status).toBe(200);
+    const qr3Res = await fetch(`${baseUrl}/local/pair-qr`, { method: "POST" });
+    const qr3 = (await qr3Res.json()) as { payload: string };
+    const qr3Parsed = JSON.parse(qr3.payload) as { pairToken: string };
+    const pair3 = await fetch(`${baseUrl}/api/pair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairToken: qr3Parsed.pairToken, deviceName: "Shared Phone" }),
+    });
+    expect(pair3.status).toBe(200);
+    const paired3 = (await pair3.json()) as { aiConfig: { apiKey: string } | null };
+    expect(paired3.aiConfig?.apiKey).toBe("sk-test-secret");
+    await fetch(`${baseUrl}/local/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareAiOnPair: false }),
+    });
 
     // 7. Path traversal is rejected
     const badPath = await fetch(`${baseUrl}/api/page?path=../../etc/passwd`, {

@@ -151,5 +151,12 @@
   "OUTGOING LINKS": "OUTGOING LINKS",
   "OUTLINE": "OUTLINE",
   "REASONING EFFORT": "REASONING EFFORT",
-  "AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works.": "AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works."
+  "AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works.": "AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works.",
+  "Page not found: %1": "Page not found: %1",
+  "Save or discard your changes before restoring a version.": "Save or discard your changes before restoring a version.",
+  "AI paused — slow model": "AI paused — slow model",
+  "Effective effort: %1": "Effective effort: %1",
+  "No results": "No results",
+  "HISTORY": "HISTORY",
+  "Restore": "Restore"
 }

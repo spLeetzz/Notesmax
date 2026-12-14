@@ -40,6 +40,8 @@ ApplicationWindow {
         if (i < 0 || i >= tabs.length)
             return "";
         var p = tabs[i].path || tabs[i].title || "";
+        if (p.startsWith("/"))
+            return p.split("/").pop();
         return p.split("/").join(" \u203a ");
     }
     // Never wider than the Flickable's viewport, whatever the floor asks for:
@@ -624,9 +626,9 @@ ApplicationWindow {
                 anchors.fill: parent
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.38) }
-                    GradientStop { position: 0.55; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.62) }
-                    GradientStop { position: 1.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.82) }
+                    GradientStop { position: 0.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.5) }
+                    GradientStop { position: 0.55; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.75) }
+                    GradientStop { position: 1.0; color: Qt.rgba(win.pageColor.r, win.pageColor.g, win.pageColor.b, 0.9) }
                 }
             }
         }
@@ -661,6 +663,15 @@ ApplicationWindow {
             onHeadingJumpRequested: function(position) {
                 editor.cursorPosition = position;
                 editor.forceActiveFocus();
+            }
+            onRestoreVersionRequested: function(versionId) {
+                if (backend.modified) {
+                    backend.setStatus(qsTr("Save or discard your changes before restoring a version."));
+                    return;
+                }
+                var rel = vaultSidebar.relPathForUrl(backend.fileUrl.toString());
+                if (rel && backend.vault.restoreVersion(rel, versionId))
+                    backend.reloadFromDisk();
             }
             onSyncRequested: syncDialog.open()
         }
@@ -1809,28 +1820,18 @@ ApplicationWindow {
                 }
 
                 function openWikilinkTarget(target) {
-                    var clean = target.replace(/\.md$/i, "").trim();
+                    var clean = target.trim();
                     if (clean.length === 0)
                         return;
-                    var url = vaultSidebar.pageUrlForTitle(clean);
-                    if (!url || url.toString().length === 0) {
-                        var col = "Inbox";
-                        var parts = decodeURIComponent(backend.fileUrl.toString()).split("/");
-                        if (parts.length > 1) {
-                            var parentName = parts[parts.length - 2];
-                            var cols = backend.vault ? backend.vault.collections : [];
-                            for (var i = 0; i < cols.length; ++i) {
-                                if (cols[i].name === parentName) {
-                                    col = parentName;
-                                    break;
-                                }
-                            }
-                        }
-                        url = backend.vault.createPage(col, clean);
-                        if (!url || url.toString().length === 0)
-                            return;
+                    var rel = "";
+                    if (backend.activeTabIndex >= 0 && backend.activeTabIndex < backend.openTabs.length)
+                        rel = backend.openTabs[backend.activeTabIndex].path || "";
+                    var resolved = backend.vault ? backend.vault.resolveWikilink(clean, rel) : "";
+                    if (!resolved) {
+                        backend.setStatus(qsTr("Page not found: %1").arg(clean));
+                        return;
                     }
-                    win.requestOpen(url);
+                    win.requestOpen("file://" + encodeURI(backend.vault.vaultDir + "/" + resolved));
                 }
 
                 function handleMarkdownClick(x, y) {
@@ -2069,6 +2070,14 @@ ApplicationWindow {
                         }
                     }
                 }
+            }
+
+            Label {
+                visible: backend.ai.autoLatencyLimited
+                text: qsTr("AI paused — slow model")
+                color: backend.themeAccent
+                font.family: "IBM Plex Mono"
+                font.pixelSize: win.scaledSize(10)
             }
 
             FooterIconButton {

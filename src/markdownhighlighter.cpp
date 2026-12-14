@@ -195,7 +195,11 @@ void MarkdownHighlighter::rebuildFormats() {
     const QColor quote = blendedTowardBackground(text, background, 0.35);
 
     m_markerFormat = QTextCharFormat();
-    m_markerFormat.setForeground(marker);
+    {
+        QColor fadedMarker = marker;
+        fadedMarker.setAlphaF(0.45);
+        m_markerFormat.setForeground(fadedMarker);
+    }
 
     // A sub-pixel font size combined with a stretch factor used to make these
     // markers occupy (close to) zero space, but that combination deadlocks Qt's

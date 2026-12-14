@@ -1368,6 +1368,8 @@ void Backend::saveTo(const QUrl &url) {
     }
 
     const QString targetName = QFileInfo(url.toLocalFile()).fileName();
+    if (m_vault)
+        m_vault->snapshotForFileUrl(url);
     QSaveFile file(url.toLocalFile());
     // Without a temporary file beside it, as in a folder only the file itself
     // may be written in, write the file in place rather than fail.

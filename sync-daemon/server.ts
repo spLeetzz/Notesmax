@@ -247,7 +247,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   let devices: PairedDevice[] = loadJson<PairedDevice[]>(devicesFile, []);
   let tombstones: Record<string, number> = loadJson<Record<string, number>>(tombstonesFile, {});
   let manifest: Record<string, string> = loadJson<Record<string, string>>(manifestFile, {});
-  let settings: SyncSettings = loadJson<SyncSettings>(settingsFile, { shareAiOnPair: true });
+  let settings: SyncSettings = loadJson<SyncSettings>(settingsFile, { shareAiOnPair: false });
   let pendingPair: PendingPair | null = null;
   const clipboard = new ClipboardBridge(
     options.enableSystemClipboard ?? true,

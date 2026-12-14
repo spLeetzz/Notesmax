@@ -93,6 +93,23 @@ class PrefsStore(context: Context) {
         get() = prefs.getBoolean("floating_pill_enabled", true)
         set(value) = prefs.edit().putBoolean("floating_pill_enabled", value).apply()
 
+    /**
+     * Exact package names excluded from the typed-text vault and pill, on
+     * top of the service's built-in substring defaults. Stored as a string
+     * set under "vault_excluded_packages"; values are normalised to trimmed
+     * lowercase on read/write. Lead UI wiring reads/writes this property.
+     */
+    var vaultExcludedPackages: Set<String>
+        get() = prefs.getStringSet("vault_excluded_packages", emptySet<String>())
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            ?: emptySet<String>()
+        set(value) {
+            val normalized = value.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+            prefs.edit().putStringSet("vault_excluded_packages", normalized).apply()
+        }
+
     var clipboardSyncEnabled: Boolean
         get() = prefs.getBoolean("clipboard_sync_enabled", true)
         set(value) = prefs.edit().putBoolean("clipboard_sync_enabled", value).apply()

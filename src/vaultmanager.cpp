@@ -7,9 +7,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QVariantMap>
@@ -755,6 +758,158 @@ QVariantList VaultManager::recentPages(int limit) {
     return result;
 }
 
+namespace {
+
+QString cleanVaultRelPath(const QString &relPath) {
+    const QString cleaned = QDir::cleanPath(relPath.trimmed());
+    if (cleaned.isEmpty() || cleaned.startsWith(QStringLiteral("../"))
+        || cleaned.startsWith(QLatin1Char('/')) || cleaned == QStringLiteral("."))
+        return {};
+    return cleaned;
+}
+
+QString historyDirName(const QString &relPath) {
+    return QString::fromLatin1(QCryptographicHash::hash(relPath.toUtf8(), QCryptographicHash::Sha1).toHex());
+}
+
+QRegularExpression versionFileRe()
+{
+    static const QRegularExpression re(QStringLiteral("^(\\d+)-([0-9a-f]{64})\\.md$"));
+    return re;
+}
+
+void prunePageHistory(const QDir &dir, int keep = 50) {
+    const QStringList names = dir.entryList({QStringLiteral("*.md")}, QDir::Files);
+    QList<QPair<qint64, QString>> versions;
+    for (const QString &name : names) {
+        const QRegularExpressionMatch match = versionFileRe().match(name);
+        if (!match.hasMatch())
+            continue;
+        versions.append({match.captured(1).toLongLong(), name});
+    }
+    std::sort(versions.begin(), versions.end(), [](const auto &a, const auto &b) {
+        if (a.first != b.first)
+            return a.first > b.first;
+        return a.second > b.second;
+    });
+    for (int i = keep; i < versions.size(); ++i)
+        QFile::remove(dir.filePath(versions.at(i).second));
+}
+
+} // namespace
+
+void VaultManager::snapshotForHistory(const QString &relPath) {
+    const QString rel = cleanVaultRelPath(relPath);
+    if (rel.isEmpty())
+        return;
+    const QString absPath = QDir(m_vaultDir).filePath(rel);
+    const QFileInfo info(absPath);
+    if (!info.isFile())
+        return;
+    QFile file(absPath);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QByteArray bytes = file.readAll();
+    file.close();
+
+    const QString sha = QString::fromLatin1(
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    const QDir histDir = QDir(m_vaultDir).filePath(
+        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+    QDir().mkpath(histDir.absolutePath());
+    const QString fileName = QStringLiteral("%1-%2.md")
+                                 .arg(info.lastModified().toMSecsSinceEpoch()).arg(sha);
+    const QString dest = histDir.filePath(fileName);
+    if (QFile::exists(dest))
+        return;
+    const QString tmp = dest + QStringLiteral(".tmp-")
+                        + QString::number(QCoreApplication::applicationPid());
+    QFile out(tmp);
+    if (!out.open(QIODevice::WriteOnly))
+        return;
+    out.write(bytes);
+    out.close();
+    QFile::rename(tmp, dest);
+    prunePageHistory(histDir);
+}
+
+void VaultManager::snapshotForFileUrl(const QUrl &url) {
+    if (!url.isLocalFile())
+        return;
+    const QString absPath = QDir::cleanPath(url.toLocalFile());
+    const QString vaultAbs = QDir(m_vaultDir).absolutePath();
+    if (!absPath.startsWith(vaultAbs + QLatin1Char('/'), Qt::CaseInsensitive))
+        return;
+    snapshotForHistory(absPath.mid(vaultAbs.size() + 1));
+}
+
+QVariantList VaultManager::pageHistory(const QString &relPath) {
+    QVariantList result;
+    const QString rel = cleanVaultRelPath(relPath);
+    if (rel.isEmpty())
+        return result;
+    const QDir histDir = QDir(m_vaultDir).filePath(
+        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+    QList<QVariantMap> entries;
+    for (const QString &name : histDir.entryList({QStringLiteral("*.md")}, QDir::Files)) {
+        const QRegularExpressionMatch match = versionFileRe().match(name);
+        if (!match.hasMatch())
+            continue;
+        const QFileInfo info(histDir.filePath(name));
+        entries.append({
+            {QStringLiteral("id"), name.left(name.size() - 3)},
+            {QStringLiteral("updatedAtMs"), match.captured(1).toLongLong()},
+            {QStringLiteral("sha256"), match.captured(2)},
+            {QStringLiteral("sizeBytes"), info.size()},
+        });
+    }
+    std::sort(entries.begin(), entries.end(), [](const QVariantMap &a, const QVariantMap &b) {
+        return a.value(QStringLiteral("updatedAtMs")).toLongLong()
+               > b.value(QStringLiteral("updatedAtMs")).toLongLong();
+    });
+    for (const QVariantMap &entry : entries)
+        result.append(entry);
+    return result;
+}
+
+bool VaultManager::restoreVersion(const QString &relPath, const QString &versionId) {
+    static const QRegularExpression idRe(QStringLiteral("^\\d+-[0-9a-f]{64}$"));
+    if (!idRe.match(versionId).hasMatch())
+        return false;
+    const QString rel = cleanVaultRelPath(relPath);
+    if (rel.isEmpty())
+        return false;
+    const QDir histDir = QDir(m_vaultDir).filePath(
+        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+    QFile versionFile(histDir.filePath(versionId + QStringLiteral(".md")));
+    if (!versionFile.open(QIODevice::ReadOnly))
+        return false;
+    const QByteArray bytes = versionFile.readAll();
+    versionFile.close();
+
+    snapshotForHistory(rel);
+
+    const QString absPath = QDir(m_vaultDir).filePath(rel);
+    QDir().mkpath(QFileInfo(absPath).absolutePath());
+    QSaveFile out(absPath);
+    if (!out.open(QIODevice::WriteOnly))
+        return false;
+    out.write(bytes);
+    if (!out.commit())
+        return false;
+    refresh();
+    return true;
+}
+
+QString VaultManager::resolveWikilink(const QString &target, const QString &sourceRelPath) {
+    QString clean = target.trimmed();
+    const int hash = clean.indexOf(QLatin1Char('#'));
+    if (hash > 0)
+        clean = clean.left(hash);
+    const PageEntry *source = sourceRelPath.isEmpty() ? nullptr : findEntryForPath(sourceRelPath);
+    return resolveLinkTarget(clean, source);
+}
+
 void VaultManager::refreshSyncStatus() {
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/status")));
     req.setTransferTimeout(localSyncTimeoutMs);
@@ -773,7 +928,7 @@ void VaultManager::refreshSyncStatus() {
 
         const QJsonObject obj = QJsonDocument::fromJson(body).object();
         m_syncOnline = obj.value(QStringLiteral("ok")).toBool();
-        m_shareAiOnPair = obj.value(QStringLiteral("shareAiOnPair")).toBool(true);
+        m_shareAiOnPair = obj.value(QStringLiteral("shareAiOnPair")).toBool(false);
         m_syncError.clear();
 
         m_syncUrls.clear();

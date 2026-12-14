@@ -13,18 +13,26 @@ package com.omacom.omawrite.recorder
  *   text as a CLEARED entry — never as a deletion, and never offered for
  *   restore into the focused field.
  *
- * Fields are identified by a caller-supplied `fieldId` (package + view id +
- * class + on-screen bounds, built by the accessibility service). A different
- * non-empty fieldId flushes the previous field and resets field state, on top
- * of the existing app/screen-title switches, so text from different fields in
- * the same app/screen no longer diffs against each other.
+ * Fields are identified by a caller-supplied `fieldId` (identity v2:
+ * package + windowId + viewIdResourceName + className + screenTitle, built
+ * by the accessibility service — deliberately no screen bounds, so a
+ * keyboard resize or scroll that moves the box does not split one field).
+ * A different non-empty fieldId flushes the previous field and resets field
+ * state, on top of the existing app/screen-title switches, so text from
+ * different fields in the same app/screen no longer diffs against each
+ * other. An empty fieldId is an unknown field and fails closed: the text
+ * is never diffed against the previous field's text, no deletion span is
+ * extracted across unknown fields, and any deletion flushed while the
+ * field is unknown carries fieldId "" so it can never arm a restore.
  *
- * IME composing / autocorrect churn is handled via a per-field peak length:
- * deletions buffered during a shrink are discarded silently if the text
- * grows back to (or beyond) the peak trimmed length seen since the last
- * flush/reset — that pattern is a substitution, not a user deletion. If the
- * text regrows to less than the peak, the buffered deletion is kept and
- * flushes on the usual tick-pause/flush().
+ * IME composing / autocorrect churn is handled via a per-field baseline:
+ * the field text captured when the deletion buffer went empty -> non-empty
+ * ([bufferBaselineText]). Buffered deletions are discarded silently only
+ * when the text regrows to/past that baseline as a prefix (substitution
+ * churn); a genuine replacement retyped to the same length does not have
+ * the baseline as a prefix, so its buffer is kept. An equal-length
+ * replacement in place extracts the removed span into the buffer like a
+ * deletion.
  *
  * Password fields are always skipped. State is tracked per field; switching
  * field/app/screen flushes the previous field.
@@ -69,7 +77,7 @@ class MeaningfulTextRecorder(
     private val sink: VaultSink,
     private val burstPauseMs: Long = 1200L,
     private val sessionGapMs: Long = 3 * 60 * 1000L,
-    private val onRecoverableDelete: ((String) -> Unit)? = null,
+    private val onRecoverableDelete: ((String, String) -> Unit)? = null,
 ) {
     private var appPackage: String = ""
     private var appLabel: String = ""
@@ -80,10 +88,23 @@ class MeaningfulTextRecorder(
         private set
 
     /**
-     * Max trimmed text length seen since the last flush/reset for the current
-     * field. Used to tell IME substitution churn apart from real deletions.
+     * Longest field text seen since the last flush/reset for the current
+     * field, kept as the string itself (see [bufferBaselineText] for the
+     * churn rule). [peakTextLength] is its trimmed length, retained for
+     * callers that only need the size.
      */
+    var peakText: String = ""
+        private set
+
     var peakTextLength: Int = 0
+        private set
+
+    /**
+     * Field text captured when [deletedBuffer] went empty -> non-empty.
+     * Buffered deletions are churn only if later text regrows to/past this
+     * baseline as a prefix.
+     */
+    var bufferBaselineText: String = ""
         private set
 
     private var snapshotCounter: Long = 0L
@@ -113,14 +134,26 @@ class MeaningfulTextRecorder(
             return
         }
         val contextSwitched = newAppPackage != appPackage || newScreenTitle != screenTitle
-        val fieldSwitched = fieldId.isNotEmpty() && fieldId != currentFieldId
-        if (contextSwitched || fieldSwitched) {
+        if (fieldId.isNotEmpty()) {
+            val fieldSwitched = fieldId != currentFieldId
+            if (contextSwitched || fieldSwitched) {
+                // Flush first: a switch-flush emits the old field's pending
+                // deletion with the OLD fieldId (see emitDeleted).
+                flush(nowMs)
+                appPackage = newAppPackage
+                appLabel = newAppLabel.ifBlank { newAppPackage.substringAfterLast('.') }
+                screenTitle = newScreenTitle
+                resetFieldState()
+                currentFieldId = fieldId
+            }
+        } else if (contextSwitched) {
+            // Unknown field in a new context: flush the old context under
+            // its own identity, then start clean with no field identity.
             flush(nowMs)
             appPackage = newAppPackage
             appLabel = newAppLabel.ifBlank { newAppPackage.substringAfterLast('.') }
             screenTitle = newScreenTitle
             resetFieldState()
-            currentFieldId = fieldId
         }
         lastActivityMs = nowMs
     }
@@ -141,15 +174,39 @@ class MeaningfulTextRecorder(
             return
         }
         val contextSwitched = newAppPackage != appPackage || newScreenTitle != screenTitle
-        val fieldSwitched = fieldId.isNotEmpty() && fieldId != currentFieldId
+        val unknownField = fieldId.isEmpty()
+        val fieldSwitched = !unknownField && fieldId != currentFieldId
+
+        if (unknownField) {
+            // Fail closed: unknown field — never diff against the previous
+            // field's text and never extract a deletion span across it.
+            // Flush whatever came before under its own context/identity,
+            // drop the baseline, and keep this text as its own burst to be
+            // emitted as a snapshot on the next flush/tick. lastEmittedText
+            // is preserved across the reset so a repeated identical unknown
+            // text does not duplicate the snapshot just flushed.
+            flush(nowMs)
+            val emitted = lastEmittedText
+            appPackage = newAppPackage
+            appLabel = newAppLabel.ifBlank { newAppPackage.substringAfterLast('.') }
+            screenTitle = newScreenTitle
+            resetFieldState()
+            lastEmittedText = emitted
+            currentFieldId = ""
+            pendingText = currentText.takeIf { it.trim().isNotEmpty() }
+            pendingSinceMs = nowMs
+            lastText = currentText
+            noteObservedText(currentText)
+            lastActivityMs = nowMs
+            return
+        }
+
         when {
-            contextSwitched -> onContextChanged(
-                newAppPackage, newAppLabel, newScreenTitle, nowMs, fieldId = fieldId
-            )
-            fieldSwitched -> {
-                // Different field in the same app/screen: store the previous
-                // field's pending text/deletions under its own context, then
-                // start clean so the two fields never diff against each other.
+            contextSwitched || fieldSwitched -> {
+                // Different field (or app/screen) in the same app: store the
+                // previous field's pending text/deletions under its own
+                // context and identity, then start clean so the two fields
+                // never diff against each other.
                 flush(nowMs)
                 appPackage = newAppPackage
                 appLabel = newAppLabel.ifBlank { newAppPackage.substringAfterLast('.') }
@@ -159,7 +216,7 @@ class MeaningfulTextRecorder(
             }
             lastActivityMs > 0L && nowMs - lastActivityMs > sessionGapMs -> flush(nowMs)
         }
-        if (fieldId.isNotEmpty()) currentFieldId = fieldId
+        currentFieldId = fieldId
 
         val prev = lastText
         if (currentText == prev) {
@@ -167,37 +224,47 @@ class MeaningfulTextRecorder(
             return
         }
 
-        if (prev.length > currentText.length) {
-            val lost = extractRemovedSpan(prev, currentText)
-            if (currentText.isBlank() && prev.trim().isNotEmpty()) {
-                // Entire field cleared (or message sent): keep the whole text
-                // as CLEARED, not DELETED — it is not restorable deletion text.
-                flushDeleted(nowMs)
-                emitCleared(prev.trim(), nowMs)
-                pendingText = null
-                peakTextLength = 0
-            } else {
-                if (lost.isNotEmpty()) {
-                    // Backspace deletes backward, so prepend to reconstruct order.
-                    deletedBuffer.insert(0, lost)
-                    deletedLastMs = nowMs
+        when {
+            prev.length > currentText.length -> {
+                val lost = extractRemovedSpan(prev, currentText)
+                if (currentText.isBlank() && prev.trim().isNotEmpty()) {
+                    // Entire field cleared (or message sent): keep the whole
+                    // text as CLEARED, not DELETED — it is not restorable
+                    // deletion text.
+                    flushDeleted(nowMs)
+                    emitCleared(prev.trim(), nowMs)
+                    pendingText = null
+                    bufferBaselineText = ""
+                    setPeakText("")
+                } else {
+                    if (lost.isNotEmpty()) {
+                        // Backspace deletes backward, so prepend to
+                        // reconstruct order (handled in addToDeletedBuffer).
+                        addToDeletedBuffer(lost, prev, nowMs)
+                    }
+                    pendingText = currentText.takeIf { it.trim().isNotEmpty() }
+                    pendingSinceMs = nowMs
                 }
+            }
+            prev.length == currentText.length -> {
+                // Equal-length replacement in place (prev != currentText is
+                // guaranteed by the equality return above): the removed
+                // span is a genuine deletion-like loss — buffer it.
+                val lost = extractRemovedSpan(prev, currentText)
+                if (lost.isNotEmpty()) addToDeletedBuffer(lost, prev, nowMs)
                 pendingText = currentText.takeIf { it.trim().isNotEmpty() }
                 pendingSinceMs = nowMs
             }
-        } else {
-            // Text grew or was replaced. Do NOT flush buffered deletions yet:
-            // IME composing/autocorrect often shrinks then regrows the field.
-            // Regrowth to/exceeding the peak length means substitution churn —
-            // discard the buffer silently. Regrowth short of the peak keeps
-            // the buffer; it flushes on tick-pause/flush() as before.
-            if (deletedBuffer.isNotEmpty() && peakTextLength > 0 &&
-                currentText.trim().length >= peakTextLength
-            ) {
-                deletedBuffer.setLength(0)
+            else -> {
+                // Text grew. Do NOT flush buffered deletions yet: IME
+                // composing/autocorrect often shrinks then regrows the
+                // field. Discard the buffer only if the text regrew to/past
+                // the baseline captured when the buffer started filling;
+                // otherwise keep it — it flushes on tick-pause/flush().
+                discardBufferIfRegrownToBaseline(currentText)
+                pendingText = currentText.takeIf { it.trim().isNotEmpty() }
+                pendingSinceMs = nowMs
             }
-            pendingText = currentText.takeIf { it.trim().isNotEmpty() }
-            pendingSinceMs = nowMs
         }
         lastText = currentText
         noteObservedText(currentText)
@@ -208,13 +275,18 @@ class MeaningfulTextRecorder(
     @Synchronized
     fun onKeyboardCommitted(fullFieldText: String, nowMs: Long) {
         if (appPackage.isEmpty()) return
-        // Same composing-churn rule as growth in onFieldTextObserved: a commit
-        // that regrows to/exceeding the peak discards buffered deletions as
-        // substitution churn; otherwise they flush on tick-pause/flush().
-        if (deletedBuffer.isNotEmpty() && peakTextLength > 0 &&
-            fullFieldText.trim().length >= peakTextLength
-        ) {
-            deletedBuffer.setLength(0)
+        val prev = lastText
+        if (prev.isNotEmpty() && prev.length == fullFieldText.length && prev != fullFieldText) {
+            // Equal-length replacement: buffer the removed span like a
+            // deletion instead of silently losing it.
+            val lost = extractRemovedSpan(prev, fullFieldText)
+            if (lost.isNotEmpty()) addToDeletedBuffer(lost, prev, nowMs)
+        } else {
+            // Same churn rule as growth in onFieldTextObserved: a commit
+            // that regrows to/past the buffer baseline as a prefix is
+            // substitution churn and discards the buffer; otherwise the
+            // buffered deletion flushes on tick-pause/flush().
+            discardBufferIfRegrownToBaseline(fullFieldText)
         }
         pendingText = fullFieldText.takeIf { it.trim().isNotEmpty() }
         pendingSinceMs = nowMs
@@ -227,8 +299,10 @@ class MeaningfulTextRecorder(
     @Synchronized
     fun onKeyboardDeleted(deletedChunk: String, remainingText: String, nowMs: Long) {
         if (appPackage.isEmpty() || deletedChunk.isEmpty()) return
-        deletedBuffer.insert(0, deletedChunk)
-        deletedLastMs = nowMs
+        // Baseline for the churn rule is the field text before this deletion:
+        // the last observed text if we have one, else a reconstruction.
+        val baselineCandidate = lastText.ifEmpty { remainingText + deletedChunk }
+        addToDeletedBuffer(deletedChunk, baselineCandidate, nowMs)
         pendingText = remainingText.takeIf { it.trim().isNotEmpty() }
         pendingSinceMs = nowMs
         lastText = remainingText
@@ -261,21 +335,26 @@ class MeaningfulTextRecorder(
             sink.onTextSnapshot(freshKey(nowMs), appPackage, appLabel, screenTitle, text, nowMs)
             lastEmittedText = text
         }
-        // New burst baseline: lengths from before this flush no longer count
+        // New burst baseline: text from before this flush no longer counts
         // toward the composing-churn peak.
-        peakTextLength = lastText.trim().length
+        setPeakText(lastText)
     }
 
     private fun flushDeleted(nowMs: Long) {
         val text = deletedBuffer.toString().trim()
         deletedBuffer.setLength(0)
+        bufferBaselineText = ""
         if (text.isNotEmpty()) emitDeleted(text, nowMs)
-        peakTextLength = lastText.trim().length
+        setPeakText(lastText)
     }
 
     private fun emitDeleted(text: String, nowMs: Long) {
         sink.onDeletedSnapshot(freshKey(nowMs), appPackage, appLabel, screenTitle, text, nowMs)
-        onRecoverableDelete?.invoke(text)
+        // Invoke with the fieldId at emit time: switch-flushes call this
+        // before the recorder switches fields, so the old field's id is
+        // passed. An unknown field passes "" — the service must never arm
+        // a restore for an empty binding.
+        onRecoverableDelete?.invoke(text, currentFieldId)
     }
 
     private fun emitCleared(text: String, nowMs: Long) {
@@ -284,9 +363,30 @@ class MeaningfulTextRecorder(
         // offered (or restorable) as if the user deleted it by backspace.
     }
 
+    private fun addToDeletedBuffer(lost: String, baselineCandidate: String, nowMs: Long) {
+        if (deletedBuffer.isEmpty()) bufferBaselineText = baselineCandidate
+        // Backspace deletes backward, so prepend to reconstruct order.
+        deletedBuffer.insert(0, lost)
+        deletedLastMs = nowMs
+    }
+
+    private fun discardBufferIfRegrownToBaseline(currentText: String) {
+        if (deletedBuffer.isEmpty()) return
+        val original = bufferBaselineText.ifEmpty { peakText }
+        if (original.isNotEmpty() && currentText.startsWith(original)) {
+            deletedBuffer.setLength(0)
+            bufferBaselineText = ""
+        }
+    }
+
     private fun noteObservedText(text: String) {
         val len = text.trim().length
-        if (len > peakTextLength) peakTextLength = len
+        if (len > peakTextLength) setPeakText(text)
+    }
+
+    private fun setPeakText(text: String) {
+        peakText = text
+        peakTextLength = text.trim().length
     }
 
     private fun freshKey(nowMs: Long): String {
@@ -297,9 +397,13 @@ class MeaningfulTextRecorder(
     private fun resetFieldState() {
         lastText = ""
         pendingText = null
+        pendingSinceMs = 0L
         lastEmittedText = null
         deletedBuffer.setLength(0)
+        bufferBaselineText = ""
+        deletedLastMs = 0L
         currentFieldId = ""
+        peakText = ""
         peakTextLength = 0
     }
 

@@ -122,8 +122,8 @@ class AiClient(private val prefs: PrefsStore) {
         }
 
         val connRef = AtomicReference<HttpURLConnection?>()
-        val cancelHandler = currentCoroutineContext()[Job]?.invokeOnCancellation {
-            connRef.get()?.disconnect()
+        val cancelHandler = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) connRef.get()?.disconnect()
         }
         return try {
             currentCoroutineContext().ensureActive()

@@ -82,7 +82,7 @@ QString normalizeReasoningMode(const QString &mode) {
     const QString clean = mode.trimmed().toLower();
     if (clean == QStringLiteral("none") || clean == QStringLiteral("minimal")
             || clean == QStringLiteral("low") || clean == QStringLiteral("medium")
-            || clean == QStringLiteral("high"))
+            || clean == QStringLiteral("high") || clean == QStringLiteral("xhigh"))
         return clean;
     return QStringLiteral("auto");
 }
@@ -229,7 +229,6 @@ void AiCompleter::setMouseFlickAccept(bool enabled) {
         return;
     m_mouseFlickAccept = enabled;
     saveSettings();
-    clearLatencyLatch();
     emit settingsChanged();
 }
 
@@ -260,7 +259,8 @@ QString AiCompleter::activeReasoningEffort() const {
     if (m_reasoningMode == QStringLiteral("none"))
         return {};
     if (m_reasoningMode == QStringLiteral("minimal") || m_reasoningMode == QStringLiteral("low")
-            || m_reasoningMode == QStringLiteral("medium") || m_reasoningMode == QStringLiteral("high"))
+            || m_reasoningMode == QStringLiteral("medium") || m_reasoningMode == QStringLiteral("high")
+            || m_reasoningMode == QStringLiteral("xhigh"))
         return m_reasoningMode;
     return m_modelReasoningEfforts.value(m_model.trimmed());
 }
@@ -270,10 +270,13 @@ void AiCompleter::configure(bool enabled, const QString &baseUrl,
     const QString normalizedUrl = normalizeBaseUrl(baseUrl);
     const QString cleanKey = apiKey.trimmed();
     const QString cleanModel = model.trimmed();
-    const bool endpointChanged = (m_baseUrl != (normalizedUrl.isEmpty() ? defaultBaseUrl : normalizedUrl));
+    const QString effectiveUrl = normalizedUrl.isEmpty() ? defaultBaseUrl : normalizedUrl;
+    const bool endpointChanged = (m_baseUrl != effectiveUrl);
+    const bool valuesChanged = endpointChanged || m_enabled != enabled
+                               || m_apiKey != cleanKey || m_model != cleanModel;
 
     m_enabled = enabled;
-    m_baseUrl = normalizedUrl.isEmpty() ? defaultBaseUrl : normalizedUrl;
+    m_baseUrl = effectiveUrl;
     m_apiKey = cleanKey;
     m_model = cleanModel;
     if (endpointChanged) {
@@ -282,8 +285,10 @@ void AiCompleter::configure(bool enabled, const QString &baseUrl,
 
     saveSettings();
     dismiss();
-    clearLatencyLatch();
-    clearNegativeCache();
+    if (valuesChanged) {
+        clearLatencyLatch();
+        clearNegativeCache();
+    }
     setLastError(QString());
     if (configured()) {
         if (!m_modelsRefreshTimer.isActive())
@@ -1035,10 +1040,10 @@ void AiCompleter::dismiss() {
     } else if (hasPending && m_pendingCursor >= 0) {
         cacheText = m_pendingText;
         cacheAnchor = m_pendingCursor;
-    } else if (m_lastCursorPosition >= 0) {
-        cacheText = m_lastDocumentText;
-        cacheAnchor = m_lastCursorPosition;
     }
+    // No ghost and nothing pending: dismissing must not poison the spot
+    // (e.g. Main.qml dismisses on selection, and undo dismisses after an
+    // accept already consumed the suggestion).
     m_debounceTimer.stop();
     abortCompletionRequest();
     clearSuggestion();
@@ -1132,6 +1137,7 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
     const QString effort = omitReasoningEffort ? QString() : activeReasoningEffort();
     if (!effort.isEmpty())
         payload.insert(QStringLiteral("reasoning_effort"), effort);
+    const bool hadEffort = payload.contains(QStringLiteral("reasoning_effort"));
 
     QNetworkRequest req(url);
     req.setTransferTimeout(completionTimeoutMs);
@@ -1146,7 +1152,8 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
     m_completionReply = reply;
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, generation, anchor, prefix, suffix, allowRetry, manual, startedMs]() {
+            [this, reply, generation, anchor, prefix, suffix, allowRetry, manual, startedMs,
+             hadEffort, isRetry]() {
         const bool isCurrent = (m_completionReply == reply && generation == m_requestGeneration);
         if (m_completionReply == reply)
             m_completionReply = nullptr;
@@ -1169,6 +1176,13 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
         const QString requestText = prefix + suffix;
 
         if (netErr != QNetworkReply::NoError) {
+            if (httpStatus == 400 && allowRetry && hadEffort && body.contains("reasoning_effort")) {
+                // Provider rejected the explicit effort: retry once without it
+                // instead of negative-caching the spot.
+                recordLatency(elapsedMs, manual, false, isRetry);
+                sendPendingCompletion(false, manual, true, true);
+                return;
+            }
             recordLatency(elapsedMs, manual, false);
             const QString fallback = httpStatus > 0
                 ? QStringLiteral("HTTP %1: %2").arg(httpStatus).arg(errStr)
@@ -1196,10 +1210,10 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
         setLastError(QString());
         const QString cleaned = sanitizeSuggestion(rawText, prefix, suffix);
         if (!cleaned.isEmpty()) {
-            recordLatency(elapsedMs, manual, true);
+            recordLatency(elapsedMs, manual, true, isRetry);
             clearMatchingNegativeCache(requestText, anchor);
             setSuggestion(cleaned, anchor);
-        } else if (allowRetry) {
+        } else if (allowRetry && hadEffort) {
             // Cleaned reply is empty. Retry once, differently: drop reasoning_effort.
             recordLatency(elapsedMs, manual, false);
             sendPendingCompletion(false, manual, true, true);
@@ -1210,14 +1224,14 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
     });
 }
 
-void AiCompleter::recordLatency(qint64 elapsedMs, bool manual, bool success) {
+void AiCompleter::recordLatency(qint64 elapsedMs, bool manual, bool success, bool isRetryLeg) {
     const qint64 elapsed = qMax<qint64>(0, elapsedMs);
     bool changed = (m_lastLatencyMs != elapsed);
     m_lastLatencyMs = elapsed;
     if (elapsed > latencyLimitMs && !m_autoLatencyLimited) {
         m_autoLatencyLimited = true;
         changed = true;
-    } else if (manual && success && elapsed < latencyLimitMs && m_autoLatencyLimited) {
+    } else if ((manual || isRetryLeg) && success && elapsed < latencyLimitMs && m_autoLatencyLimited) {
         m_autoLatencyLimited = false;
         changed = true;
     }
@@ -1226,9 +1240,10 @@ void AiCompleter::recordLatency(qint64 elapsedMs, bool manual, bool success) {
 }
 
 void AiCompleter::clearLatencyLatch() {
-    if (!m_autoLatencyLimited)
+    if (!m_autoLatencyLimited && m_lastLatencyMs == 0)
         return;
     m_autoLatencyLimited = false;
+    m_lastLatencyMs = 0;
     emit latencyChanged();
 }
 

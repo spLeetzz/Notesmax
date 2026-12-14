@@ -691,6 +691,15 @@ Dialog {
 
                 Label {
                     Layout.fillWidth: true
+                    visible: ai && ai.activeReasoningEffort.length > 0
+                    text: qsTr("Effective effort: %1").arg(ai ? ai.activeReasoningEffort : "")
+                    color: root.mutedColor
+                    font.family: "IBM Plex Mono"
+                    font.pixelSize: root.scaledSize(10)
+                }
+
+                Label {
+                    Layout.fillWidth: true
                     visible: ai && ai.autoLatencyLimited
                     text: qsTr("AI auto-suggestion paused after a slow request (%1 ms). Ctrl+Space still works.").arg(ai ? ai.lastLatencyMs : 0)
                     color: root.activeButtonColor

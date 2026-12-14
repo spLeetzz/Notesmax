@@ -122,7 +122,7 @@ private:
                                bool omitReasoningEffort = false, bool isRetry = false);
     bool canTriggerAt(const QString &text, int cursorPosition, bool hasSelection,
                       bool manual = false) const;
-    void recordLatency(qint64 elapsedMs, bool manual, bool success);
+    void recordLatency(qint64 elapsedMs, bool manual, bool success, bool isRetryLeg = false);
     void clearLatencyLatch();
     void rememberNegativeCache(const QString &text, int anchor);
     void clearNegativeCache();
