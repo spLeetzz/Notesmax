@@ -56,16 +56,23 @@ public:
     // Where query occurs in text, ignoring case and, for the query's plain
     // Latin and Greek letters, diacritics: "tara" finds "țară". An accented
     // letter in the query matches only itself, though ş and ș, ţ and ț count
-    // as one. Folding keeps one UTF-16 unit per unit, so offsets and lengths
-    // are the text's own.
+    // as one. Text and query are compared in NFC, so decomposed (NFD) text
+    // or query matches its composed form; returned spans are in the original
+    // text's UTF-16 units, and a span's length may be greater or less than
+    // query.length() when the forms differ. A needle that begins or ends
+    // inside a grapheme normalization composes across (e.g. a lone combining
+    // mark) does not match.
     static QList<int> findMatches(const QString &text, const QString &query);
+    static QList<Span> findMatchSpans(const QString &text, const QString &query);
 
     // The document's matches for query, minus any that touch a character
     // currently hidden as an off-caret marker: paint skips those, so
     // counting them would navigate to text that is not shown. Unlike the
     // static matcher this reads the painted formats, so a match on the
-    // caret block, whose markers are shown, still counts.
+    // caret block, whose markers are shown, still counts. Both are
+    // document-absolute: starts, and (for the spans form) lengths.
     QList<int> visibleSearchMatches(const QString &query) const;
+    QList<Span> visibleSearchSpans(const QString &query) const;
 
 protected:
     void highlightBlock(const QString &text) override;
@@ -74,11 +81,11 @@ private:
     struct SearchPattern {
         QString foldedQuery;
         QList<std::pair<qsizetype, QChar>> exact;
-        qsizetype length = 0;
+        qsizetype length = 0;  // length of the NFC-normalized query
     };
 
     static SearchPattern buildSearchPattern(const QString &query);
-    static QList<int> findMatches(const QString &text, const SearchPattern &pattern);
+    static QList<Span> findMatchSpans(const QString &text, const SearchPattern &pattern);
     static QList<InlineMarkup> inlineMarkup(const QString &text, const QList<Span> &code);
 
     void rebuildFormats();

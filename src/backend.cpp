@@ -1625,18 +1625,21 @@ void Backend::setSearchHighlight(const QString &query, int currentMatchStart) {
 }
 
 // Found by the highlighter's own matcher, so the offsets agree with what it
-// paints, diacritics and all.
+// paints, diacritics and all. Each entry is a document-absolute
+// {start, length} map in the original text's UTF-16 units.
 QVariantList Backend::searchMatches(const QString &query) const {
     QVariantList matches;
     if (query.isEmpty())
         return matches;
     // Matches touching hidden (off-caret marker) spans are excluded so the
     // count/navigation never lands on invisible characters.
-    const QList<int> starts = m_highlighter
-        ? m_highlighter->visibleSearchMatches(query)
-        : MarkdownHighlighter::findMatches(currentDocumentText(), query);
-    for (const int start : starts)
-        matches.append(start);
+    const QList<MarkdownHighlighter::Span> spans = m_highlighter
+        ? m_highlighter->visibleSearchSpans(query)
+        : MarkdownHighlighter::findMatchSpans(currentDocumentText(), query);
+    for (const MarkdownHighlighter::Span &span : spans)
+        matches.append(QVariantMap{
+            {QStringLiteral("start"), span.start},
+            {QStringLiteral("length"), span.length}});
     return matches;
 }
 
@@ -1658,9 +1661,9 @@ void Backend::replaceRange(int start, int end, const QString &text) {
 void Backend::replaceAll(const QString &query, const QString &replacement) {
     if (!m_document || query.isEmpty())
         return;
-    const QList<int> matches = m_highlighter
-        ? m_highlighter->visibleSearchMatches(query)
-        : MarkdownHighlighter::findMatches(currentDocumentText(), query);
+    const QList<MarkdownHighlighter::Span> matches = m_highlighter
+        ? m_highlighter->visibleSearchSpans(query)
+        : MarkdownHighlighter::findMatchSpans(currentDocumentText(), query);
     if (matches.isEmpty())
         return;
 
@@ -1668,13 +1671,13 @@ void Backend::replaceAll(const QString &query, const QString &replacement) {
     normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
 
-    const int queryLength = query.length();
     const int last = m_document->characterCount() - 1;
     QTextCursor cursor(m_document);
     cursor.beginEditBlock();
     for (qsizetype i = matches.size() - 1; i >= 0; --i) {
-        const int start = qBound(0, matches.at(i), last);
-        const int end = qBound(start, start + queryLength, last);
+        const MarkdownHighlighter::Span span = matches.at(i);
+        const int start = qBound(0, span.start, last);
+        const int end = qBound(start, start + span.length, last);
         cursor.setPosition(start);
         cursor.setPosition(end, QTextCursor::KeepAnchor);
         cursor.insertText(normalized);

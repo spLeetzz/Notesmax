@@ -397,7 +397,7 @@ ApplicationWindow {
     function updateSearch(selectMatch) {
         searchDelay.stop();
         searchFollowDelay.stop();
-        var previous = searchMatchIndex >= 0 ? searchMatches[searchMatchIndex] : 0;
+        var previous = searchMatchIndex >= 0 ? searchMatches[searchMatchIndex].start : 0;
         searchMatches = backend.searchMatches(searchField.text);
         searchMatchIndex = selectMatch ? (searchMatches.length > 0 ? 0 : -1)
                                        : matchAtOrAfter(previous);
@@ -406,18 +406,18 @@ ApplicationWindow {
 
     function matchAtOrAfter(position) {
         for (var i = 0; i < searchMatches.length; ++i) {
-            if (searchMatches[i] >= position)
+            if (searchMatches[i].start >= position)
                 return i;
         }
         return searchMatches.length > 0 ? 0 : -1;
     }
 
     function showSearchMatch(selectMatch) {
-        var start = searchMatchIndex >= 0 ? searchMatches[searchMatchIndex] : -1;
+        var start = searchMatchIndex >= 0 ? searchMatches[searchMatchIndex].start : -1;
         searchUpdating = true;
         backend.setSearchHighlight(searchField.text, start);
         if (selectMatch && start >= 0) {
-            editor.select(start, start + searchField.text.length);
+            editor.select(start, start + searchMatches[searchMatchIndex].length);
             editorFlick.ensureCursorVisible();
         }
         searchUpdating = false;
@@ -3324,12 +3324,12 @@ ApplicationWindow {
                     onClicked: {
                         win.flushSearch();
                         if (win.searchMatchIndex < 0) return;
-                        var start = win.searchMatches[win.searchMatchIndex];
+                        var start = win.searchMatches[win.searchMatchIndex].start;
                         var inserted;
                         win.searchReplacing = true;
                         try {
                             inserted = EditorMutations.replaceRange(editor, start,
-                                                                    start + searchField.text.length,
+                                                                    start + win.searchMatches[win.searchMatchIndex].length,
                                                                     replaceField.text);
                         } finally {
                             win.searchReplacing = false;

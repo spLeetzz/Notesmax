@@ -246,7 +246,10 @@ QString withoutMdSuffix(const QString &path) {
 // plain Latin/Greek letter in the needle also matches its accented form in
 // the text ("cafe" finds "café"), while an accented letter in the needle
 // must match as written (Romanian comma/sedilie variants as one). Reused
-// here rather than reimplemented, so vault search and editor find agree.
+// here rather than reimplemented, so vault search and editor find agree —
+// with one pinned exception: a needle beginning or ending inside a
+// grapheme that NFC normalization composes across (e.g. a lone combining
+// mark) can hit the raw fast path below while the NFC matcher misses.
 bool isAsciiText(const QString &text) {
     for (QChar c : text) {
         if (c.unicode() >= 0x80)
@@ -258,11 +261,13 @@ bool isAsciiText(const QString &text) {
 bool foldedContains(const QString &haystack, const QString &needle) {
     if (needle.isEmpty())
         return false;
-    // Fast path: a plain case-insensitive hit needs no folding (and a hit
-    // here always satisfies findMatches' folded comparison), and folding
-    // is the identity beyond case when both sides are ASCII, so a miss
-    // there is final. This keeps ASCII vaults on the old allocation-free
-    // scan and only pays findMatches' fold for non-ASCII misses.
+    // Fast path: a plain case-insensitive hit needs no folding (a hit here
+    // satisfies findMatches' folded comparison except for a needle split
+    // inside a composed grapheme, e.g. a lone combining mark — pinned
+    // divergence, see above), and folding is the identity beyond case when
+    // both sides are ASCII, so a miss there is final. This keeps ASCII
+    // vaults on the old allocation-free scan and only pays findMatches'
+    // fold for non-ASCII misses.
     if (haystack.contains(needle, Qt::CaseInsensitive))
         return true;
     if (isAsciiText(haystack) && isAsciiText(needle))

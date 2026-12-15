@@ -5,6 +5,7 @@
 #include <QFont>
 #include <QFontMetricsF>
 #include <QTextBlock>
+#include <QTextBoundaryFinder>
 #include <QTextDocument>
 #include <QTextLayout>
 
@@ -499,19 +500,88 @@ QString searchFolded(const QString &text) {
     return folded;
 }
 
+// NFC-normalized text plus, per output unit, the original span it came
+// from. Built grapheme by grapheme (UAX #29 keeps a starter with its
+// marks and Hangul jamo together), concatenating per-grapheme NFC, so
+// the output is that concatenation by construction. Unchanged segments
+// map unit-for-unit; a changed segment maps every output unit to the
+// whole segment (a sub-match inside it inherits the full span).
+struct NormalizedWithMap {
+    QString text;
+    QList<std::pair<int, int>> origSpanPerUnit;
+    bool identity = false;
+};
+
+NormalizedWithMap normalizeWithMap(const QString &text) {
+    const QString whole = text.normalized(QString::NormalizationForm_C);
+    if (whole == text)
+        return {text, {}, true};
+    NormalizedWithMap result;
+    result.text.reserve(text.size());
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+    int start = 0;
+    while (start < text.size()) {
+        finder.setPosition(start);
+        int segEnd = finder.toNextBoundary();
+        if (segEnd <= start || segEnd > text.size())
+            segEnd = start + 1;
+        QString segNorm = text.mid(start, segEnd - start)
+                              .normalized(QString::NormalizationForm_C);
+        // Composition can still cross a grapheme boundary (e.g. two
+        // Bengali spacing vowel signs composing into one letter): merge
+        // neighboring graphemes while their combined NFC differs from
+        // the concatenation of their individual NFC forms.
+        while (segEnd < text.size()) {
+            finder.setPosition(segEnd);
+            int nextEnd = finder.toNextBoundary();
+            if (nextEnd <= segEnd || nextEnd > text.size())
+                nextEnd = segEnd + 1;
+            const QString nextSeg = text.mid(segEnd, nextEnd - segEnd);
+            const QString nextNorm = nextSeg.normalized(QString::NormalizationForm_C);
+            const QString merged = text.mid(start, nextEnd - start)
+                                   .normalized(QString::NormalizationForm_C);
+            if (merged == segNorm + nextNorm)
+                break;
+            segEnd = nextEnd;
+            segNorm = merged;
+        }
+        const QString segment = text.mid(start, segEnd - start);
+        result.text += segNorm;
+        if (segNorm == segment) {
+            for (int j = start; j < segEnd; ++j)
+                result.origSpanPerUnit.append({j, j + 1});
+        } else {
+            for (int j = 0; j < segNorm.size(); ++j)
+                result.origSpanPerUnit.append({start, segEnd});
+        }
+        start = segEnd;
+    }
+    Q_ASSERT(result.origSpanPerUnit.size() == result.text.size());
+    return result;
+}
+
+MarkdownHighlighter::Span spanFor(const NormalizedWithMap &m, qsizetype from, qsizetype len) {
+    if (m.identity)
+        return {int(from), int(len)};
+    const int s = m.origSpanPerUnit.at(from).first;
+    const int e = m.origSpanPerUnit.at(from + len - 1).second;
+    return {s, e - s};
+}
+
 } // namespace
 
 MarkdownHighlighter::SearchPattern MarkdownHighlighter::buildSearchPattern(const QString &query) {
     SearchPattern pattern;
-    pattern.length = query.size();
+    const QString normalizedQuery = query.normalized(QString::NormalizationForm_C);
+    pattern.length = normalizedQuery.size();
     if (pattern.length == 0)
         return pattern;
 
-    pattern.foldedQuery = searchFolded(query);
+    pattern.foldedQuery = searchFolded(normalizedQuery);
     // The query's accented letters, case-folded, which the text must match
     // as written rather than folded.
     for (qsizetype i = 0; i < pattern.length; ++i) {
-        const QChar unit = query.at(i);
+        const QChar unit = normalizedQuery.at(i);
         const QChar caseFolded = unit.toCaseFolded();
         if (!unit.isSurrogate() && pattern.foldedQuery.at(i) != caseFolded)
             pattern.exact.append({i, commaBelow(caseFolded)});
@@ -519,21 +589,25 @@ MarkdownHighlighter::SearchPattern MarkdownHighlighter::buildSearchPattern(const
     return pattern;
 }
 
-QList<int> MarkdownHighlighter::findMatches(const QString &text, const SearchPattern &pattern) {
-    QList<int> matches;
-    if (pattern.length == 0 || text.size() < pattern.length)
+QList<MarkdownHighlighter::Span>
+MarkdownHighlighter::findMatchSpans(const QString &text, const SearchPattern &pattern) {
+    QList<Span> matches;
+    if (pattern.length == 0)
         return matches;
 
-    const QString foldedText = searchFolded(text);
+    const NormalizedWithMap norm = normalizeWithMap(text);
+    if (norm.text.size() < pattern.length)
+        return matches;
+    const QString foldedText = searchFolded(norm.text);
 
     qsizetype from = 0;
     while ((from = foldedText.indexOf(pattern.foldedQuery, from)) >= 0) {
         const bool accentsMatch = std::all_of(
             pattern.exact.cbegin(), pattern.exact.cend(), [&](const auto &letter) {
-                return commaBelow(text.at(from + letter.first).toCaseFolded()) == letter.second;
+                return commaBelow(norm.text.at(from + letter.first).toCaseFolded()) == letter.second;
             });
         if (accentsMatch) {
-            matches.append(int(from));
+            matches.append(spanFor(norm, from, pattern.length));
             from += pattern.length;
         } else {
             ++from;
@@ -543,13 +617,26 @@ QList<int> MarkdownHighlighter::findMatches(const QString &text, const SearchPat
 }
 
 QList<int> MarkdownHighlighter::findMatches(const QString &text, const QString &query) {
-    if (query.isEmpty() || text.size() < query.size())
-        return {};
-    return findMatches(text, buildSearchPattern(query));
+    QList<int> starts;
+    if (query.isEmpty())
+        return starts;
+    // No raw-size pre-check: length gating lives in the normalized guard
+    // above, so NFC text can match a longer NFD query (and vice versa).
+    for (const Span &span : findMatchSpans(text, buildSearchPattern(query)))
+        starts.append(span.start);
+    return starts;
 }
 
-QList<int> MarkdownHighlighter::visibleSearchMatches(const QString &query) const {
-    QList<int> matches;
+QList<MarkdownHighlighter::Span>
+MarkdownHighlighter::findMatchSpans(const QString &text, const QString &query) {
+    if (query.isEmpty())
+        return {};
+    return findMatchSpans(text, buildSearchPattern(query));
+}
+
+QList<MarkdownHighlighter::Span>
+MarkdownHighlighter::visibleSearchSpans(const QString &query) const {
+    QList<Span> matches;
     const QTextDocument *doc = document();
     if (!doc || query.isEmpty())
         return matches;
@@ -567,28 +654,34 @@ QList<int> MarkdownHighlighter::visibleSearchMatches(const QString &query) const
                     hidden[i] = true;
             }
         }
-        for (const int from : findMatches(text, pattern)) {
+        for (const Span span : findMatchSpans(text, pattern)) {
             bool touchesHidden = false;
-            for (int i = from; i < from + pattern.length && !touchesHidden; ++i)
+            for (int i = span.start; i < span.start + span.length && !touchesHidden; ++i)
                 touchesHidden = hidden.at(i);
             if (!touchesHidden)
-                matches.append(block.position() + from);
+                matches.append({block.position() + span.start, span.length});
         }
     }
     return matches;
 }
 
+QList<int> MarkdownHighlighter::visibleSearchMatches(const QString &query) const {
+    QList<int> matches;
+    for (const Span &span : visibleSearchSpans(query))
+        matches.append(span.start);
+    return matches;
+}
+
 void MarkdownHighlighter::highlightSearch(const QString &text) {
-    if (m_searchPattern.length == 0 || text.size() < m_searchPattern.length)
+    if (m_searchPattern.length == 0)
         return;
 
-    const int length = m_searchQuery.length();
-    for (const int from : findMatches(text, m_searchPattern)) {
-        const int documentStart = currentBlock().position() + from;
+    for (const Span span : findMatchSpans(text, m_searchPattern)) {
+        const int documentStart = currentBlock().position() + span.start;
         const QBrush background = documentStart == m_currentMatchStart
             ? m_currentSearchFormat.background()
             : m_searchFormat.background();
-        for (int i = from; i < from + length; ++i) {
+        for (int i = span.start; i < span.start + span.length; ++i) {
             // Hidden-marker characters stay hidden; the visible remainder
             // of the match still paints (a match may start on a marker,
             // e.g. searching "**bold**" — the word paints, markers don't).

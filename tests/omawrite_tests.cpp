@@ -426,6 +426,37 @@ private slots:
         // Matches do not overlap, and a near miss does not hide the next one.
         QCOMPARE(find(QStringLiteral("aaa"), QStringLiteral("aa")), Matches({0}));
         QCOMPARE(find(QStringLiteral("tțara"), QStringLiteral("țara")), Matches({1}));
+
+        // Decomposed (NFD) text and query match their composed forms, and
+        // spans come back in the original text's units.
+        const QString nfdTara = QStringLiteral("t") + QChar(0x0326) + QStringLiteral("ara");
+        const QString nfcTara = QStringLiteral("țara");
+        QCOMPARE(find(nfdTara, QStringLiteral("tara")), Matches({0}));
+        QCOMPARE(find(nfdTara, nfcTara), Matches({0}));
+        QCOMPARE(find(nfcTara, nfdTara), Matches({0}));
+        const QList<MarkdownHighlighter::Span> nfdSpans =
+            MarkdownHighlighter::findMatchSpans(nfdTara, QStringLiteral("tara"));
+        QCOMPARE(nfdSpans.size(), 1);
+        QCOMPARE(nfdSpans.first().start, 0);
+        QCOMPARE(nfdSpans.first().length, 5);
+        const QList<MarkdownHighlighter::Span> nfcSpans =
+            MarkdownHighlighter::findMatchSpans(nfcTara, nfdTara);
+        QCOMPARE(nfcSpans.size(), 1);
+        QCOMPARE(nfcSpans.first().length, 4);
+
+        // A longer NFD query still finds shorter NFC text (public API has
+        // no raw-size pre-check), non-composing marks keep identity spans,
+        // and grapheme-grouped compositions (Hangul, Bengali) match whole.
+        QCOMPARE(find(QStringLiteral("ț"), nfdTara.left(2)), Matches({0}));
+        const QList<MarkdownHighlighter::Span> mixedSpans = MarkdownHighlighter::findMatchSpans(
+            nfdTara + QStringLiteral(" q") + QChar(0x0301), QStringLiteral("q"));
+        QCOMPARE(mixedSpans.size(), 1);
+        QCOMPARE(mixedSpans.first().start, 6);
+        QCOMPARE(mixedSpans.first().length, 1);
+        QCOMPARE(find(QString() + QChar(0x1112) + QChar(0x1161) + QChar(0x11AB),
+                      QStringLiteral("한")), Matches({0}));
+        QCOMPARE(find(QString() + QChar(0x09C7) + QChar(0x09BE),
+                      QString(QChar(0x09CB))), Matches({0}));
     }
 
     void restylesTheWholeDocumentWithItsLayoutFinished() {
@@ -752,7 +783,7 @@ private slots:
         QTRY_VERIFY(!window->property("searchMatches").toList().isEmpty());
         QTRY_VERIFY(window->property("searchMatchIndex").toInt() == 0
                     && !window->property("searchMatches").toList().isEmpty()
-                    && window->property("searchMatches").toList().first().toInt() == 0);
+                    && window->property("searchMatches").toList().first().toMap().value(QStringLiteral("start")).toInt() == 0);
         QCOMPARE(editor->property("cursorPosition").toInt(), caretAfterRemove);
         QCOMPARE(editor->property("selectionStart").toInt(), selectionStartAfterRemove);
         QCOMPARE(editor->property("selectionEnd").toInt(), selectionEndAfterRemove);
@@ -775,12 +806,12 @@ private slots:
         // the inserted prefix length only once searchFollowDelay fires.
         QTRY_VERIFY(!window->property("searchMatches").toList().isEmpty());
         QTRY_VERIFY(!window->property("searchMatches").toList().isEmpty()
-                    && window->property("searchMatches").toList().first().toInt() == 7
+                    && window->property("searchMatches").toList().first().toMap().value(QStringLiteral("start")).toInt() == 7
                     && window->property("searchMatchIndex").toInt() == 0);
         QCOMPARE(editor->property("cursorPosition").toInt(), caretAfterInsert);
         QCOMPARE(editor->property("selectionStart").toInt(), selectionStartAfterInsert);
         QCOMPARE(editor->property("selectionEnd").toInt(), selectionEndAfterInsert);
-        QCOMPARE(window->property("searchMatches").toList().first().toInt(), 7);
+        QCOMPARE(window->property("searchMatches").toList().first().toMap().value(QStringLiteral("start")).toInt(), 7);
         QCOMPARE(matchBackground(2), other);
 
         // Matches are found where the highlighter finds them, even past a
@@ -894,12 +925,15 @@ private slots:
         QTest::keyClick(window, Qt::Key_H, Qt::ControlModifier);
         searchField->setProperty("text", QStringLiteral("foo"));
         QMetaObject::invokeMethod(window, "flushSearch");
-        QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 8}));
+        QCOMPARE(window->property("searchMatches").toList(),
+                 QVariantList({QVariant(QVariantMap{{QStringLiteral("start"), 0}, {QStringLiteral("length"), 3}}),
+                               QVariant(QVariantMap{{QStringLiteral("start"), 8}, {QStringLiteral("length"), 3}})}));
 
         // Opening another file while Find & Replace is open must refresh the
         // match offsets instead of acting on the previous file's positions.
         backend.open(QUrl::fromLocalFile(secondPath));
-        QCOMPARE(window->property("searchMatches").toList(), QVariantList({7}));
+        QCOMPARE(window->property("searchMatches").toList(),
+                 QVariantList({QVariant(QVariantMap{{QStringLiteral("start"), 7}, {QStringLiteral("length"), 3}})}));
         QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         replaceField->setProperty("text", QStringLiteral("baz"));
         QMetaObject::invokeMethod(replaceAllButton, "clicked");
@@ -917,9 +951,12 @@ private slots:
         writeFile(offsetA, "0123456789\nfoo");
         writeFile(offsetB, "foo\n012345\nfoo\nbar");
         backend.open(QUrl::fromLocalFile(offsetA));
-        QCOMPARE(window->property("searchMatches").toList(), QVariantList({11}));
+        QCOMPARE(window->property("searchMatches").toList(),
+                 QVariantList({QVariant(QVariantMap{{QStringLiteral("start"), 11}, {QStringLiteral("length"), 3}})}));
         backend.open(QUrl::fromLocalFile(offsetB));
-        QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 11}));
+        QCOMPARE(window->property("searchMatches").toList(),
+                 QVariantList({QVariant(QVariantMap{{QStringLiteral("start"), 0}, {QStringLiteral("length"), 3}}),
+                               QVariant(QVariantMap{{QStringLiteral("start"), 11}, {QStringLiteral("length"), 3}})}));
         QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         auto *quickDocument = qobject_cast<QQuickTextDocument *>(
             editor->property("textDocument").value<QObject *>());
