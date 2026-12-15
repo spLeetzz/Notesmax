@@ -1,5 +1,6 @@
 package com.omacom.omawrite.data
 
+import java.text.BreakIterator
 import java.text.Normalizer
 import java.util.Locale
 
@@ -101,45 +102,67 @@ data class SearchHit(
  * case-insensitive. Results are capped ([MAX_RESULTS] by default) **before**
  * snippets are built.
  *
- * Folding (`fold`) is simplified (packet §2.4): NFD decomposition,
- * combining-mark strip, the desktop special map (ł→l, đ→d, ø→o, ħ→h,
- * ı→i), then `Locale.ROOT` lowercase — applied to both haystack (at
- * index time) and needle (at query time). The mark strip is
- * all-script: unlike desktop `searchFolded`, which strips canonical
- * marks only off Latin/Greek bases and keeps other scripts' marks
- * (they distinguish letters there), `fold` strips `\p{M}` marks after
- * NFD for every script — e.g. Cyrillic й→и and ё→е, kana dakuten
- * が→か and ぱ→は, Arabic/Hebrew vowel marks, and Indic/Thai
- * combining vowel/tone marks are all dropped, and Hangul syllables
- * decompose to their jamo sequence. (The snippet-only
- * `foldPreserving` below uses the desktop Latin/Greek guard instead.)
- * Consequences: `cafe` matches `café` and vice
- * versa, Romanian ş/ţ ≡ ș/ț, Greek tonos is stripped. **Intentional
- * divergence from desktop:** an accented needle also folds (`café` finds
- * `cafe` here; desktop requires the accent as written). That divergence
- * is matcher-level only: the snippet scan in `buildSnippet` mirrors
- * desktop `findMatches` (length-preserving fold plus exact-accent
- * check, literal scan only as fallback). `ß` is parity, not a gap
- * versus desktop: it does not decompose under NFD and stays `ß` here,
- * and desktop's 1:1 `QChar::toCaseFolded` table
- * (`markdownhighlighter.cpp:440`) likewise keeps it a single unit, so
- * there is no `ss`/`ß` expansion on either side — needle `ss` does
- * not find `ß`, nor `ß` the `ss` spelling, here or on desktop.
+ * Folding (`fold`, main matcher): NFC-normalize, then per-code-point
+ * fold — first non-mark base of the code point's NFD kept only for
+ * Latin/Greek bases (canonical marks stripped there), every other
+ * code point kept as written (Cyrillic/kana/Indic/Arabic marks and
+ * Hangul syllables preserved whole), then per-code-point
+ * `Locale.ROOT` lowercase (context-free: Σ -> σ even word-finally,
+ * ς unchanged) and stroke map (ł->l, đ->d, ø->o, ħ->h, ı->i).
+ * Applied to haystack at index time and needle at query time.
+ * Intentional divergence retained (P2, not P3): accented/stroke
+ * needles fold too (`café` finds `cafe`); exact-accent check exists
+ * only in the snippet scan. A lone combining mark folds to itself.
+ * `ß` stays `ß` (no ss expansion).
+ * Snippet location (`foldPreserving`/`findPreservingHit`) keeps the
+ * Char-unit 1:1 fold (split-fold pin) but scans NFC-normalized
+ * body/needle and maps the hit start back to the original text via
+ * `normalizeWithMap`; `buildSnippet` arithmetic is unchanged.
  */
 object PageSearch {
 
     const val MAX_RESULTS: Int = 200
 
-    private val COMBINING_MARKS = Regex("\\p{M}+")
-
-    /** Simplified diacritic/case folding; see class KDoc. */
+    /** Main-matcher fold (P2); see class KDoc. Snippet scan keeps Char-unit [foldPreserving] (split-fold pin). */
     fun fold(text: String): String {
         if (text.isEmpty()) return ""
-        val stripped = COMBINING_MARKS.replace(
-            Normalizer.normalize(text, Normalizer.Form.NFD),
-            "",
-        )
-        val lowered = stripped.lowercase(Locale.ROOT)
+        val normalized = Normalizer.normalize(text, Normalizer.Form.NFC)
+        val out = StringBuilder(normalized.length)
+        var i = 0
+        while (i < normalized.length) {
+            val cp = normalized.codePointAt(i)
+            out.append(foldMainCodePoint(cp))
+            i += Character.charCount(cp)
+        }
+        return out.toString()
+    }
+
+    private fun foldMainCodePoint(cp: Int): String {
+        // Unpaired surrogate: pass through; valid astral pairs arrive as one cp above.
+        if (cp in 0xD800..0xDFFF) return cp.toChar().toString()
+        val decomposed = Normalizer.normalize(String(Character.toChars(cp)), Normalizer.Form.NFD)
+        var baseCp = -1
+        var j = 0
+        while (j < decomposed.length && baseCp < 0) {
+            val dCp = decomposed.codePointAt(j)
+            val t = Character.getType(dCp)
+            if (t != Character.NON_SPACING_MARK.toInt() &&
+                t != Character.COMBINING_SPACING_MARK.toInt() &&
+                t != Character.ENCLOSING_MARK.toInt()
+            ) {
+                baseCp = dCp
+            } else {
+                j += Character.charCount(dCp)
+            }
+        }
+        val script = if (baseCp >= 0) Character.UnicodeScript.of(baseCp) else null
+        val chosenCp =
+            if (script == Character.UnicodeScript.LATIN || script == Character.UnicodeScript.GREEK) {
+                baseCp
+            } else {
+                cp
+            }
+        val lowered = String(Character.toChars(chosenCp)).lowercase(Locale.ROOT)
         val out = StringBuilder(lowered.length)
         for (c in lowered) {
             out.append(
@@ -410,6 +433,48 @@ object PageSearch {
         return out.toString()
     }
 
+    /**
+     * NFC by construction + per-Char-unit original ranges; null map =
+     * already NFC (identity). Merge probe bounds segmentation error
+     * to a miss.
+     */
+    private fun normalizeWithMap(text: String): Pair<String, List<Pair<Int, Int>>?> {
+        val whole = Normalizer.normalize(text, Normalizer.Form.NFC)
+        if (whole == text) return text to null
+        val bounds = ArrayList<Int>()
+        val iter = BreakIterator.getCharacterInstance(Locale.ROOT)
+        iter.setText(text)
+        var b = iter.first()
+        while (b != BreakIterator.DONE) {
+            bounds.add(b)
+            b = iter.next()
+        }
+        val out = StringBuilder(text.length)
+        val map = ArrayList<Pair<Int, Int>>(text.length)
+        var s = 0
+        while (s < bounds.size - 1) {
+            var e = s + 1
+            var seg = text.substring(bounds[s], bounds[e])
+            var norm = Normalizer.normalize(seg, Normalizer.Form.NFC)
+            while (e < bounds.size - 1) {
+                val nextSeg = text.substring(bounds[e], bounds[e + 1])
+                val joined = Normalizer.normalize(seg + nextSeg, Normalizer.Form.NFC)
+                if (joined == norm + Normalizer.normalize(nextSeg, Normalizer.Form.NFC)) break
+                seg += nextSeg
+                norm = joined
+                e++
+            }
+            out.append(norm)
+            if (norm == seg) {
+                for (p in bounds[s] until bounds[e]) map.add(p to p + 1)
+            } else {
+                for (i in norm.indices) map.add(bounds[s] to bounds[e])
+            }
+            s = e
+        }
+        return out.toString() to map
+    }
+
     private fun foldPreservingChar(c: Char): Char {
         // NFD is the identity on ASCII and no stroke letter is ASCII,
         // so the result is just the case-folded char.
@@ -463,35 +528,36 @@ object PageSearch {
     }
 
     /**
-     * First index of [needle] in [body] under [foldPreserving], or -1.
-     * Needle letters whose preserved fold differs from their case-fold
-     * (accented / stroke letters) must match as written in the body
-     * (case-folded, ş/ț unified), mirroring desktop
-     * `buildSearchPattern`/`findMatches`; plain letters also match
-     * their accented forms.
+     * First original index of [needle] in [body] under [foldPreserving]
+     * over NFC text, or -1; accented/stroke needle letters must match
+     * as written in the normalized body (case-folded, ş/ț unified),
+     * mirroring desktop `buildSearchPattern`/`findMatches`; plain
+     * letters also match their accented forms.
      */
     private fun findPreservingHit(body: String, needle: String): Int {
-        val foldedNeedle = foldPreserving(needle)
+        val (normalizedBody, map) = normalizeWithMap(body)
+        val normalizedNeedle = Normalizer.normalize(needle, Normalizer.Form.NFC)
+        val foldedNeedle = foldPreserving(normalizedNeedle)
         val exact = ArrayList<Pair<Int, Char>>()
-        for (i in needle.indices) {
-            val caseFolded = caseFoldChar(needle[i])
+        for (i in normalizedNeedle.indices) {
+            val caseFolded = caseFoldChar(normalizedNeedle[i])
             if (foldedNeedle[i] != caseFolded) {
                 exact.add(i to commaBelowChar(caseFolded))
             }
         }
-        val foldedBody = foldPreserving(body)
+        val foldedBody = foldPreserving(normalizedBody)
         var from = 0
         while (true) {
             val at = foldedBody.indexOf(foldedNeedle, from)
             if (at < 0) return -1
             var accentsMatch = true
             for ((index, want) in exact) {
-                if (commaBelowChar(caseFoldChar(body[at + index])) != want) {
+                if (commaBelowChar(caseFoldChar(normalizedBody[at + index])) != want) {
                     accentsMatch = false
                     break
                 }
             }
-            if (accentsMatch) return at
+            if (accentsMatch) return if (map == null) at else map[at].first
             from = at + 1
         }
     }
@@ -501,10 +567,10 @@ object PageSearch {
      * content, ellipsised when long: <= 160 chars verbatim (trimmed),
      * else `"..."` + a 160-char window starting 60 chars before the hit
      * (clamped) + `"..."`. The hit is found by a left-to-right scan of
-     * the length-preserving folded body for the folded needle (see
-     * [foldPreserving] / [findPreservingHit]), so fold-only hits such as
-     * plain `cafe` in `café` snippet the accented line and folded
-     * offsets index the original directly. Only when that scan finds
+     * the NFC-normalized folded body for the folded needle (see
+     * [normalizeWithMap] / [findPreservingHit]), mapped back to an
+     * original offset, so cross-form fold-only hits snippet the
+     * original line. Only when that scan finds
      * nothing does it fall back to a literal case-insensitive scan,
      * which rescues exotic fold mismatches the preserving fold does
      * not model (e.g. final-sigma or supplementary-pair casing) while
