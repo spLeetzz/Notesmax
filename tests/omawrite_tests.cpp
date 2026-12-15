@@ -455,8 +455,16 @@ private slots:
         QCOMPARE(mixedSpans.first().length, 1);
         QCOMPARE(find(QString() + QChar(0x1112) + QChar(0x1161) + QChar(0x11AB),
                       QStringLiteral("한")), Matches({0}));
+        const QList<MarkdownHighlighter::Span> hangulSpans = MarkdownHighlighter::findMatchSpans(
+            QString() + QChar(0x1112) + QChar(0x1161) + QChar(0x11AB), QStringLiteral("한"));
+        QCOMPARE(hangulSpans.size(), 1);
+        QCOMPARE(hangulSpans.first().length, 3);
         QCOMPARE(find(QString() + QChar(0x09C7) + QChar(0x09BE),
                       QString(QChar(0x09CB))), Matches({0}));
+        const QList<MarkdownHighlighter::Span> bengaliSpans = MarkdownHighlighter::findMatchSpans(
+            QString() + QChar(0x09C7) + QChar(0x09BE), QString(QChar(0x09CB)));
+        QCOMPARE(bengaliSpans.size(), 1);
+        QCOMPARE(bengaliSpans.first().length, 2);
     }
 
     void restylesTheWholeDocumentWithItsLayoutFinished() {
@@ -890,6 +898,41 @@ private slots:
         QCOMPARE(editor->property("text").toString(), QStringLiteral("a\nbfoo"));
         QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         QCOMPARE(editor->property("selectedText").toString(), QStringLiteral("foo"));
+
+        // Cross-form (NFD) navigation selects the whole original span,
+        // single Replace replaces all of it, and the match list carries
+        // {start, length} maps in original units.
+        const QString nfdTara = QStringLiteral("t") + QChar(0x0326) + QStringLiteral("ara");
+        editor->setProperty("text", nfdTara);
+        searchField->setProperty("text", QStringLiteral("tara"));
+        QMetaObject::invokeMethod(window, "flushSearch");
+        QCOMPARE(editor->property("selectedText").toString(), nfdTara);
+        const QVariantMap firstMatch = window->property("searchMatches").toList().first().toMap();
+        QCOMPARE(firstMatch.value(QStringLiteral("start")).toInt(), 0);
+        QCOMPARE(firstMatch.value(QStringLiteral("length")).toInt(), 5);
+
+        editor->setProperty("text", nfdTara + QStringLiteral(" ") + nfdTara);
+        searchField->setProperty("text", QStringLiteral("tara"));
+        replaceField->setProperty("text", QStringLiteral("x"));
+        QMetaObject::invokeMethod(replaceButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("x ") + nfdTara);
+        QMetaObject::invokeMethod(replaceButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("x x"));
+
+        // Reverse pairing: an NFD query against NFC text must not eat the
+        // character after the match.
+        editor->setProperty("text", QStringLiteral("țara!"));
+        searchField->setProperty("text", nfdTara);
+        replaceField->setProperty("text", QStringLiteral("x"));
+        QMetaObject::invokeMethod(replaceButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("x!"));
+
+        // Replace All across blocks uses document-absolute spans.
+        editor->setProperty("text", QStringLiteral("xx\n") + nfdTara + QStringLiteral(" yy\ntara"));
+        searchField->setProperty("text", QStringLiteral("tara"));
+        replaceField->setProperty("text", QStringLiteral("x"));
+        QMetaObject::invokeMethod(replaceAllButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("xx\nx yy\nx"));
     }
 
     void refreshesSearchMatchesWhenOpeningAFile() {
@@ -5559,6 +5602,16 @@ private slots:
         QVERIFY(sawNfdTag);
         QCOMPARE(pathsOf(vault.pagesForTag(nfdTag)),
                  QStringList({QStringLiteral("Inbox/NfdTag.md")}));
+
+        // Pinned divergence: a lone combining mark hits the vault fast
+        // path (raw contains) while the NFC editor matcher misses it, so
+        // the snippet (finder-based) is empty.
+        const QString loneMark = QString(QChar(0x0301));
+        QCOMPARE(MarkdownHighlighter::findMatches(QStringLiteral("a") + loneMark, loneMark),
+                 QList<int>());
+        const QVariantList markHits = vault.searchPages(loneMark);
+        QCOMPARE(pathsOf(markHits), QStringList({QStringLiteral("Inbox/NfdTag.md")}));
+        QCOMPARE(markHits.first().toMap().value(QStringLiteral("snippet")).toString(), QString());
 
         // History snapshots capture pre-edit bytes and restore brings them back.
         vault.snapshotForHistory(QStringLiteral("Inbox/Alpha.md"));

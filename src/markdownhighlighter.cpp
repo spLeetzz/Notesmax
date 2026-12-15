@@ -502,10 +502,13 @@ QString searchFolded(const QString &text) {
 
 // NFC-normalized text plus, per output unit, the original span it came
 // from. Built grapheme by grapheme (UAX #29 keeps a starter with its
-// marks and Hangul jamo together), concatenating per-grapheme NFC, so
-// the output is that concatenation by construction. Unchanged segments
-// map unit-for-unit; a changed segment maps every output unit to the
-// whole segment (a sub-match inside it inherits the full span).
+// marks and Hangul jamo together), concatenating per-grapheme NFC and
+// merging neighboring graphemes while their combined NFC differs from
+// the concatenation (composition can cross a grapheme boundary, e.g.
+// two Bengali spacing vowel signs), so the output is that
+// concatenation by construction. Unchanged segments map unit-for-unit;
+// a changed segment maps every output unit to the whole segment (a
+// sub-match inside it inherits the full span).
 struct NormalizedWithMap {
     QString text;
     QList<std::pair<int, int>> origSpanPerUnit;
