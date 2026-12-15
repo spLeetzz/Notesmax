@@ -156,6 +156,21 @@ class MarkdownScanTest {
         // An astral mark cannot start a tag; a lone surrogate never continues it.
         assertEquals(listOf("ok"), MarkdownScan.extractTags("#" + String(Character.toChars(0xE0100)) + "cafe #ok"))
         assertEquals(listOf("ab"), MarkdownScan.extractTags("say #ab" + 0xD800.toChar() + "cd now"))
+        // Consecutive astral marks, BMP-to-astral sequence, trim at the
+        // low surrogate, separator edge, EOF pair, and lone low surrogate.
+        val vs17 = String(Character.toChars(0xE0100))
+        val vs18 = String(Character.toChars(0xE0101))
+        assertEquals(listOf("a" + vs17 + vs18), MarkdownScan.extractTags("#a" + vs17 + vs18 + " end"))
+        val bmpToAstral = "cafe" + 0x0301.toChar() + vs17
+        assertEquals(listOf(bmpToAstral), MarkdownScan.extractTags("#$bmpToAstral end"))
+        assertEquals(listOf("cafe" + vs17), MarkdownScan.extractTags("#cafe" + vs17 + "- end"))
+        assertEquals(listOf("a-" + vs17), MarkdownScan.extractTags("#a-" + vs17 + " end"))
+        assertEquals(listOf("ab"), MarkdownScan.extractTags("#ab" + 0xD800.toChar()))
+        assertEquals(listOf("ab"), MarkdownScan.extractTags("#ab" + 0xDC00.toChar() + "cd"))
+        // Astral letters do not continue or start a tag (Option A).
+        val deseret = String(Character.toChars(0x10400))
+        assertEquals(listOf("ab"), MarkdownScan.extractTags("#ab" + deseret + "cd"))
+        assertEquals(emptyList<String>(), MarkdownScan.extractTags("#" + String(Character.toChars(0x20000)) + " x"))
     }
 
     @Test
