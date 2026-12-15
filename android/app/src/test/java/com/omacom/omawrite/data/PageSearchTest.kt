@@ -672,4 +672,130 @@ class PageSearchTest {
         assertEquals(listOf("title"), matchedIn(hits))
         assertEquals("café au lait", hits.single().snippet)
     }
+
+    // ---- ANDNFD P1+P2 pins (ANDNFDTESTPINS): all non-ASCII as \u escapes ----
+
+    @Test
+    fun nfdTrailingMarkSnippetsForComposedNeedle() {
+        // S4: NFD body, composed needle. Exact recheck runs on the
+        // normalized body; normalized offsets map back to the NFD line.
+        val page = snapshot("Inbox/Noir.md", "Noir", "Inbox", "cafe\u0301 noir\n", 100)
+        val hits = search(listOf(page), "caf\u00E9")
+        assertEquals(listOf("Inbox/Noir.md"), paths(hits))
+        assertEquals(listOf("body"), matchedIn(hits))
+        assertEquals("cafe\u0301 noir", hits.single().snippet)
+    }
+
+    @Test
+    fun nfdOnlyLineSnippetsForPlainNeedle() {
+        // S9a: only the NFD line folds to the plain needle.
+        val page = snapshot("Inbox/Tara.md", "Tara", "Inbox", "zzz\nt\u0326ara\n", 100)
+        val hits = search(listOf(page), "tara")
+        assertEquals(listOf("Inbox/Tara.md"), paths(hits))
+        assertEquals(listOf("body"), matchedIn(hits))
+        assertEquals("t\u0326ara", hits.single().snippet)
+    }
+
+    @Test
+    fun accentedNeedleExactRejectAdvancesToNfdLine() {
+        // S9b (corrected): the plain first line fails the exact-accent
+        // recheck; the scan advances and the hit maps to the 2nd (NFD)
+        // line. This is the map[at]-vs-map[from] lock.
+        val page = snapshot("Inbox/Tara.md", "Tara", "Inbox", "tara\nt\u0326ara\n", 100)
+        val hits = search(listOf(page), "\u021Bara")
+        assertEquals(listOf("Inbox/Tara.md"), paths(hits))
+        assertEquals(listOf("body"), matchedIn(hits))
+        assertEquals("t\u0326ara", hits.single().snippet)
+    }
+
+    @Test
+    fun finalSigmaMainFoldIsContextFree() {
+        // M19/A2 (P2): per-code-point lowercase folds Sigma to medial
+        // sigma even word-finally; final sigma stays final sigma.
+        assertEquals("\u03BF\u03C3", PageSearch.fold("\u039F\u03A3"))
+        assertEquals("\u03C3", PageSearch.fold("\u03A3"))
+        assertEquals("\u03BF\u03C2", PageSearch.fold("\u03BF\u03C2"))
+        val page = snapshot("Inbox/Sigma.md", "Sigma", "Inbox", "\u039F\u03A3 word\n", 100)
+        val medial = search(listOf(page), "\u03BF\u03C3")
+        assertEquals(listOf("Inbox/Sigma.md"), paths(medial))
+        assertEquals(listOf("body"), matchedIn(medial))
+        assertTrue(search(listOf(page), "\u03BF\u03C2").isEmpty())
+    }
+
+    @Test
+    fun astralSnippetFrozenToTodayBehaviour() {
+        // S10 characterization (frozen): the main fold hits the astral
+        // letter case-folded, but the Char-unit snippet scan misses by
+        // construction and the literal fallback does not rescue it, so
+        // the snippet is "" today and after P1+P2. Do not "fix" to the
+        // line without re-freezing from an observed JVM run.
+        val page = snapshot(
+            "Inbox/Astral.md", "Astral", "Inbox", "\uD801\uDC00 word\n", 100,
+        )
+        val hits = search(listOf(page), "\uD801\uDC28")
+        assertEquals(listOf("Inbox/Astral.md"), paths(hits))
+        assertEquals(listOf("body"), matchedIn(hits))
+        assertEquals("", hits.single().snippet)
+    }
+
+    @Test
+    fun nfdLongLineWindowUsesOriginalOffsets() {
+        // W1: the 160-char window is taken from the original 205-unit
+        // line (60 x + word + 95 y), not the 204-unit normalized line.
+        val line = "x".repeat(100) + "t\u0326ara" + "y".repeat(100)
+        val page = snapshot("Inbox/Long.md", "Long", "Inbox", line + "\n", 100)
+        val hits = search(listOf(page), "tara")
+        val expected = "..." + "x".repeat(60) + "t\u0326ara" + "y".repeat(95) + "..."
+        assertEquals(expected, hits.single().snippet)
+        assertEquals(166, hits.single().snippet.length)
+    }
+
+    @Test
+    fun longLineWindowAfterContractionUsesOriginalOffsets() {
+        // W2 (non-regression): contraction before the hit must not shift
+        // the window; a fold()-offset mutant yields 61 x + 89 y.
+        val line = "t\u0326ara " + "x".repeat(100) + "needleword" + "y".repeat(100)
+        val page = snapshot("Inbox/Long.md", "Long", "Inbox", line + "\n", 100)
+        val hits = search(listOf(page), "needleword")
+        val expected = "..." + "x".repeat(60) + "needleword" + "y".repeat(90) + "..."
+        assertEquals(expected, hits.single().snippet)
+        assertEquals(166, hits.single().snippet.length)
+    }
+
+    @Test
+    fun identityNfcBodySnippetsAstralWithMark() {
+        // E1: already-NFC astral body takes the identity map path and
+        // snippets the original line.
+        val page = snapshot(
+            "Inbox/Astral.md", "Astral", "Inbox", "\uD801\uDC00\u0301 tail\n", 100,
+        )
+        val hits = search(listOf(page), "\uD801\uDC00")
+        assertEquals(listOf("Inbox/Astral.md"), paths(hits))
+        assertEquals(listOf("body"), matchedIn(hits))
+        assertEquals("\uD801\uDC00\u0301 tail", hits.single().snippet)
+    }
+
+    @Test
+    fun snippetAlwaysDerivedFromOriginalBody() {
+        // E5 sweep: every snippet is empty or an original-line substring.
+        val pairs = listOf(
+            "t\u0326ara\n" to "tara",
+            "t\u0326ara\n" to "\u021Bara",
+            "\u021Bara\n" to "t\u0326ara",
+            "cafe\u0301 noir\n" to "cafe",
+            "cafe\u0301 noir\n" to "caf\u00E9",
+            "tara\nt\u0326ara\n" to "\u021Bara",
+            "\u0958\n" to "\u0915\u093C",
+            ("x".repeat(100) + "t\u0326ara" + "y".repeat(100) + "\n") to "tara",
+            (("t\u0326ara " + "x".repeat(100) + "needleword" + "y".repeat(100)) + "\n") to "needleword",
+        )
+        for ((body, query) in pairs) {
+            val page = snapshot("Inbox/Sweep.md", "Sweep", "Inbox", body, 100)
+            val hits = search(listOf(page), query)
+            assertTrue(hits.isNotEmpty())
+            val snippet = hits.single().snippet
+            val core = snippet.removePrefix("...").removeSuffix("...")
+            assertTrue(snippet.isEmpty() || body.lines().any { it.trim().contains(core) })
+        }
+    }
 }
