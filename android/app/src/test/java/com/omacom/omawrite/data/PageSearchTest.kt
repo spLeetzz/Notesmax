@@ -689,9 +689,9 @@ class PageSearchTest {
     @Test
     fun nfdOnlyLineSnippetsForPlainNeedle() {
         // S9a: only the NFD line folds to the plain needle.
-        val page = snapshot("Inbox/Tara.md", "Tara", "Inbox", "zzz\nt\u0326ara\n", 100)
+        val page = snapshot("Inbox/Leaves.md", "Leaves", "Inbox", "zzz\nt\u0326ara\n", 100)
         val hits = search(listOf(page), "tara")
-        assertEquals(listOf("Inbox/Tara.md"), paths(hits))
+        assertEquals(listOf("Inbox/Leaves.md"), paths(hits))
         assertEquals(listOf("body"), matchedIn(hits))
         assertEquals("t\u0326ara", hits.single().snippet)
     }
@@ -701,9 +701,9 @@ class PageSearchTest {
         // S9b (corrected): the plain first line fails the exact-accent
         // recheck; the scan advances and the hit maps to the 2nd (NFD)
         // line. This is the map[at]-vs-map[from] lock.
-        val page = snapshot("Inbox/Tara.md", "Tara", "Inbox", "tara\nt\u0326ara\n", 100)
+        val page = snapshot("Inbox/Leaves.md", "Leaves", "Inbox", "tara\nt\u0326ara\n", 100)
         val hits = search(listOf(page), "\u021Bara")
-        assertEquals(listOf("Inbox/Tara.md"), paths(hits))
+        assertEquals(listOf("Inbox/Leaves.md"), paths(hits))
         assertEquals(listOf("body"), matchedIn(hits))
         assertEquals("t\u0326ara", hits.single().snippet)
     }
