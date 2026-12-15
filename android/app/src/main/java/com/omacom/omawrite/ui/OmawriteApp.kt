@@ -64,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
@@ -1132,7 +1133,7 @@ private fun editorToggleTask(value: TextFieldValue): TextFieldValue {
     val transforms = mutableMapOf<Int, Pair<String, Int>>()
     for (i in first..last) {
         val line = rawLines[i]
-        val transformed: Pair<String, Int>? = when {
+        val transformed: Pair<String, Int> = when {
             taskRe.matches(line) -> {
                 val m = taskRe.find(line)!!
                 val box = if (m.groupValues[3] == " ") "x" else " "
@@ -1225,17 +1226,17 @@ internal enum class InlineKind { PLAIN, BOLD, ITALIC, BOLDITALIC, STRIKE, CODE, 
 internal data class InlineSeg(val text: String, val kind: InlineKind, val url: String? = null)
 
 internal sealed interface PreviewBlock {
-    internal data class Heading(val level: Int, val segs: List<InlineSeg>) : PreviewBlock
-    internal data class Paragraph(val segs: List<InlineSeg>) : PreviewBlock
-    internal data class ListItem(
+    data class Heading(val level: Int, val segs: List<InlineSeg>) : PreviewBlock
+    data class Paragraph(val segs: List<InlineSeg>) : PreviewBlock
+    data class ListItem(
         val indent: Int,
         val marker: String,
         val checked: Boolean?,
         val segs: List<InlineSeg>,
     ) : PreviewBlock
-    internal data class Quote(val lines: List<List<InlineSeg>>) : PreviewBlock
-    internal data class Code(val text: String) : PreviewBlock
-    internal data object Hr : PreviewBlock
+    data class Quote(val lines: List<List<InlineSeg>>) : PreviewBlock
+    data class Code(val text: String) : PreviewBlock
+    data object Hr : PreviewBlock
 }
 
 private fun combineKind(outer: InlineKind, inner: InlineKind): InlineKind = when {
@@ -1337,7 +1338,7 @@ internal fun parseInline(text: String, base: InlineKind = InlineKind.PLAIN): Lis
             }
             (text.startsWith("https://", i) || text.startsWith("http://", i)) -> {
                 var j = i
-                while (j < text.length && !text[j].isWhitespace() && text[j] not in "<>)\"'") j++
+                while (j < text.length && !text[j].isWhitespace() && text[j] !in "<>)\"'") j++
                 val url = text.substring(i, j).trimEnd('.', ',', ';', ':', '!', '?')
                 if (url.length > 8) { addSeg(url, InlineKind.LINK, url); i += url.length }
                 else { plain.append(c); i++ }

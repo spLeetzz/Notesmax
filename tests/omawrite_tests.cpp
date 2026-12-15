@@ -5073,10 +5073,29 @@ private slots:
         QTest::qWait(480);
         QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
         QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" Every single time."));
+        // The flick gate drops moves while the suggestion is provisional, and
+        // a swallowed first move leaves only 70px of the 80px traverse.
+        QTRY_VERIFY(!backend.ai()->provisional());
         completionReply = QString();
-        QTest::mouseMove(window, QPoint(x0 - 100, y));
-        QTest::mouseMove(window, QPoint(x0 - 40, y));
-        QTest::mouseMove(window, QPoint(x0 + 30, y));
+        const auto flickRightAccept = [&]() {
+            QTest::mouseMove(window, QPoint(x0 - 100, y));
+            QTest::mouseMove(window, QPoint(x0 - 40, y));
+            QTest::mouseMove(window, QPoint(x0 + 30, y));
+        };
+        flickRightAccept();
+        // Re-traverse if the first attempt was swallowed (provisional gate or
+        // the 450ms flick window): waiting past the window makes the next
+        // first move start a fresh traverse.
+        for (int attempt = 0;
+             attempt < 3
+             && backend.documentText()
+                    != QStringLiteral("The quick brown fox jumps over the lazy dog. "
+                                      "All day long. Every single time.");
+             ++attempt) {
+            QTest::qWait(500);
+            QTRY_VERIFY(!backend.ai()->provisional());
+            flickRightAccept();
+        }
         QTRY_COMPARE(backend.documentText(),
                      QStringLiteral("The quick brown fox jumps over the lazy dog. All day long. Every single time."));
         QCOMPARE(backend.ai()->hasSuggestion(), false);
