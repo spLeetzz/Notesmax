@@ -296,17 +296,28 @@ bool foldedContains(const QString &haystack, const QString &needle) {
 }
 
 // One line of body around the query's first hit, ellipsised when long, for
-// the sidebar's search results. Empty when the query is not in the body.
-// The hit is found with the editor find's folding, so a plain needle still
-// snippets the line where its accented match sits; folded offsets are the
-// text's own UTF-16 offsets, so the line arithmetic below is unchanged.
+// the sidebar's search results. Empty when neither editor find nor a raw
+// case-insensitive contains finds the query. The hit is found with the
+// editor find's folding, so a plain needle still snippets the line where
+// its accented match sits; folded offsets are the text's own UTF-16
+// offsets, so the line arithmetic below is unchanged. On a finder miss
+// the raw line around the first raw hit is used instead (pinned
+// divergence, NFDFIX2 §4 / LONEMARKUX O3a: e.g. a lone combining mark
+// hits the vault probe but editor find misses it) — the snippet then
+// shows the containing line even though the editor cannot highlight
+// the needle there. Documented divergence, not vault≡editor agreement.
 QString searchSnippet(const QString &body, const QString &query) {
     if (query.isEmpty())
         return {};
     const QList<int> matches = MarkdownHighlighter::findMatches(body, query);
-    if (matches.isEmpty())
-        return {};
-    const int at = matches.first();
+    int at;
+    if (!matches.isEmpty()) {
+        at = matches.first();
+    } else {
+        at = body.indexOf(query, 0, Qt::CaseInsensitive);
+        if (at < 0)
+            return {};
+    }
     int lineStart = body.lastIndexOf(QLatin1Char('\n'), at) + 1;
     int lineEnd = body.indexOf(QLatin1Char('\n'), at);
     if (lineEnd < 0)

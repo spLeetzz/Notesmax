@@ -5756,8 +5756,9 @@ private slots:
         }
 
         // Pinned divergence: a lone combining mark hits the vault fast
-        // path (raw contains) while the NFC editor matcher misses it, so
-        // the snippet (finder-based) is empty.
+        // path (raw contains) while the NFC editor matcher misses it;
+        // the finder misses and the raw-line snippet (O3a) shows the
+        // containing line.
         const QString loneMark = QString(QChar(0x0301));
         QCOMPARE(MarkdownHighlighter::findMatches(QStringLiteral("a") + loneMark, loneMark),
                  QList<int>());
@@ -5766,16 +5767,18 @@ private slots:
         for (const QVariant &entry : markHits) {
             const QVariantMap map = entry.toMap();
             if (map.value(QStringLiteral("path")).toString() == QStringLiteral("Inbox/NfdTag.md"))
-                QCOMPARE(map.value(QStringLiteral("snippet")).toString(), QString());
+                QCOMPARE(map.value(QStringLiteral("snippet")).toString(),
+                         QStringLiteral("Body #cafe") + loneMark + QStringLiteral(" note"));
         }
 
         // Body-only pin: a page whose only mark is in body text (no tag)
-        // is still returned by the fast path, with an empty snippet.
-        writePage(QStringLiteral("Inbox/MarkOnly.md"),
-                  QStringLiteral("# MarkOnly\nbody a") + loneMark + QStringLiteral(" end\n"));
+        // is still returned by the fast path, with the raw line as snippet.
+        const QString markOnlyBody = QStringLiteral("# MarkOnly\nbody a") + loneMark + QStringLiteral(" end\n");
+        writePage(QStringLiteral("Inbox/MarkOnly.md"), markOnlyBody);
         QTest::qWait(5);
         vault.refresh();
         QVERIFY(pathsOf(vault.searchPages(loneMark)).contains(QStringLiteral("Inbox/MarkOnly.md")));
+        QCOMPARE(MarkdownHighlighter::findMatches(markOnlyBody, loneMark), QList<int>());
 
         // Snippet-term preference (O3b): entry lookup by path; mark queries
         // hit many accumulated pages, so never exact pathsOf equality here.
@@ -5787,6 +5790,16 @@ private slots:
             }
             return QVariantMap();
         };
+
+        // T1 isolated body pin: body-only mark hit, raw-line snippet.
+        {
+            const QVariantMap markOnly = entryOf(vault.searchPages(loneMark),
+                                                 QStringLiteral("Inbox/MarkOnly.md"));
+            QVERIFY(!markOnly.isEmpty());
+            QCOMPARE(markOnly.value(QStringLiteral("matchedIn")).toString(), QStringLiteral("body"));
+            QCOMPARE(markOnly.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("body a") + loneMark + QStringLiteral(" end"));
+        }
 
         writePage(QStringLiteral("Inbox/MultiTerm.md"),
                   QStringLiteral("# MultiTerm\nzebraword a") + loneMark + QStringLiteral("\n"));
@@ -5801,8 +5814,9 @@ private slots:
                      QStringLiteral("zebraword a") + loneMark);
         }
 
-        // Pre-O3a (O3b-only stage): the lone-mark term yields no snippet, so
-        // the zebraword term's line wins. Flips in the O3a stage (D1).
+        // D1 query-order pin: under O3a the first term's raw line wins
+        // (the lone-mark term snippets its containing line), not the
+        // zebraword line the O3b-only stage produced.
         writePage(QStringLiteral("Inbox/MultiLine.md"),
                   QStringLiteral("# MultiLine\na") + loneMark + QStringLiteral(" leadline\nzebraword secondline\n"));
         QTest::qWait(5);
@@ -5812,6 +5826,11 @@ private slots:
                                                   QStringLiteral("Inbox/MultiLine.md"));
             QVERIFY(!multiLine.isEmpty());
             QCOMPARE(multiLine.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("a") + loneMark + QStringLiteral(" leadline"));
+            const QVariantMap reversed = entryOf(vault.searchPages(QStringLiteral("zebraword ") + loneMark),
+                                                 QStringLiteral("Inbox/MultiLine.md"));
+            QVERIFY(!reversed.isEmpty());
+            QCOMPARE(reversed.value(QStringLiteral("snippet")).toString(),
                      QStringLiteral("zebraword secondline"));
         }
 
@@ -5829,6 +5848,101 @@ private slots:
             QVERIFY(!titleMark.isEmpty());
             QCOMPARE(titleMark.value(QStringLiteral("matchedIn")).toString(), QStringLiteral("title"));
             QCOMPARE(titleMark.value(QStringLiteral("snippet")).toString(), QStringLiteral("HeadingText"));
+        }
+
+        // T2 raw-line window >160: ellipsis arithmetic on the raw offset.
+        writePage(QStringLiteral("Inbox/LoneLong.md"),
+                  QStringLiteral("# LoneLong\n") + QString(100, QLatin1Char('x')) + QStringLiteral(" a")
+                      + loneMark + QStringLiteral(" ") + QString(100, QLatin1Char('y')) + QStringLiteral("\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        {
+            const QVariantMap loneLong = entryOf(vault.searchPages(loneMark),
+                                                 QStringLiteral("Inbox/LoneLong.md"));
+            QVERIFY(!loneLong.isEmpty());
+            const QString snippet = loneLong.value(QStringLiteral("snippet")).toString();
+            QCOMPARE(snippet.size(), 166);
+            QCOMPARE(snippet.at(63), QChar(0x0301));
+            QVERIFY(snippet.startsWith(QStringLiteral("...")));
+            QVERIFY(snippet.endsWith(QStringLiteral("...")));
+        }
+
+        // T3 aligned controls: finder hits snippet the original line.
+        QCOMPARE(MarkdownHighlighter::findMatches(markOnlyBody, QStringLiteral("a") + loneMark),
+                 QList<int>({16}));
+        QCOMPARE(MarkdownHighlighter::findMatches(markOnlyBody, QString(QChar(0x00E1))),
+                 QList<int>({16}));
+        {
+            const QVariantMap aligned = entryOf(vault.searchPages(QStringLiteral("a") + loneMark),
+                                                QStringLiteral("Inbox/MarkOnly.md"));
+            QVERIFY(!aligned.isEmpty());
+            QCOMPARE(aligned.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("body a") + loneMark + QStringLiteral(" end"));
+        }
+
+        // T4 non-composing contrast: q+mark does not compose, finder hits.
+        writePage(QStringLiteral("Inbox/ContrastQ.md"),
+                  QStringLiteral("# ContrastQ\nq") + loneMark + QStringLiteral(" tail\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        QCOMPARE(MarkdownHighlighter::findMatches(QStringLiteral("q") + loneMark, loneMark),
+                 QList<int>({1}));
+        {
+            const QVariantMap contrast = entryOf(vault.searchPages(loneMark),
+                                                 QStringLiteral("Inbox/ContrastQ.md"));
+            QVERIFY(!contrast.isEmpty());
+            QCOMPARE(contrast.value(QStringLiteral("matchedIn")).toString(), QStringLiteral("body"));
+            QCOMPARE(contrast.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("q") + loneMark + QStringLiteral(" tail"));
+        }
+
+        // T5 NFC-body asymmetry: precomposed á body misses the raw probe.
+        writePage(QStringLiteral("Inbox/NfcBody.md"),
+                  QStringLiteral("# NfcBody\n") + QString(QChar(0x00E1)) + QStringLiteral(" end\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        QVERIFY(!pathsOf(vault.searchPages(loneMark)).contains(QStringLiteral("Inbox/NfcBody.md")));
+        QCOMPARE(MarkdownHighlighter::findMatches(QString(QChar(0x00E1)) + QStringLiteral(" end"), loneMark),
+                 QList<int>());
+
+        // T6 mark-leading needle: finder misses, raw line snippets.
+        writePage(QStringLiteral("Inbox/MarkLead.md"),
+                  QStringLiteral("# MarkLead\na") + loneMark + QStringLiteral("b end\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        QCOMPARE(MarkdownHighlighter::findMatches(QStringLiteral("a") + loneMark + QStringLiteral("b end"),
+                                                  loneMark + QStringLiteral("b")),
+                 QList<int>());
+        {
+            const QVariantMap markLead = entryOf(vault.searchPages(loneMark + QStringLiteral("b")),
+                                                 QStringLiteral("Inbox/MarkLead.md"));
+            QVERIFY(!markLead.isEmpty());
+            QCOMPARE(markLead.value(QStringLiteral("matchedIn")).toString(), QStringLiteral("body"));
+            QCOMPARE(markLead.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("a") + loneMark + QStringLiteral("b end"));
+        }
+
+        // T9 negation discriminator: the raw boolean is untouched by O3.
+        QVERIFY(pathsOf(vault.searchPages(QStringLiteral("zebraword")))
+                    .contains(QStringLiteral("Inbox/MultiTerm.md")));
+        QVERIFY(!pathsOf(vault.searchPages(QStringLiteral("zebraword -") + loneMark))
+                     .contains(QStringLiteral("Inbox/MultiTerm.md")));
+
+        // T11 scoped term claims the body snippet: title matches via the
+        // mark-bearing page name, body line carries the mark, so the
+        // scoped term claims the snippet slot and the title fallback is
+        // suppressed exactly as before O3.
+        writePage(QStringLiteral("Inbox/A") + loneMark + QStringLiteral("Both.md"),
+                  QStringLiteral("# HeadingWord\na") + loneMark + QStringLiteral(" bodyline\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        {
+            const QVariantMap both = entryOf(vault.searchPages(QStringLiteral("title:") + loneMark),
+                                             QStringLiteral("Inbox/A") + loneMark + QStringLiteral("Both.md"));
+            QVERIFY(!both.isEmpty());
+            QCOMPARE(both.value(QStringLiteral("matchedIn")).toString(), QStringLiteral("title"));
+            QCOMPARE(both.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("a") + loneMark + QStringLiteral(" bodyline"));
         }
 
         // History snapshots capture pre-edit bytes and restore brings them back.

@@ -68,8 +68,12 @@ public:
     // and "-<term>" negates a term (including a scoped one); any other
     // "word:value" token is a literal term. Quoting is not supported. Each
     // result is a page map like the ones in collections, plus "snippet" and
-    // "matchedIn" ("title", "tag", "path" or "body"). Title matches rank
-    // first, then tags, paths, bodies.
+    // "matchedIn" ("title", "tag", "path" or "body"). A term that hits the
+    // raw body probe but not editor find (needle split inside a grapheme
+    // NFC composes across, e.g. a lone combining mark; NFDFIX2 §4) still
+    // returns the page, with the containing line as its snippet; editor
+    // find misses that needle. Title matches rank first, then tags,
+    // paths, bodies.
     Q_INVOKABLE QVariantList searchPages(const QString &query);
     // Page maps for one tag; the tag may be given with or without a leading
     // '#', and matching is case-insensitive. Matching rolls up nested tags:
