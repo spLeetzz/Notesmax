@@ -776,6 +776,18 @@ class PageSearchTest {
     }
 
     @Test
+    fun expansionBodySnippetsOriginalCharForDecomposedNeedle() {
+        // S6 (expansion direction): the single-char body NFC-expands to
+        // two units; the hit maps back to the original char line.
+        // Today (pre-P1) the snippet is "".
+        val page = snapshot("Inbox/Expansion.md", "Expansion", "Inbox", "\u0958\n", 100)
+        val hits = search(listOf(page), "\u0915\u093C")
+        assertEquals(listOf("Inbox/Expansion.md"), paths(hits))
+        assertEquals(listOf("body"), matchedIn(hits))
+        assertEquals("\u0958", hits.single().snippet)
+    }
+
+    @Test
     fun snippetAlwaysDerivedFromOriginalBody() {
         // E5 sweep: every snippet is empty or an original-line substring.
         val pairs = listOf(
