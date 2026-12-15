@@ -146,6 +146,16 @@ class MarkdownScanTest {
         // Supplementary-plane combining mark U+E0100 continues the tag too.
         val astralTag = "cafe" + String(Character.toChars(0xE0100))
         assertEquals(listOf(astralTag), MarkdownScan.extractTags("say #$astralTag now"))
+        // Mid-tag astral Mn, astral Mc, and non-mark truncation.
+        val midTag = "ta" + String(Character.toChars(0x16AF0)) + "ra"
+        assertEquals(listOf(midTag), MarkdownScan.extractTags("say #$midTag now"))
+        val mcTag = "cafe" + String(Character.toChars(0x1D165))
+        assertEquals(listOf(mcTag), MarkdownScan.extractTags("say #$mcTag now"))
+        val grin = String(Character.toChars(0x1F600))
+        assertEquals(listOf("ab"), MarkdownScan.extractTags("say #ab${grin}cd now"))
+        // An astral mark cannot start a tag; a lone surrogate never continues it.
+        assertEquals(listOf("ok"), MarkdownScan.extractTags("#" + String(Character.toChars(0xE0100)) + "cafe #ok"))
+        assertEquals(listOf("ab"), MarkdownScan.extractTags("say #ab" + 0xD800.toChar() + "cd now"))
     }
 
     @Test

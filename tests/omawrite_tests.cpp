@@ -5659,6 +5659,102 @@ private slots:
         QCOMPARE(pathsOf(vault.pagesForTag(astralTag)),
                  QStringList({QStringLiteral("Inbox/AstralTag.md")}));
 
+        // Supplementary-plane rows (SUPPIMPL §7.2): mid-tag, Mc,
+        // consecutive, BMP-to-astral, trim-at-pair, separator edge,
+        // astral-cannot-start, non-mark truncation, astral-letter
+        // residual (Option A), EOF-adjacent pair, and tag-scope search.
+        const auto astral = [](char32_t cp) {
+            return QString(QChar::highSurrogate(cp)) + QChar::lowSurrogate(cp);
+        };
+        const QString vs17 = astral(0xE0100);
+        const QString vs18 = astral(0xE0101);
+        const QString bassa = astral(0x16AF0);
+        const QString musicalMc = astral(0x1D165);
+        const QString grin = astral(0x1F600);
+        const QString deseret = astral(0x10400);
+        const QString cjk = astral(0x20000);
+        const auto suppPage = [&](const QString &name, const QString &bodyTag) {
+            writePage(QStringLiteral("Inbox/") + name + QStringLiteral(".md"),
+                      QStringLiteral("# ") + name + QStringLiteral("\nBody #") + bodyTag
+                          + QStringLiteral(" end\n"));
+            QTest::qWait(5);
+            vault.refresh();
+            return QStringLiteral("Inbox/") + name + QStringLiteral(".md");
+        };
+        const auto sawTag = [&](const QString &tag) {
+            for (const QVariant &entry : vault.tags()) {
+                if (entry.toMap().value(QStringLiteral("tag")).toString()
+                    == QStringLiteral("#") + tag)
+                    return true;
+            }
+            return false;
+        };
+        {
+            const QString page = suppPage(QStringLiteral("SuppS2"), QStringLiteral("ta") + bassa + QStringLiteral("ra"));
+            QCOMPARE(pathsOf(vault.pagesForTag(QStringLiteral("ta") + bassa + QStringLiteral("ra"))), QStringList({page}));
+            QVERIFY(sawTag(QStringLiteral("ta") + bassa + QStringLiteral("ra")));
+        }
+        {
+            const QString page = suppPage(QStringLiteral("SuppS3"), QStringLiteral("cafe") + musicalMc);
+            QCOMPARE(pathsOf(vault.pagesForTag(QStringLiteral("cafe") + musicalMc)), QStringList({page}));
+            QVERIFY(sawTag(QStringLiteral("cafe") + musicalMc));
+        }
+        {
+            const QString page = suppPage(QStringLiteral("SuppS4"), QStringLiteral("a") + vs17 + vs18);
+            QCOMPARE(pathsOf(vault.pagesForTag(QStringLiteral("a") + vs17 + vs18)), QStringList({page}));
+        }
+        {
+            const QString both = QStringLiteral("cafe") + QChar(0x0301) + vs17;
+            const QString page = suppPage(QStringLiteral("SuppS4b"), both);
+            QCOMPARE(pathsOf(vault.pagesForTag(both)), QStringList({page}));
+        }
+        {
+            const QString page = suppPage(QStringLiteral("SuppS5"), QStringLiteral("cafe") + vs17 + QStringLiteral("-"));
+            QVERIFY(pathsOf(vault.pagesForTag(QStringLiteral("cafe") + vs17)).contains(page));
+        }
+        {
+            const QString page = suppPage(QStringLiteral("SuppS7"), QStringLiteral("a-") + vs17);
+            QCOMPARE(pathsOf(vault.pagesForTag(QStringLiteral("a-") + vs17)), QStringList({page}));
+        }
+        {
+            const QString page = suppPage(QStringLiteral("SuppS6"), vs17 + QStringLiteral("cafe #ok"));
+            QCOMPARE(pathsOf(vault.pagesForTag(vs17 + QStringLiteral("cafe"))), QStringList());
+            QVERIFY(pathsOf(vault.pagesForTag(QStringLiteral("ok"))).contains(page));
+        }
+        {
+            const QString page = suppPage(QStringLiteral("SuppS9"),
+                                          QStringLiteral("ab") + grin + QStringLiteral("cd"));
+            QVERIFY(pathsOf(vault.pagesForTag(QStringLiteral("ab"))).contains(page));
+            QCOMPARE(pathsOf(vault.pagesForTag(QStringLiteral("ab") + grin + QStringLiteral("cd"))),
+                     QStringList());
+        }
+        {
+            const QString page = suppPage(QStringLiteral("SuppS10"),
+                                          QStringLiteral("ab") + deseret + QStringLiteral("cd"));
+            QVERIFY(pathsOf(vault.pagesForTag(QStringLiteral("ab"))).contains(page));
+            const QString cjkPage = suppPage(QStringLiteral("SuppS10b"), cjk + QStringLiteral(" x"));
+            QCOMPARE(pathsOf(vault.pagesForTag(cjk)), QStringList());
+            QVERIFY(!pathsOf(vault.pagesForTag(cjk)).contains(cjkPage));
+        }
+        {
+            writePage(QStringLiteral("Inbox/SuppEof.md"),
+                      QStringLiteral("# SuppEof\nBody #") + astralTag);
+            QTest::qWait(5);
+            vault.refresh();
+            QVERIFY(pathsOf(vault.pagesForTag(astralTag)).contains(QStringLiteral("Inbox/SuppEof.md")));
+        }
+        {
+            const QVariantList tagHits = vault.searchPages(QStringLiteral("tag:") + astralTag);
+            QVERIFY(pathsOf(tagHits).contains(QStringLiteral("Inbox/AstralTag.md")));
+            bool matchedInTag = false;
+            for (const QVariant &entry : tagHits) {
+                const QVariantMap map = entry.toMap();
+                if (map.value(QStringLiteral("path")).toString() == QStringLiteral("Inbox/AstralTag.md"))
+                    matchedInTag = map.value(QStringLiteral("matchedIn")).toString() == QStringLiteral("tag");
+            }
+            QVERIFY(matchedInTag);
+        }
+
         // Pinned divergence: a lone combining mark hits the vault fast
         // path (raw contains) while the NFC editor matcher misses it, so
         // the snippet (finder-based) is empty.
@@ -5666,8 +5762,12 @@ private slots:
         QCOMPARE(MarkdownHighlighter::findMatches(QStringLiteral("a") + loneMark, loneMark),
                  QList<int>());
         const QVariantList markHits = vault.searchPages(loneMark);
-        QCOMPARE(pathsOf(markHits), QStringList({QStringLiteral("Inbox/NfdTag.md")}));
-        QCOMPARE(markHits.first().toMap().value(QStringLiteral("snippet")).toString(), QString());
+        QVERIFY(pathsOf(markHits).contains(QStringLiteral("Inbox/NfdTag.md")));
+        for (const QVariant &entry : markHits) {
+            const QVariantMap map = entry.toMap();
+            if (map.value(QStringLiteral("path")).toString() == QStringLiteral("Inbox/NfdTag.md"))
+                QCOMPARE(map.value(QStringLiteral("snippet")).toString(), QString());
+        }
 
         // Body-only pin: a page whose only mark is in body text (no tag)
         // is still returned by the fast path, with an empty snippet.
