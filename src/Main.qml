@@ -1566,7 +1566,7 @@ ApplicationWindow {
                     // A provisional suggestion is still streaming: flicking
                     // it must neither accept a partial nor burn cooldown.
                     var canAccept = aiGhostLayer.activeGhost && !backend.ai.provisional;
-                    var canUndo = canUndoLastAiAccept();
+                    var canUndo = !backend.ai.provisional && canUndoLastAiAccept();
                     if (!backend.ai.mouseFlickAccept || (!canAccept && !canUndo)) {
                         resetAiMouseFlick();
                         return;
@@ -2053,6 +2053,14 @@ ApplicationWindow {
                         : ({ firstLine: "", rest: "" })
                     visible: activeGhost
                     onActiveGhostChanged: editor.resetAiMouseFlick()
+
+                    Connections {
+                        target: backend.ai
+                        function onProvisionalChanged() {
+                            if (!backend.ai.provisional)
+                                editor.resetAiMouseFlick();
+                        }
+                    }
 
                     Text {
                         id: aiGhostFirstLine

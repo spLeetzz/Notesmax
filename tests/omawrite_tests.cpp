@@ -5505,6 +5505,24 @@ private slots:
         }
         QVERIFY(sawIdeasTag);
 
+        // An NFD-accented tag mints whole: the combining mark continues the
+        // tag instead of truncating it at the mark ("cafe", not "café").
+        const QString nfdTag = QStringLiteral("cafe") + QChar(0x0301);
+        writePage(QStringLiteral("Inbox/NfdTag.md"),
+                  QStringLiteral("# NfdTag\nBody #") + nfdTag + QStringLiteral(" note\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        bool sawNfdTag = false;
+        for (const QVariant &entry : vault.tags()) {
+            if (entry.toMap().value(QStringLiteral("tag")).toString()
+                == QStringLiteral("#") + nfdTag) {
+                sawNfdTag = true;
+            }
+        }
+        QVERIFY(sawNfdTag);
+        QCOMPARE(pathsOf(vault.pagesForTag(nfdTag)),
+                 QStringList({QStringLiteral("Inbox/NfdTag.md")}));
+
         // History snapshots capture pre-edit bytes and restore brings them back.
         vault.snapshotForHistory(QStringLiteral("Inbox/Alpha.md"));
         const QVariantList hist = vault.pageHistory(QStringLiteral("Inbox/Alpha.md"));

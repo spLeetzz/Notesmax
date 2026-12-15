@@ -119,7 +119,8 @@ QString stripFencedCodeBlocks(const QString &text) {
 
 // #tags in already fence-stripped text. A tag starts at a '#' that begins the
 // text or follows whitespace and is followed by a letter, digit or '_', and
-// continues over letters, digits and '_', '-' and '/'. Trailing '-' and '/'
+// continues over letters, digits and '_', '-' and '/', and combining marks
+// (so an NFD-accented tag is not truncated at the mark). Trailing '-' and '/'
 // are not part of the tag. So "## Heading" mints nothing (the second '#' does
 // not follow whitespace), a URL fragment "page.md#section" mints nothing, and
 // a heading line's own trailing "#tag" counts like any other text. Tags are
@@ -131,7 +132,11 @@ QStringList extractTags(const QString &text) {
         return c.isLetterOrNumber() || c == QLatin1Char('_');
     };
     const auto isTagChar = [&isTagStart](const QChar &c) {
-        return isTagStart(c) || c == QLatin1Char('-') || c == QLatin1Char('/');
+        return isTagStart(c) || c == QLatin1Char('-') || c == QLatin1Char('/')
+            || (c.unicode() > 127
+                && (c.category() == QChar::Mark_NonSpacing
+                    || c.category() == QChar::Mark_SpacingCombining
+                    || c.category() == QChar::Mark_Enclosing));
     };
     for (qsizetype i = 0; i < text.size(); ++i) {
         if (text.at(i) != QLatin1Char('#') || (i > 0 && !text.at(i - 1).isSpace()))

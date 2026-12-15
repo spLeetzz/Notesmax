@@ -58,7 +58,8 @@ object MarkdownScan {
     /**
      * `#tags` in already fence-stripped text. A tag starts at a `#` that
      * begins the text or follows whitespace and is followed by a letter,
-     * digit or `_`, and continues over letters, digits and `_`, `-` and `/`.
+     * digit or `_`, and continues over letters, digits and `_`, `-` and `/`,
+     * and combining marks (so an NFD-accented tag is not truncated at the mark).
      * Trailing `-` and `/` are not part of the tag. So `## Heading` mints
      * nothing (the second `#` does not follow whitespace), a URL fragment
      * `page.md#section` mints nothing, and a heading line's own trailing
@@ -98,7 +99,15 @@ object MarkdownScan {
     private fun isTagStart(c: Char): Boolean = c.isLetterOrDigit() || c == '_'
 
     private fun isTagChar(c: Char): Boolean =
-        isTagStart(c) || c == '-' || c == '/'
+        isTagStart(c) || c == '-' || c == '/' || isCombiningMark(c)
+
+    private fun isCombiningMark(c: Char): Boolean {
+        if (c.code <= 127) return false
+        val type = Character.getType(c)
+        return type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt() ||
+            type == Character.ENCLOSING_MARK.toInt()
+    }
 
     /**
      * Raw link targets in fence-stripped text: `[[Target]]` and
