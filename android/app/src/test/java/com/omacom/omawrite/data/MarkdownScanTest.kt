@@ -138,6 +138,14 @@ class MarkdownScanTest {
     }
 
     @Test
+    fun extractTagsNfdCombiningMarkContinuesTag() {
+        // "cafe" + combining acute (NFD): the mark continues the tag
+        // instead of truncating it to "cafe".
+        val nfdTag = "cafe" + 0x0301.toChar()
+        assertEquals(listOf(nfdTag), MarkdownScan.extractTags("say #$nfdTag now"))
+    }
+
+    @Test
     fun extractTagsFencedCodeExcludedViaStripComposition() {
         val stripped = MarkdownScan.stripFencedCodeBlocks(
             "kept #kept\n```\n#fenced\n```\nalso #also",
