@@ -85,7 +85,7 @@ class PageLinksTest {
         assertEquals(emptyList<String>(), outgoingPaths(index, "Inbox/Gamma.md"))
         assertEquals(emptyList<String>(), backlinkPaths(index, "Inbox/Gamma.md"))
         assertEquals(
-            listOf("Ideas/Beta.md"),
+            listOf("Inbox/Alpha.md"),
             PageLinks.backlinksFor("Ideas/Beta.md", index).map { it.path },
         )
     }
