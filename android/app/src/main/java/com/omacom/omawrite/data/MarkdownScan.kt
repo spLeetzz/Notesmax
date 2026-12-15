@@ -59,7 +59,8 @@ object MarkdownScan {
      * `#tags` in already fence-stripped text. A tag starts at a `#` that
      * begins the text or follows whitespace and is followed by a letter,
      * digit or `_`, and continues over letters, digits and `_`, `-` and `/`,
-     * and combining marks (so an NFD-accented tag is not truncated at the mark).
+     * and combining marks — BMP and supplementary-plane alike, so an
+     * NFD-accented or astrally-marked tag is not truncated at the mark.
      * Trailing `-` and `/` are not part of the tag. So `## Heading` mints
      * nothing (the second `#` does not follow whitespace), a URL fragment
      * `page.md#section` mints nothing, and a heading line's own trailing
@@ -81,7 +82,27 @@ object MarkdownScan {
                 ++i
                 continue
             }
-            while (end < strippedText.length && isTagChar(strippedText[end])) ++end
+            while (end < strippedText.length) {
+                val c = strippedText[end]
+                if (isTagChar(c)) {
+                    ++end
+                    continue
+                }
+                // Supplementary-plane combining mark (one surrogate pair):
+                // decode it as a code point, continue only for marks.
+                if (c.isHighSurrogate() && end + 1 < strippedText.length &&
+                    strippedText[end + 1].isLowSurrogate()) {
+                    val type = Character.getType(
+                        Character.codePointAt(strippedText, end))
+                    if (type == Character.NON_SPACING_MARK.toInt() ||
+                        type == Character.COMBINING_SPACING_MARK.toInt() ||
+                        type == Character.ENCLOSING_MARK.toInt()) {
+                        end += 2
+                        continue
+                    }
+                }
+                break
+            }
             while (end > i + 1 &&
                 (strippedText[end - 1] == '-' || strippedText[end - 1] == '/')
             ) {

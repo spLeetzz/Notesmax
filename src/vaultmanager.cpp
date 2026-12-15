@@ -119,8 +119,9 @@ QString stripFencedCodeBlocks(const QString &text) {
 
 // #tags in already fence-stripped text. A tag starts at a '#' that begins the
 // text or follows whitespace and is followed by a letter, digit or '_', and
-// continues over letters, digits and '_', '-' and '/', and combining marks
-// (so an NFD-accented tag is not truncated at the mark). Trailing '-' and '/'
+// continues over letters, digits and '_', '-' and '/', and combining
+// marks — BMP and supplementary-plane alike, so an NFD-accented or
+// astrally-marked tag is not truncated at the mark. Trailing '-' and '/'
 // are not part of the tag. So "## Heading" mints nothing (the second '#' does
 // not follow whitespace), a URL fragment "page.md#section" mints nothing, and
 // a heading line's own trailing "#tag" counts like any other text. Tags are
@@ -144,8 +145,27 @@ QStringList extractTags(const QString &text) {
         qsizetype end = i + 1;
         if (end >= text.size() || !isTagStart(text.at(end)))
             continue;
-        while (end < text.size() && isTagChar(text.at(end)))
-            ++end;
+        while (end < text.size()) {
+            const QChar c = text.at(end);
+            if (isTagChar(c)) {
+                ++end;
+                continue;
+            }
+            // Supplementary-plane combining mark (one surrogate pair):
+            // decode the pair and continue only if it is a Mark.
+            if (c.isHighSurrogate() && end + 1 < text.size()
+                && text.at(end + 1).isLowSurrogate()) {
+                const char32_t cp = QChar::surrogateToUcs4(c, text.at(end + 1));
+                const QChar::Category cat = QChar::category(cp);
+                if (cat == QChar::Mark_NonSpacing
+                    || cat == QChar::Mark_SpacingCombining
+                    || cat == QChar::Mark_Enclosing) {
+                    end += 2;
+                    continue;
+                }
+            }
+            break;
+        }
         while (end > i + 1 && (text.at(end - 1) == QLatin1Char('-') || text.at(end - 1) == QLatin1Char('/')))
             --end;
         const QString tag = text.mid(i + 1, end - i - 1);

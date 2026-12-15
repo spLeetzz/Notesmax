@@ -5648,6 +5648,17 @@ private slots:
         QCOMPARE(pathsOf(vault.pagesForTag(nfdTag)),
                  QStringList({QStringLiteral("Inbox/NfdTag.md")}));
 
+        // A supplementary-plane combining mark (U+E0100, surrogate pair)
+        // likewise continues the tag instead of truncating it.
+        const QString astralMark = QString() + QChar(0xDB40) + QChar(0xDD00);
+        const QString astralTag = QStringLiteral("cafe") + astralMark;
+        writePage(QStringLiteral("Inbox/AstralTag.md"),
+                  QStringLiteral("# AstralTag\nBody #") + astralTag + QStringLiteral(" note\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        QCOMPARE(pathsOf(vault.pagesForTag(astralTag)),
+                 QStringList({QStringLiteral("Inbox/AstralTag.md")}));
+
         // Pinned divergence: a lone combining mark hits the vault fast
         // path (raw contains) while the NFC editor matcher misses it, so
         // the snippet (finder-based) is empty.
