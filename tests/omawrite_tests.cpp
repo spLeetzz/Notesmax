@@ -5235,6 +5235,192 @@ private slots:
         backend.ai()->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }
 
+    // F2 (GHOSTF2AMEND Variant B): the flick anchor seeded during a
+    // provisional stream must be cleared by onProvisionalChanged when
+    // the stream settles, before any new mouse move — otherwise the
+    // first post-final traverse inherits the stale anchor and accepts.
+    void aiGhostFlickAnchorResetsOnProvisionalCleared() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        QTcpSocket *heldSock = nullptr;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &completionRequests, &heldSock]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                if (buf->mid(headerEnd + 4).size() < contentLength)
+                    return;
+                const int requestNumber = ++completionRequests;
+                if (requestNumber == 1) {
+                    const QJsonObject respObj{
+                        {QStringLiteral("choices"), QJsonArray{
+                            QJsonObject{{QStringLiteral("message"), QJsonObject{
+                                {QStringLiteral("role"), QStringLiteral("assistant")},
+                                {QStringLiteral("content"), QStringLiteral("fox jumps over the lazy dog.")},
+                            }}},
+                        }},
+                    };
+                    const QByteArray payload = QJsonDocument(respObj).toJson(QJsonDocument::Compact);
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                // Request 2: held stream — first chunk now, rest on release.
+                sock->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                sock->write(R"(data: {"choices":[{"delta":{"content":"still streaming"}}]})" "\n\n");
+                sock->flush();
+                heldSock = sock;
+                delete buf;
+            });
+        });
+
+        const auto releaseHeldStream = [&]() {
+            QVERIFY(heldSock);
+            heldSock->write(R"(data: {"choices":[{"delta":{"content":" onward"}}]})" "\n\n");
+            heldSock->flush();
+            heldSock->write("data: [DONE]\n\n");
+            heldSock->flush();
+            heldSock->disconnectFromHost();
+            heldSock = nullptr;
+        };
+
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        Backend backend;
+        backend.ai()->setDebounceMs(15);
+        backend.ai()->configure(true, baseUrl, QStringLiteral("sk-inline"),
+                                QStringLiteral("fast-writer-model"));
+        backend.ai()->setMouseFlickAccept(true);
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->resize(1280, 800);
+
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        QVERIFY(QMetaObject::invokeMethod(editor, "forceActiveFocus"));
+        QTRY_VERIFY(editor->hasActiveFocus());
+
+        const auto typeText = [window](const QByteArray &text) {
+            for (char ch : text)
+                QTest::keyClick(window, ch);
+        };
+
+        // Leg 0: undoable accept by Tab (no flick cooldown is burned).
+        typeText("The quick brown ");
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral("fox jumps over the lazy dog."));
+        QTRY_VERIFY(!backend.ai()->provisional());
+        QCOMPARE(completionRequests, 1);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QCOMPARE(backend.documentText(), QStringLiteral("The quick brown fox jumps over the lazy dog."));
+        QCOMPARE(editor->property("lastAiAcceptText").toString(),
+                 QStringLiteral("fox jumps over the lazy dog."));
+        QCOMPARE(editor->property("lastAiAcceptEnd").toInt(),
+                 QStringLiteral("The quick brown fox jumps over the lazy dog.").size());
+        QVERIFY(backend.ai()->mouseFlickAccept());
+        const double flickCooldownBefore = editor->property("aiFlickCooldownUntil").toDouble();
+        QCOMPARE(flickCooldownBefore, 0.0);
+
+        // Leg 1: held provisional ghost at the same caret.
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier);
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" still streaming"));
+        QVERIFY(backend.ai()->provisional());
+        QCOMPARE(completionRequests, 2);
+        auto *ghostLayer = window->findChild<QQuickItem *>(QStringLiteral("aiGhostLayer"));
+        QVERIFY(ghostLayer);
+        QTRY_VERIFY(ghostLayer->property("activeGhost").toBool());
+        QTRY_VERIFY(editor->property("width").toDouble() > 380);
+
+        const QPointF editorOrigin = editor->mapToScene(QPointF(0, 0));
+        const int y = qRound(editorOrigin.y() + 24);
+        const int x0 = qRound(editorOrigin.x() + 140);
+
+        // Variant B: seed the flick state a provisional traverse leaves.
+        editor->setProperty("aiFlickStartX", 140.0);
+        editor->setProperty("aiFlickStartY", 24.0);
+        editor->setProperty("aiFlickLastX", 190.0);
+        editor->setProperty("aiFlickDir", 1);
+        editor->setProperty("aiFlickStartMs",
+                            static_cast<double>(QDateTime::currentMSecsSinceEpoch()));
+        QCOMPARE(editor->property("aiFlickStartX").toDouble(), 140.0);
+        QCOMPARE(editor->property("aiFlickDir").toInt(), 1);
+        QVERIFY(editor->property("aiFlickStartMs").toDouble() > 0.0);
+
+        // Settle with zero mouse events; F2 clears the anchor directly.
+        releaseHeldStream();
+        QTRY_COMPARE(backend.ai()->suggestion(), QStringLiteral(" still streaming onward"));
+        QTRY_VERIFY(!backend.ai()->provisional());
+        QTRY_VERIFY(!backend.ai()->loading());
+        QVERIFY(ghostLayer->property("activeGhost").toBool());
+        QCOMPARE(editor->property("aiFlickStartX").toDouble(), -1.0);
+        QCOMPARE(editor->property("aiFlickStartY").toDouble(), -1.0);
+        QCOMPARE(editor->property("aiFlickLastX").toDouble(), -1.0);
+        QCOMPARE(editor->property("aiFlickDir").toInt(), 0);
+        QCOMPARE(editor->property("aiFlickStartMs").toDouble(), 0.0);
+
+        // One post-final move only re-anchors (dx vs reset anchor is nil).
+        QTest::mouseMove(window, QPoint(x0 + 140, y));
+        QCOMPARE(backend.documentText(), QStringLiteral("The quick brown fox jumps over the lazy dog."));
+        QVERIFY(backend.ai()->hasSuggestion());
+        QCOMPARE(backend.ai()->suggestion(), QStringLiteral(" still streaming onward"));
+        QCOMPARE(editor->property("aiFlickCooldownUntil").toDouble(), flickCooldownBefore);
+        QCOMPARE(editor->property("lastAiAcceptText").toString(),
+                 QStringLiteral("fox jumps over the lazy dog."));
+        QCOMPARE(editor->property("aiFlickStartX").toDouble(), 280.0);
+
+        // Positive control: a fresh >=80px traverse accepts.
+        QTest::mouseMove(window, QPoint(x0 + 230, y));
+        QTRY_COMPARE(backend.documentText(),
+                     QStringLiteral("The quick brown fox jumps over the lazy dog. still streaming onward"));
+        QCOMPARE(backend.ai()->hasSuggestion(), false);
+        QVERIFY(editor->property("aiFlickCooldownUntil").toDouble() > flickCooldownBefore);
+
+        backend.ai()->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
     void aiSanitizesOverlapsReasoningTagsAndSentenceCap() {
         QCOMPARE(AiCompleter::sanitizeSuggestion(
                      QStringLiteral("<think>hmm</think> going to the store. Then we walked home."),
