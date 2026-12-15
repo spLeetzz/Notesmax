@@ -911,6 +911,23 @@ private slots:
         QCOMPARE(firstMatch.value(QStringLiteral("start")).toInt(), 0);
         QCOMPARE(firstMatch.value(QStringLiteral("length")).toInt(), 5);
 
+        // Mixed NFC + NFD occurrences carry per-match original spans.
+        editor->setProperty("text", QStringLiteral("țara ") + nfdTara);
+        searchField->setProperty("text", QStringLiteral("țara"));
+        QMetaObject::invokeMethod(window, "flushSearch");
+        QCOMPARE(window->property("searchMatches").toList().size(), 2);
+        QCOMPARE(window->property("searchMatches").toList().at(0).toMap().value(QStringLiteral("start")).toInt(), 0);
+        QCOMPARE(window->property("searchMatches").toList().at(0).toMap().value(QStringLiteral("length")).toInt(), 4);
+        QCOMPARE(window->property("searchMatches").toList().at(1).toMap().value(QStringLiteral("start")).toInt(), 5);
+        QCOMPARE(window->property("searchMatches").toList().at(1).toMap().value(QStringLiteral("length")).toInt(), 5);
+
+        // Reverse navigation: an NFD query on NFC text selects only the
+        // 4-unit match, leaving the following character unselected.
+        editor->setProperty("text", QStringLiteral("țara!"));
+        searchField->setProperty("text", nfdTara);
+        QMetaObject::invokeMethod(window, "flushSearch");
+        QCOMPARE(editor->property("selectedText").toString(), QStringLiteral("țara"));
+
         editor->setProperty("text", nfdTara + QStringLiteral(" ") + nfdTara);
         searchField->setProperty("text", QStringLiteral("tara"));
         replaceField->setProperty("text", QStringLiteral("x"));
@@ -933,6 +950,15 @@ private slots:
         replaceField->setProperty("text", QStringLiteral("x"));
         QMetaObject::invokeMethod(replaceAllButton, "clicked");
         QCOMPARE(editor->property("text").toString(), QStringLiteral("xx\nx yy\nx"));
+
+        // Single-line cross-form replace-all, undone in one step.
+        editor->setProperty("text", nfdTara + QStringLiteral(" ") + nfdTara);
+        searchField->setProperty("text", QStringLiteral("tara"));
+        replaceField->setProperty("text", QStringLiteral("x"));
+        QMetaObject::invokeMethod(replaceAllButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("x x"));
+        QMetaObject::invokeMethod(editor, "undo");
+        QCOMPARE(editor->property("text").toString(), nfdTara + QStringLiteral(" ") + nfdTara);
     }
 
     void refreshesSearchMatchesWhenOpeningAFile() {
@@ -1053,6 +1079,25 @@ private slots:
         QCOMPARE(mixedFormats.at(2).fontPointSize(), 1.0);
         QVERIFY(mixedFormats.at(3).fontItalic());
         QVERIFY(mixedFormats.at(3).hasProperty(QTextFormat::BackgroundBrush));
+
+        // Cross-form spans paint exactly the original units: the full
+        // 5-unit NFD match paints (mark included) and stops before "!",
+        // and the 4-unit NFC match against an NFD query does not
+        // overpaint the following character.
+        const QString nfdTara = QStringLiteral("t") + QChar(0x0326) + QStringLiteral("ara");
+        const auto nfdFormats = formatsWithSearch(nfdTara + QStringLiteral("!"), QStringLiteral("tara"));
+        QCOMPARE(nfdFormats.size(), 6);
+        for (int i = 0; i < 5; ++i)
+            QVERIFY2(nfdFormats.at(i).hasProperty(QTextFormat::BackgroundBrush),
+                     qPrintable(QStringLiteral("NFD unit %1 unpainted").arg(i)));
+        QVERIFY(!nfdFormats.at(5).hasProperty(QTextFormat::BackgroundBrush));
+
+        const auto nfcFormats = formatsWithSearch(QStringLiteral("țara!"), nfdTara);
+        QCOMPARE(nfcFormats.size(), 5);
+        for (int i = 0; i < 4; ++i)
+            QVERIFY2(nfcFormats.at(i).hasProperty(QTextFormat::BackgroundBrush),
+                     qPrintable(QStringLiteral("NFC unit %1 unpainted").arg(i)));
+        QVERIFY(!nfcFormats.at(4).hasProperty(QTextFormat::BackgroundBrush));
     }
 
     void handlesDetachedDocumentInHighlighter() {
@@ -5612,6 +5657,14 @@ private slots:
         const QVariantList markHits = vault.searchPages(loneMark);
         QCOMPARE(pathsOf(markHits), QStringList({QStringLiteral("Inbox/NfdTag.md")}));
         QCOMPARE(markHits.first().toMap().value(QStringLiteral("snippet")).toString(), QString());
+
+        // Body-only pin: a page whose only mark is in body text (no tag)
+        // is still returned by the fast path, with an empty snippet.
+        writePage(QStringLiteral("Inbox/MarkOnly.md"),
+                  QStringLiteral("# MarkOnly\nbody a") + loneMark + QStringLiteral(" end\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        QVERIFY(pathsOf(vault.searchPages(loneMark)).contains(QStringLiteral("Inbox/MarkOnly.md")));
 
         // History snapshots capture pre-edit bytes and restore brings them back.
         vault.snapshotForHistory(QStringLiteral("Inbox/Alpha.md"));
