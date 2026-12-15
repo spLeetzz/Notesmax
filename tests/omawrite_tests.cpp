@@ -5777,6 +5777,60 @@ private slots:
         vault.refresh();
         QVERIFY(pathsOf(vault.searchPages(loneMark)).contains(QStringLiteral("Inbox/MarkOnly.md")));
 
+        // Snippet-term preference (O3b): entry lookup by path; mark queries
+        // hit many accumulated pages, so never exact pathsOf equality here.
+        const auto entryOf = [](const QVariantList &list, const QString &path) {
+            for (const QVariant &entry : list) {
+                const QVariantMap map = entry.toMap();
+                if (map.value(QStringLiteral("path")).toString() == path)
+                    return map;
+            }
+            return QVariantMap();
+        };
+
+        writePage(QStringLiteral("Inbox/MultiTerm.md"),
+                  QStringLiteral("# MultiTerm\nzebraword a") + loneMark + QStringLiteral("\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        {
+            const QVariantMap multi = entryOf(vault.searchPages(loneMark + QStringLiteral(" zebraword")),
+                                              QStringLiteral("Inbox/MultiTerm.md"));
+            QVERIFY(!multi.isEmpty());
+            QCOMPARE(multi.value(QStringLiteral("matchedIn")).toString(), QStringLiteral("body"));
+            QCOMPARE(multi.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("zebraword a") + loneMark);
+        }
+
+        // Pre-O3a (O3b-only stage): the lone-mark term yields no snippet, so
+        // the zebraword term's line wins. Flips in the O3a stage (D1).
+        writePage(QStringLiteral("Inbox/MultiLine.md"),
+                  QStringLiteral("# MultiLine\na") + loneMark + QStringLiteral(" leadline\nzebraword secondline\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        {
+            const QVariantMap multiLine = entryOf(vault.searchPages(loneMark + QStringLiteral(" zebraword")),
+                                                  QStringLiteral("Inbox/MultiLine.md"));
+            QVERIFY(!multiLine.isEmpty());
+            QCOMPARE(multiLine.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("zebraword secondline"));
+        }
+
+        // Title fallback boundary: a scoped title term matching via the
+        // page name (body mark-free, so no snippet term is claimed) keeps
+        // the title fallback. (A heading-borne mark would sit in the body
+        // text too and claim a body snippet instead — see BothMark below.)
+        writePage(QStringLiteral("Inbox/TitleFallback.md"),
+                  QStringLiteral("# HeadingText\nplainbodytext\n"));
+        QTest::qWait(5);
+        vault.refresh();
+        {
+            const QVariantMap titleMark = entryOf(vault.searchPages(QStringLiteral("title:TitleFallback")),
+                                                  QStringLiteral("Inbox/TitleFallback.md"));
+            QVERIFY(!titleMark.isEmpty());
+            QCOMPARE(titleMark.value(QStringLiteral("matchedIn")).toString(), QStringLiteral("title"));
+            QCOMPARE(titleMark.value(QStringLiteral("snippet")).toString(), QStringLiteral("HeadingText"));
+        }
+
         // History snapshots capture pre-edit bytes and restore brings them back.
         vault.snapshotForHistory(QStringLiteral("Inbox/Alpha.md"));
         const QVariantList hist = vault.pageHistory(QStringLiteral("Inbox/Alpha.md"));

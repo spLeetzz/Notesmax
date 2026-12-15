@@ -912,9 +912,11 @@ QVariantList VaultManager::searchPages(const QString &query) {
         const PageEntry *entry;
         int score;
         QString matchedIn;
-        // First body-matching term; the snippet text is built from it only
-        // for entries that survive the 200-result cap below.
-        QString snippetTerm;
+        // Body-matching terms in query order (scoped terms included via
+        // snippetBodyMatch); the snippet is built post-cap from the first
+        // whose searchSnippet is non-empty. Non-empty list also records
+        // "a body term matched", which suppresses the title fallback.
+        QList<QString> snippetTerms;
         bool anyTitleMatch = false;
     };
     QList<ScoredEntry> scored;
@@ -932,8 +934,7 @@ QVariantList VaultManager::searchPages(const QString &query) {
         int score = 0;
         int bestScore = -1;
         QString matchedIn;
-        QString snippetTerm;
-        bool haveSnippetTerm = false;
+        QList<QString> snippetTerms;
         bool anyTitleMatch = false;
         bool allMatch = true;
         for (const SearchTerm &term : positiveTerms) {
@@ -948,14 +949,12 @@ QVariantList VaultManager::searchPages(const QString &query) {
                 matchedIn = termResult.field;
             }
             anyTitleMatch = anyTitleMatch || termResult.titleMatch;
-            if (!haveSnippetTerm && termResult.snippetBodyMatch) {
-                snippetTerm = term.needle;
-                haveSnippetTerm = true;
-            }
+            if (termResult.snippetBodyMatch)
+                snippetTerms.append(term.needle);
         }
         if (!allMatch)
             continue;
-        scored.append(ScoredEntry{&entry, score, matchedIn, snippetTerm, anyTitleMatch});
+        scored.append(ScoredEntry{&entry, score, matchedIn, snippetTerms, anyTitleMatch});
     }
     std::sort(scored.begin(), scored.end(), [](const ScoredEntry &a, const ScoredEntry &b) {
         if (a.score != b.score)
@@ -968,12 +967,17 @@ QVariantList VaultManager::searchPages(const QString &query) {
         if (result.size() >= 200)
             break;
         // Snippets only for post-cap winners. No body term keeps the old
-        // title fallback; a body term whose snippet comes back empty does
-        // not (snippetTerm records that a body term matched).
+        // title fallback; body terms whose snippets all come back empty
+        // do not either (a non-empty snippetTerms records that a body
+        // term matched).
         QString snippet;
-        if (!scoredEntry.snippetTerm.isEmpty())
-            snippet = searchSnippet(scoredEntry.entry->body, scoredEntry.snippetTerm);
-        else if (scoredEntry.anyTitleMatch)
+        for (const QString &snippetTerm : scoredEntry.snippetTerms) {
+            snippet = searchSnippet(scoredEntry.entry->body, snippetTerm);
+            if (!snippet.isEmpty())
+                break;
+        }
+        if (snippet.isEmpty() && scoredEntry.snippetTerms.isEmpty()
+            && scoredEntry.anyTitleMatch)
             snippet = scoredEntry.entry->title;
         QVariantMap page = pageMapFor(*scoredEntry.entry);
         page.insert(QStringLiteral("snippet"), snippet);
