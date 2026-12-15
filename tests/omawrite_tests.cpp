@@ -6064,6 +6064,13 @@ private slots:
             QVERIFY(!aligned.isEmpty());
             QCOMPARE(aligned.value(QStringLiteral("snippet")).toString(),
                      QStringLiteral("body a") + loneMark + QStringLiteral(" end"));
+            // Composed á needle: raw indexOf misses the NFD body, so only
+            // the finder path can snippet this line (raw-only mutant dies).
+            const QVariantMap composed = entryOf(vault.searchPages(QString(QChar(0x00E1))),
+                                                 QStringLiteral("Inbox/MarkOnly.md"));
+            QVERIFY(!composed.isEmpty());
+            QCOMPARE(composed.value(QStringLiteral("snippet")).toString(),
+                     QStringLiteral("body a") + loneMark + QStringLiteral(" end"));
         }
 
         // T4 non-composing contrast: q+mark does not compose, finder hits.
