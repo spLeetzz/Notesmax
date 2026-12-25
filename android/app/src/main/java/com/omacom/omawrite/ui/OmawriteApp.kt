@@ -101,6 +101,7 @@ import com.omacom.omawrite.data.SearchHit
 import com.omacom.omawrite.data.SyncEngine
 import com.omacom.omawrite.data.TypedVaultEntry
 import com.omacom.omawrite.sync.BackgroundSyncService
+import com.omacom.omawrite.sync.DeviceHub
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -123,6 +124,7 @@ private val Danger = Color(0xFFE57373)
 private enum class MainTab(val label: String) {
     NOTES("Notes"),
     VAULT("Vault"),
+    DEVICE("Device"),
     SYNC("Sync & AI"),
 }
 
@@ -223,6 +225,7 @@ fun OmawriteApp() {
         if (prefs.isPaired) {
             BackgroundSyncService.ensureRunning(context)
             BackgroundSyncService.pushClipboardNow(context)
+            DeviceHub.ensureRunning(context)
             triggerSync(silent = true)
         }
     }
@@ -393,6 +396,7 @@ fun OmawriteApp() {
                                                 text = when (tab) {
                                                     MainTab.NOTES -> "▤"
                                                     MainTab.VAULT -> "⏱"
+                                                    MainTab.DEVICE -> "◎"
                                                     MainTab.SYNC -> "⇄"
                                                 },
                                                 fontSize = 18.sp,
@@ -463,6 +467,11 @@ fun OmawriteApp() {
                                         reloadNotes()
                                         triggerSync(silent = true)
                                     }
+                                )
+
+                                MainTab.DEVICE -> DevicesScreen(
+                                    prefs = prefs,
+                                    onOpenPairing = { activeTab = MainTab.SYNC },
                                 )
 
                                 MainTab.SYNC -> SyncAndSettingsScreen(
