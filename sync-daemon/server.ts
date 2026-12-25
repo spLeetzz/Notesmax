@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { hostname, homedir, networkInterfaces } from "node:os";
@@ -300,30 +301,135 @@ interface TlsConfig {
   enabled: boolean;
   cert?: Buffer;
   key?: Buffer;
+  /** SHA-256 of the DER certificate, lowercase hex. Clients pin this. */
+  fingerprint?: string;
 }
 
-function resolveTlsConfig(): TlsConfig {
-  const certPath = process.env.NOTESMAX_TLS_CERT?.trim() || "";
-  const keyPath = process.env.NOTESMAX_TLS_KEY?.trim() || "";
-  if (!certPath && !keyPath) return { enabled: false };
-  // Fail closed: opting into TLS via either variable must never silently
-  // downgrade to plaintext. Unparseable cert/key material is rejected when
-  // Bun.serve constructs the TLS listener during startup, which also throws.
-  if (!certPath || !keyPath) {
-    const missing = !certPath ? "NOTESMAX_TLS_CERT" : "NOTESMAX_TLS_KEY";
+const TLS_DIR_NAME = "tls";
+const TLS_CERT_NAME = "cert.pem";
+const TLS_KEY_NAME = "key.pem";
+const CERT_PIN_HEADER = "x-notesmax-cert-fingerprint";
+
+/** SHA-256 of the DER certificate carried in a PEM buffer, lowercase hex. */
+export function certificateFingerprint(certPem: Buffer | string): string {
+  const text = typeof certPem === "string" ? certPem : certPem.toString("utf8");
+  const match = text.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
+  if (!match) throw new Error("no PEM certificate block found");
+  const der = Buffer.from(match[1].replace(/\s+/g, ""), "base64");
+  return createHash("sha256").update(der).digest("hex");
+}
+
+export function normalizeCertFingerprint(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^sha256:/, "")
+    .replace(/[^0-9a-f]/g, "");
+}
+
+function generateSelfSignedCert(certPath: string, keyPath: string): void {
+  const suffix = `${process.pid}-${randomBytes(4).toString("hex")}`;
+  const tmpKey = join(dirname(keyPath), `.key-${suffix}`);
+  const tmpCert = join(dirname(certPath), `.cert-${suffix}`);
+  let stderr = "";
+  let ok = false;
+  try {
+    // RSA 2048 self-signed CA+leaf for the daemon. CA:TRUE lets desktop Qt
+    // add it directly as a trust anchor; Android pins the SHA-256 instead.
+    const proc = spawnSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "3650",
+        "-keyout",
+        tmpKey,
+        "-out",
+        tmpCert,
+        "-subj",
+        "/CN=notesmex-sync",
+        "-addext",
+        "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,digitalSignature,keyEncipherment",
+      ],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    ok = proc.status === 0 && existsSync(tmpCert) && existsSync(tmpKey);
+    if (!ok) {
+      const errBuf = proc.stderr as Buffer | null;
+      stderr = (errBuf ? errBuf.toString("utf8") : "").trim().split("\n").pop() || "openssl failed";
+    }
+  } catch (e) {
+    stderr = e instanceof Error ? e.message : String(e);
+  }
+  if (!ok) {
+    rmSync(tmpCert, { force: true });
+    rmSync(tmpKey, { force: true });
     throw new Error(
-      `[notesmax-sync] TLS misconfiguration: ${missing} is not set (both NOTESMAX_TLS_CERT and NOTESMAX_TLS_KEY must be set to enable TLS)`,
+      `[notesmax-sync] TLS setup failed: could not generate a self-signed certificate (${stderr}). ` +
+        `Install openssl, set NOTESMAX_TLS_CERT and NOTESMAX_TLS_KEY, or explicitly opt out with NOTESMAX_ALLOW_PLAINTEXT=1.`,
     );
   }
+  chmodSync(tmpKey, 0o600);
+  chmodSync(tmpCert, 0o600);
+  renameSync(tmpKey, keyPath);
+  renameSync(tmpCert, certPath);
+}
+
+function resolveTlsConfig(metaDir: string, allowPlaintext: boolean): TlsConfig {
+  const envCertPath = process.env.NOTESMAX_TLS_CERT?.trim() || "";
+  const envKeyPath = process.env.NOTESMAX_TLS_KEY?.trim() || "";
+  if (envCertPath || envKeyPath) {
+    // Fail closed: setting either variable must never silently downgrade to
+    // plaintext. Unparseable cert/key material is rejected when Bun.serve
+    // constructs the TLS listener during startup, which also throws.
+    if (!envCertPath || !envKeyPath) {
+      const missing = !envCertPath ? "NOTESMAX_TLS_CERT" : "NOTESMAX_TLS_KEY";
+      throw new Error(
+        `[notesmax-sync] TLS misconfiguration: ${missing} is not set (both NOTESMAX_TLS_CERT and NOTESMAX_TLS_KEY must be set to enable TLS)`,
+      );
+    }
+    try {
+      const cert = readFileSync(envCertPath);
+      const key = readFileSync(envKeyPath);
+      return { enabled: true, cert, key, fingerprint: certificateFingerprint(cert) };
+    } catch (e) {
+      throw new Error(
+        `[notesmax-sync] TLS misconfiguration: could not read NOTESMAX_TLS_CERT/NOTESMAX_TLS_KEY files (${e instanceof Error ? e.message : String(e)})`,
+      );
+    }
+  }
+  // Plaintext is an explicit opt-out only, never the default.
+  if (allowPlaintext) return { enabled: false };
+  const tlsDir = join(metaDir, TLS_DIR_NAME);
+  const certPath = join(tlsDir, TLS_CERT_NAME);
+  const keyPath = join(tlsDir, TLS_KEY_NAME);
+  mkdirSync(tlsDir, { recursive: true, mode: 0o700 });
   try {
-    return {
-      enabled: true,
-      cert: readFileSync(certPath),
-      key: readFileSync(keyPath),
-    };
+    chmodSync(tlsDir, 0o700);
+  } catch {
+    // Best-effort tightening.
+  }
+  if (!existsSync(certPath) || !existsSync(keyPath)) {
+    rmSync(certPath, { force: true });
+    rmSync(keyPath, { force: true });
+    generateSelfSignedCert(certPath, keyPath);
+  }
+  try {
+    const cert = readFileSync(certPath);
+    const key = readFileSync(keyPath);
+    return { enabled: true, cert, key, fingerprint: certificateFingerprint(cert) };
   } catch (e) {
     throw new Error(
-      `[notesmax-sync] TLS misconfiguration: could not read NOTESMAX_TLS_CERT/NOTESMAX_TLS_KEY files (${e instanceof Error ? e.message : String(e)})`,
+      `[notesmax-sync] TLS setup failed: could not read ${certPath} / ${keyPath} (${e instanceof Error ? e.message : String(e)})`,
     );
   }
 }
@@ -430,8 +536,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     notesmaxConfCandidates[0];
 
   const reconcileIntervalMs = parseReconcileIntervalMs(process.env.NOTESMAX_RECONCILE_MS);
-  const tlsConfig = resolveTlsConfig();
-  const tlsEnabled = tlsConfig.enabled;
+  const allowPlaintext = process.env.NOTESMAX_ALLOW_PLAINTEXT === "1";
 
   mkdirSync(vaultDir, { recursive: true });
   // One-time carry-over of paired devices/settings from the old meta dir name.
@@ -440,6 +545,13 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     renameSync(legacyMetaDir, metaDir);
   }
   mkdirSync(metaDir, { recursive: true, mode: 0o700 });
+
+  // TLS is the default: an explicit NOTESMAX_TLS_CERT/KEY pair is used when
+  // present, otherwise a self-signed cert/key is generated under metaDir.
+  // Plaintext only when the operator opts out with NOTESMAX_ALLOW_PLAINTEXT=1.
+  const tlsConfig = resolveTlsConfig(metaDir, allowPlaintext);
+  const tlsEnabled = tlsConfig.enabled;
+  const certFingerprint = tlsEnabled ? (tlsConfig.fingerprint ?? "") : "";
 
   // Startup permission sweep for pre-existing trees created before the
   // restrictive umask/explicit modes above: metaDir -> 0700, metaDir
@@ -1506,8 +1618,15 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   knownCollections = new Set(listCollections());
   reconcileManifestWithDisk(reconcileIntervalMs > 0);
 
+  // Bind all interfaces only when the transport is encrypted; a plaintext
+  // listener stays on loopback unless the operator explicitly names a host.
+  const bindHost =
+    options.host ||
+    process.env.NOTESMAX_SYNC_HOST ||
+    process.env.OMAWRITE_SYNC_HOST ||
+    (tlsEnabled ? "0.0.0.0" : "127.0.0.1");
   const server = Bun.serve({
-    hostname: options.host || process.env.NOTESMAX_SYNC_HOST || process.env.OMAWRITE_SYNC_HOST || "0.0.0.0",
+    hostname: bindHost,
     port: options.port ?? Number(process.env.NOTESMAX_SYNC_PORT || process.env.OMAWRITE_SYNC_PORT || DEFAULT_PORT),
     ...(tlsEnabled ? { tls: { cert: tlsConfig.cert!, key: tlsConfig.key! } } : {}),
     maxRequestBodySize: GLOBAL_MAX_REQUEST_BODY_BYTES,
@@ -1562,6 +1681,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             vaultDir,
             clipboardProvider: clipboard.providerName,
             urls: discoverUrls(srv.port, tlsEnabled),
+            tls: tlsEnabled,
+            certFingerprint,
             shareAiOnPair: settings.shareAiOnPair,
             failedPairAttempts: pendingPair ? pendingPair.totalFailures : 0,
             pairedDevices: devices.map((d) => ({
@@ -1583,6 +1704,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
               payload,
               shortCode: pendingPair.shortCode,
               urls: discoverUrls(srv.port, tlsEnabled),
+              tls: tlsEnabled,
+              certFingerprint,
               expiresAtMs: pendingPair.expiresAtMs,
               qrPngBase64: generateQrPngBase64(payload),
             });
@@ -1591,11 +1714,13 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           const shortCode = generateShortCode();
           const expiresAtMs = Date.now() + PAIR_TTL_MS;
           const urls = discoverUrls(srv.port, tlsEnabled);
+          // v2 carries the cert pin the phone must present to /api/pair.
           const payloadObj = {
-            v: 1,
+            v: tlsEnabled ? 2 : 1,
             urls,
             pairToken: token,
             name: hostname(),
+            ...(tlsEnabled ? { certFingerprint } : {}),
           };
           const payload = JSON.stringify(payloadObj);
           pendingPair = { token, shortCode, expiresAtMs, totalFailures: 0, payload };
@@ -1604,6 +1729,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             payload,
             shortCode,
             urls,
+            tls: tlsEnabled,
+            certFingerprint,
             expiresAtMs,
             qrPngBase64,
           });
@@ -1756,10 +1883,30 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         return json({ error: "Not found" }, 404);
       }
 
+      // Public certificate info for the manual short-code pairing probe: the
+      // phone pins the fingerprint it sees here (verified against the leaf
+      // cert it actually received) before pairing. No secrets are exposed.
+      if (req.method === "GET" && pathname === "/api/cert-fingerprint") {
+        return json({ tls: tlsEnabled, certFingerprint });
+      }
+
       // Pairing endpoint (consumes short-lived QR pairToken OR manual LAN shortCode)
       if (req.method === "POST" && pathname === "/api/pair") {
         if (contentLengthExceeds(req, PAIR_MAX_BODY_BYTES)) {
           return json({ error: "Request body too large" }, 413);
+        }
+        // Fail closed: a TLS daemon only pairs with a client that already
+        // knows its certificate fingerprint (from the QR payload). This binds
+        // the pairing token to the pinned transport and blocks first-contact
+        // MITM on the manual short-code path.
+        if (tlsEnabled) {
+          const presentedPin = normalizeCertFingerprint(req.headers.get(CERT_PIN_HEADER) || "");
+          if (!presentedPin || !timingSafeStringEqual(presentedPin, certFingerprint)) {
+            return json(
+              { error: "Certificate pin required — re-scan the desktop QR code.", code: "cert_pin_required" },
+              403,
+            );
+          }
         }
         const pairIp = clientIp || "unknown";
         const pairNowMs = Date.now();
@@ -1879,6 +2026,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           deviceToken,
           host: hostname(),
           urls: discoverUrls(srv.port, tlsEnabled),
+          ...(tlsEnabled ? { certFingerprint } : {}),
           aiConfig,
         });
       }
@@ -2307,6 +2455,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     server,
     vaultDir,
     tlsEnabled,
+    certFingerprint,
     stop: () => {
       if (reconcileTimer !== null) {
         clearInterval(reconcileTimer);
@@ -2322,9 +2471,16 @@ if (import.meta.main) {
   const daemon = createSyncDaemon();
   const scheme = daemon.tlsEnabled ? "https" : "http";
   console.log(
-    `[notesmax-sync] listening on ${scheme}://0.0.0.0:${daemon.server.port} (TLS ${daemon.tlsEnabled ? "on" : "off"}, vault: ${daemon.vaultDir})`,
+    `[notesmax-sync] listening on ${scheme}://${daemon.server.hostname}:${daemon.server.port} (TLS ${daemon.tlsEnabled ? "on" : "off"}, vault: ${daemon.vaultDir})`,
   );
   console.log(
     `[notesmax-sync] reachable URLs: ${discoverUrls(daemon.server.port, daemon.tlsEnabled).join(", ") || "localhost only"}`,
   );
+  if (daemon.tlsEnabled) {
+    console.log(`[notesmax-sync] certificate SHA-256 fingerprint: ${daemon.certFingerprint}`);
+  } else {
+    console.warn(
+      "[notesmax-sync] WARNING: plaintext HTTP enabled via NOTESMAX_ALLOW_PLAINTEXT=1 — bearer tokens and notes are unencrypted on the wire.",
+    );
+  }
 }

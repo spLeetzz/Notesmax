@@ -2926,7 +2926,7 @@ private fun SyncAndSettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var lanUrl by remember { mutableStateOf(prefs.serverUrls.firstOrNull() ?: "http://192.168.1.10:47821") }
+    var lanUrl by remember { mutableStateOf(prefs.serverUrls.firstOrNull() ?: "https://") }
     var shortCode by remember { mutableStateOf("") }
 
     var aiEnabled by remember { mutableStateOf(prefs.aiEnabled) }

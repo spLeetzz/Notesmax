@@ -41,6 +41,11 @@ class PrefsStore(context: Context) {
         get() = prefs.getString("desktop_host", "") ?: ""
         set(value) = prefs.edit().putString("desktop_host", value.trim()).apply()
 
+    /** SHA-256 pin of the paired desktop's TLS certificate (lowercase hex). */
+    var certPin: String
+        get() = prefs.getString("sync_cert_pin", "") ?: ""
+        set(value) = prefs.edit().putString("sync_cert_pin", TlsPin.normalize(value)).apply()
+
     var lastSyncMs: Long
         get() = prefs.getLong("last_sync_ms", 0L)
         set(value) = prefs.edit().putLong("last_sync_ms", value).apply()
@@ -176,6 +181,7 @@ class PrefsStore(context: Context) {
             .remove("device_token")
             .remove("device_id")
             .remove("desktop_host")
+            .remove("sync_cert_pin")
             .remove("last_sync_ms")
             .remove("vault_manifest_json")
             .remove("vault_etag")

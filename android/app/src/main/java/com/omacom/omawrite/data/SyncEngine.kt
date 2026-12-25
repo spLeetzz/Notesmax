@@ -49,10 +49,14 @@ class SyncEngine(
             require(pairToken.isNotBlank() && urls.isNotEmpty()) {
                 "QR code is missing pairing token or server URLs."
             }
+            val pin = TlsPin.fingerprintFromJson(obj)
+            require(urls.none { TlsPin.isHttps(it) } || TlsPin.isValid(pin)) {
+                "QR code is missing the desktop certificate fingerprint — regenerate the QR code on desktop."
+            }
             performPair(urls, JSONObject().apply {
                 put("pairToken", pairToken)
                 put("deviceName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-            })
+            }, pin)
         }
     }
 
@@ -62,7 +66,12 @@ class SyncEngine(
                 var url = serverUrlInput.trim().trimEnd('/')
                 require(url.isNotBlank()) { "Enter a LAN or Tailscale server URL." }
                 if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                    url = "http://$url"
+                    url = "https://$url"
+                }
+                // Plaintext is only ever honored for loopback; a LAN/Tailscale
+                // address is always upgraded to the pinned HTTPS transport.
+                if (url.startsWith("http://") && !TlsPin.isLoopbackUrl(url)) {
+                    url = "https://" + url.removePrefix("http://")
                 }
                 if (!Regex(":\\d+$").containsMatchIn(url)) {
                     url = "$url:47821"
@@ -71,17 +80,41 @@ class SyncEngine(
                 require(cleanCode.replace("-", "").length == 6) {
                     "Enter the 6-character pairing code shown on desktop."
                 }
+                // First-contact pin for the manual flow: the daemon's own cert
+                // fingerprint is read from the TLS handshake and verified
+                // against GET /api/cert-fingerprint, then pinned for pairing.
+                val pin = if (TlsPin.isHttps(url)) {
+                    TlsPin.probeFingerprint(url) ?: error(
+                        "Could not read the desktop certificate at $url. Check the URL and that the sync daemon is running, or scan the desktop QR code."
+                    )
+                } else ""
                 performPair(listOf(url), JSONObject().apply {
                     put("shortCode", cleanCode)
                     put("deviceName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-                })
+                }, pin)
             }
         }
 
-    private fun performPair(candidateUrls: List<String>, body: JSONObject): String {
+    private fun performPair(candidateUrls: List<String>, body: JSONObject, pin: String): String {
         var lastError = "Could not reach desktop sync daemon."
         for (base in candidateUrls) {
-            val res = httpRequest("POST", "$base/api/pair", body.toString(), token = null, timeoutMs = 4500)
+            val https = TlsPin.isHttps(base)
+            val effectivePin = if (https) TlsPin.normalize(pin) else ""
+            if (https && !TlsPin.isValid(effectivePin)) {
+                lastError = "Desktop certificate pin is missing — re-scan the desktop QR code."
+                continue
+            }
+            val pinHeaders =
+                if (https) mapOf(TlsPin.PIN_HEADER to effectivePin) else emptyMap()
+            val res = httpRequest(
+                "POST",
+                "$base/api/pair",
+                body.toString(),
+                token = null,
+                timeoutMs = 4500,
+                extraHeaders = pinHeaders,
+                certPin = effectivePin,
+            )
             if (res.code == 200) {
                 val resp = JSONObject(res.body)
                 val deviceToken = resp.getString("deviceToken")
@@ -96,7 +129,21 @@ class SyncEngine(
                     }
                 }
                 if (returnedUrls.isEmpty()) returnedUrls += base
-                prefs.serverUrls = (listOf(base) + returnedUrls).distinct()
+                if (https) {
+                    val serverPin = TlsPin.fingerprintFromJson(resp)
+                    if (TlsPin.isValid(serverPin) && !TlsPin.matches(serverPin, effectivePin)) {
+                        lastError = "Desktop certificate changed during pairing — pairing refused."
+                        continue
+                    }
+                    // Only advertise URLs this transport can actually satisfy:
+                    // pinned https, or loopback plaintext.
+                    val safeUrls = returnedUrls.filter { TlsPin.isHttps(it) || TlsPin.isLoopbackUrl(it) }
+                    prefs.certPin = effectivePin
+                    prefs.serverUrls = (listOf(base) + safeUrls).distinct()
+                } else {
+                    prefs.certPin = ""
+                    prefs.serverUrls = (listOf(base) + returnedUrls).distinct()
+                }
                 prefs.deviceToken = deviceToken
                 prefs.deviceId = deviceId
                 prefs.desktopHost = host
@@ -116,7 +163,9 @@ class SyncEngine(
                 return "Paired with $host via $base"
             } else {
                 val errMsg = runCatching { JSONObject(res.body).optString("error") }.getOrNull()
-                lastError = errMsg?.takeIf { it.isNotBlank() } ?: "HTTP ${res.code} from $base"
+                lastError = errMsg?.takeIf { it.isNotBlank() }
+                    ?: res.body.trim().takeIf { res.code == 0 && it.isNotBlank() }
+                    ?: "HTTP ${res.code} from $base"
                 if (res.code == 401 || res.code == 400) break
             }
         }
@@ -658,6 +707,19 @@ class SyncEngine(
 
     private data class HttpRes(val code: Int, val body: String, val etag: String? = null)
 
+    /**
+     * Opens a connection that honors the transport policy: HTTPS connections
+     * are pinned to the paired desktop certificate, plaintext is only allowed
+     * to loopback, and anything else throws before a byte is sent.
+     */
+    private fun openConnection(urlStr: String, certPin: String? = null): HttpURLConnection {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        val pin = certPin?.takeIf { it.isNotBlank() } ?: prefs.certPin
+        val policyError = TlsPin.prepare(conn, urlStr, pin)
+        if (policyError != null) throw java.io.IOException(policyError)
+        return conn
+    }
+
     private fun httpRequest(
         method: String,
         urlStr: String,
@@ -665,9 +727,10 @@ class SyncEngine(
         token: String?,
         timeoutMs: Int = 8000,
         extraHeaders: Map<String, String> = emptyMap(),
+        certPin: String? = null,
     ): HttpRes {
         return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val conn = openConnection(urlStr, certPin).apply {
                 requestMethod = method
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs

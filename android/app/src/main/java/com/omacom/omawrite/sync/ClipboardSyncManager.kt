@@ -10,6 +10,7 @@ import android.util.Base64
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.omacom.omawrite.data.PrefsStore
+import com.omacom.omawrite.data.TlsPin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -251,7 +252,8 @@ class ClipboardSyncManager(
         // Raw HttpURLConnection path (not SyncEngine.httpRequest): declare the
         // exact body length up front instead of chunked streaming.
         val bodyBytes = payload.toString().toByteArray(Charsets.UTF_8)
-        val conn = (URL("$baseUrl/api/clipboard").openConnection() as HttpURLConnection).apply {
+        val urlStr = "$baseUrl/api/clipboard"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "PUT"
             connectTimeout = 4000
             readTimeout = 8000
@@ -260,6 +262,7 @@ class ClipboardSyncManager(
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Authorization", "Bearer ${prefs.deviceToken}")
+            TlsPin.prepare(this, urlStr, prefs.certPin)?.let { throw java.io.IOException(it) }
         }
         conn.outputStream.use { it.write(bodyBytes) }
         val ok = conn.responseCode in 200..299
@@ -274,6 +277,7 @@ class ClipboardSyncManager(
             readTimeout = 6000
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Authorization", "Bearer ${prefs.deviceToken}")
+            TlsPin.prepare(this, urlStr, prefs.certPin)?.let { throw java.io.IOException(it) }
         }
         val code = conn.responseCode
         val text = if (code in 200..299) {

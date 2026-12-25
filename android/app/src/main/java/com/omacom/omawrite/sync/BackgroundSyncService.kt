@@ -18,6 +18,7 @@ import com.omacom.omawrite.R
 import com.omacom.omawrite.data.OmawriteDb
 import com.omacom.omawrite.data.PrefsStore
 import com.omacom.omawrite.data.SyncEngine
+import com.omacom.omawrite.data.TlsPin
 import com.omacom.omawrite.recorder.OmawriteAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -295,11 +296,13 @@ class BackgroundSyncService : Service() {
     }
 
     private fun pingUrl(base: String): Boolean = runCatching {
-        val conn = (URL("$base/api/ping").openConnection() as HttpURLConnection).apply {
+        val urlStr = "$base/api/ping"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 2000
             readTimeout = 2000
             setRequestProperty("Authorization", "Bearer ${prefs.deviceToken}")
+            TlsPin.prepare(this, urlStr, prefs.certPin)?.let { throw java.io.IOException(it) }
         }
         val ok = conn.responseCode == 200
         conn.disconnect()

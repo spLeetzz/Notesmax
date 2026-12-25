@@ -4,7 +4,16 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSyncDaemon } from "./server";
+import {
+  certificateFingerprint,
+  createSyncDaemon,
+  normalizeCertFingerprint,
+} from "./server";
+
+// The legacy routing/auth suites run in explicit plaintext mode (the old
+// default); the TLS suite below clears this to exercise the pinned-HTTPS
+// default that ships to users.
+process.env.NOTESMAX_ALLOW_PLAINTEXT = "1";
 
 let workDir = "";
 let daemon: ReturnType<typeof createSyncDaemon> | null = null;
@@ -1702,4 +1711,181 @@ describe("notesmax sync daemon", () => {
     );
     expect(pageRes.status).toBe(404);
   });
+});
+
+describe("notesmax sync daemon TLS transport", () => {
+  const tlsFetch = (url: string, init: RequestInit = {}) =>
+    fetch(url, { ...init, tls: { rejectUnauthorized: false } } as RequestInit);
+
+  function withPlaintextOptOut<T>(fn: () => T): T {
+    const prev = process.env.NOTESMAX_ALLOW_PLAINTEXT;
+    delete process.env.NOTESMAX_ALLOW_PLAINTEXT;
+    try {
+      return fn();
+    } finally {
+      if (prev === undefined) delete process.env.NOTESMAX_ALLOW_PLAINTEXT;
+      else process.env.NOTESMAX_ALLOW_PLAINTEXT = prev;
+    }
+  }
+
+  function startTlsDaemon(vaultDir: string) {
+    return withPlaintextOptOut(() =>
+      createSyncDaemon({
+        vaultDir,
+        port: 0,
+        notesmaxConfPath: join(workDir, "notesmax.conf"),
+        enableSystemClipboard: false,
+      }),
+    );
+  }
+
+  test("defaults to generated pinned HTTPS on 0.0.0.0 and requires the pin to pair", async () => {
+    const vaultDir = join(workDir, "vault-tls");
+    const tlsDaemon = startTlsDaemon(vaultDir);
+    try {
+      expect(tlsDaemon.tlsEnabled).toBe(true);
+      expect(tlsDaemon.server.hostname).toBe("0.0.0.0");
+      expect(tlsDaemon.certFingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+      const tlsDir = join(vaultDir, ".notesmax-sync", "tls");
+      const certPath = join(tlsDir, "cert.pem");
+      const keyPath = join(tlsDir, "key.pem");
+      expect(existsSync(certPath)).toBe(true);
+      expect(existsSync(keyPath)).toBe(true);
+      expect(statSync(tlsDir).mode & 0o777).toBe(0o700);
+      expect(statSync(certPath).mode & 0o777).toBe(0o600);
+      expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+      const certPem = readFileSync(certPath);
+      expect(certificateFingerprint(certPem)).toBe(tlsDaemon.certFingerprint);
+      expect(normalizeCertFingerprint(tlsDaemon.certFingerprint.toUpperCase().replace(/(..)/g, "$1:").slice(0, -1)))
+        .toBe(tlsDaemon.certFingerprint);
+
+      const httpsBase = `https://127.0.0.1:${tlsDaemon.server.port}`;
+      const localToken = readFileSync(join(vaultDir, ".notesmax-sync", "local-admin.token"), "utf8").trim();
+      const localHeaders = { "x-notesmax-admin-token": localToken };
+
+      const statusRes = await tlsFetch(`${httpsBase}/local/status`, { headers: localHeaders });
+      expect(statusRes.status).toBe(200);
+      const status = (await statusRes.json()) as {
+        tls: boolean;
+        certFingerprint: string;
+        urls: string[];
+      };
+      expect(status.tls).toBe(true);
+      expect(status.certFingerprint).toBe(tlsDaemon.certFingerprint);
+      expect(status.urls.every((u) => u.startsWith("https://"))).toBe(true);
+
+      const qrRes = await tlsFetch(`${httpsBase}/local/pair-qr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...localHeaders },
+      });
+      expect(qrRes.status).toBe(200);
+      const qrBody = (await qrRes.json()) as {
+        payload: string;
+        certFingerprint: string;
+        urls: string[];
+      };
+      const payload = JSON.parse(qrBody.payload) as {
+        v: number;
+        pairToken: string;
+        certFingerprint: string;
+        urls: string[];
+      };
+      expect(payload.v).toBe(2);
+      expect(payload.certFingerprint).toBe(tlsDaemon.certFingerprint);
+      expect(payload.certFingerprint).toBe(qrBody.certFingerprint);
+      expect(payload.urls.every((u) => u.startsWith("https://"))).toBe(true);
+
+      const certInfo = await tlsFetch(`${httpsBase}/api/cert-fingerprint`);
+      expect(certInfo.status).toBe(200);
+      expect(await certInfo.json()).toEqual({ tls: true, certFingerprint: tlsDaemon.certFingerprint });
+
+      const pairBody = JSON.stringify({ pairToken: payload.pairToken, deviceName: "Test Phone" });
+      const pairInit: RequestInit = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: pairBody,
+      };
+
+      // Fail closed: no pin header -> 403, wrong pin -> 403.
+      const noPin = await tlsFetch(`${httpsBase}/api/pair`, pairInit);
+      expect(noPin.status).toBe(403);
+      expect(((await noPin.json()) as { code: string }).code).toBe("cert_pin_required");
+      const wrongPin = await tlsFetch(`${httpsBase}/api/pair`, {
+        ...pairInit,
+        headers: {
+          "Content-Type": "application/json",
+          "x-notesmax-cert-fingerprint": "0".repeat(64),
+        },
+      });
+      expect(wrongPin.status).toBe(403);
+
+      // Matching pin (even with colons/uppercase) pairs and returns https URLs.
+      const colonPin = tlsDaemon.certFingerprint.toUpperCase().replace(/(..)(?!$)/g, "$1:");
+      const okPair = await tlsFetch(`${httpsBase}/api/pair`, {
+        ...pairInit,
+        headers: { "Content-Type": "application/json", "x-notesmax-cert-fingerprint": colonPin },
+      });
+      expect(okPair.status).toBe(200);
+      const paired = (await okPair.json()) as {
+        deviceToken: string;
+        certFingerprint: string;
+        urls: string[];
+      };
+      expect(paired.deviceToken.length).toBeGreaterThan(20);
+      expect(paired.certFingerprint).toBe(tlsDaemon.certFingerprint);
+      expect(paired.urls.every((u) => u.startsWith("https://"))).toBe(true);
+
+      const ping = await tlsFetch(`${httpsBase}/api/ping`, {
+        headers: { Authorization: `Bearer ${paired.deviceToken}` },
+      });
+      expect(ping.status).toBe(200);
+    } finally {
+      tlsDaemon.stop();
+    }
+
+    // Restarting reuses the generated cert (paired phones keep their pin).
+    const restarted = startTlsDaemon(vaultDir);
+    try {
+      expect(restarted.certFingerprint).toBe(tlsDaemon.certFingerprint);
+    } finally {
+      restarted.stop();
+    }
+  });
+
+  test("NOTESMAX_ALLOW_PLAINTEXT=1 binds loopback by default and serves plain HTTP with no pin", async () => {
+    const vaultDir = join(workDir, "vault-plain");
+    process.env.NOTESMAX_ALLOW_PLAINTEXT = "1";
+    const plainDaemon = createSyncDaemon({
+      vaultDir,
+      port: 0,
+      notesmaxConfPath: join(workDir, "notesmax.conf"),
+      enableSystemClipboard: false,
+    });
+    try {
+      expect(plainDaemon.tlsEnabled).toBe(false);
+      expect(plainDaemon.server.hostname).toBe("127.0.0.1");
+      expect(existsSync(join(vaultDir, ".notesmax-sync", "tls", "cert.pem"))).toBe(false);
+      const base = `http://127.0.0.1:${plainDaemon.server.port}`;
+      const localToken = readFileSync(join(vaultDir, ".notesmax-sync", "local-admin.token"), "utf8").trim();
+      const qrRes = await fetch(`${base}/local/pair-qr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-notesmax-admin-token": localToken },
+      });
+      expect(qrRes.status).toBe(200);
+      const qrBody = (await qrRes.json()) as { payload: string };
+      const payload = JSON.parse(qrBody.payload) as { v: number; pairToken: string; certFingerprint?: string };
+      expect(payload.v).toBe(1);
+      expect(payload.certFingerprint).toBeUndefined();
+      const pairRes = await fetch(`${base}/api/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pairToken: payload.pairToken, deviceName: "Test Phone" }),
+      });
+      expect(pairRes.status).toBe(200);
+    } finally {
+      plainDaemon.stop();
+    }
+  });
+
 });

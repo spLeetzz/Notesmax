@@ -13,6 +13,9 @@
 #include <QCryptographicHash>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSslCertificate>
+#include <QSslConfiguration>
+#include <QSslSocket>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -322,8 +325,47 @@ void VaultManager::setSyncDaemonPort(int port) {
         m_syncPort = port;
 }
 
+// Path of the certificate the loopback daemon serves with, or empty when the
+// daemon runs in the explicit plaintext opt-out mode. Order mirrors
+// sync-daemon/server.ts: explicit NOTESMAX_TLS_CERT, then the generated
+// per-vault cert, with NOTESMAX_ALLOW_PLAINTEXT=1 disabling TLS unless a cert
+// is named explicitly.
+static QString daemonCertPath(const QString &vaultDir) {
+    const QString envCert = qEnvironmentVariable("NOTESMAX_TLS_CERT").trimmed();
+    if (!envCert.isEmpty())
+        return envCert;
+    if (qEnvironmentVariable("NOTESMAX_ALLOW_PLAINTEXT") == QLatin1String("1"))
+        return {};
+    const QString generated = QDir(vaultDir).filePath(QStringLiteral(".notesmax-sync/tls/cert.pem"));
+    return QFile::exists(generated) ? generated : QString();
+}
+
 QString VaultManager::daemonBaseUrl() const {
-    return QStringLiteral("http://127.0.0.1:%1").arg(m_syncPort);
+    const QString scheme = daemonCertPath(m_vaultDir).isEmpty() ? QStringLiteral("http")
+                                                                 : QStringLiteral("https");
+    return QStringLiteral("%1://127.0.0.1:%2").arg(scheme).arg(m_syncPort);
+}
+
+void VaultManager::applyDaemonTls(QNetworkRequest &req) const {
+    // Pin the daemon's own certificate as the only trust anchor: the
+    // generated self-signed cert is never in the system store, and adding it
+    // here keeps loopback /local calls working over the encrypted transport.
+    const QString certPath = daemonCertPath(m_vaultDir);
+    if (certPath.isEmpty())
+        return;
+    QFile f(certPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QSslCertificate cert(f.readAll(), QSsl::Pem);
+    if (cert.isNull())
+        return;
+    QSslConfiguration conf = req.sslConfiguration();
+    QList<QSslCertificate> anchors = conf.caCertificates();
+    if (!anchors.contains(cert))
+        anchors.prepend(cert);
+    conf.setCaCertificates(anchors);
+    conf.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    req.setSslConfiguration(conf);
 }
 
 QString VaultManager::localAdminToken() const {
@@ -1983,6 +2025,7 @@ void VaultManager::notifyDaemonOfRename(const QString &fromRel, const QString &t
     // sees from-missing/to-exists and adopts it.
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/page/rename")));
     applyLocalAdminHeader(req);
+    applyDaemonTls(req);
     req.setTransferTimeout(localSyncTimeoutMs);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     const QJsonObject payload{
@@ -2018,6 +2061,7 @@ void VaultManager::notifyDaemonOfDelete(const QString &relPath) {
     // the path missing on disk and tombstones it.
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/page/delete")));
     applyLocalAdminHeader(req);
+    applyDaemonTls(req);
     req.setTransferTimeout(localSyncTimeoutMs);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     const QJsonObject payload{
@@ -2044,6 +2088,7 @@ void VaultManager::notifyDaemonOfDelete(const QString &relPath) {
 void VaultManager::refreshSyncStatus() {
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/status")));
     applyLocalAdminHeader(req);
+    applyDaemonTls(req);
     req.setTransferTimeout(localSyncTimeoutMs);
     QNetworkReply *reply = m_network.get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
@@ -2092,6 +2137,7 @@ void VaultManager::refreshSyncStatus() {
 void VaultManager::generatePairQr() {
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/pair-qr")));
     applyLocalAdminHeader(req);
+    applyDaemonTls(req);
     req.setTransferTimeout(localSyncTimeoutMs);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     QNetworkReply *reply = m_network.post(req, QByteArray("{}"));
@@ -2134,6 +2180,7 @@ void VaultManager::generatePairQr() {
 void VaultManager::setShareAiOnPair(bool share) {
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/settings")));
     applyLocalAdminHeader(req);
+    applyDaemonTls(req);
     req.setTransferTimeout(localSyncTimeoutMs);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     const QJsonObject payload{{QStringLiteral("shareAiOnPair"), share}};
@@ -2147,6 +2194,7 @@ void VaultManager::setShareAiOnPair(bool share) {
 void VaultManager::revokeAllDevices() {
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/devices/revoke-all")));
     applyLocalAdminHeader(req);
+    applyDaemonTls(req);
     req.setTransferTimeout(localSyncTimeoutMs);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     QNetworkReply *reply = m_network.post(req, QByteArrayLiteral("{}"));
@@ -2162,6 +2210,7 @@ void VaultManager::revokeDevice(const QString &deviceId) {
     QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/devices/")
                              + QString::fromUtf8(QUrl::toPercentEncoding(deviceId))));
     applyLocalAdminHeader(req);
+    applyDaemonTls(req);
     req.setTransferTimeout(localSyncTimeoutMs);
     QNetworkReply *reply = m_network.deleteResource(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {

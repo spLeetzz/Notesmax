@@ -205,6 +205,7 @@ private:
     // never cached, never logged, never exposed to QML.
     QString localAdminToken() const;
     void applyLocalAdminHeader(QNetworkRequest &req) const;
+    void applyDaemonTls(QNetworkRequest &req) const;
     static QString sanitizeSegment(const QString &raw);
     // sanitizeSegment applied to every '/'-separated segment of a
     // vault-relative folder/path argument; {} when any segment fails
