@@ -47,9 +47,10 @@ class FileCodecTest {
             .put("size", 2048L)
             .put("mime", "image/jpeg")
             .put("expiresAtMs", 1766800000000L)
-        val offer = FileCodec.parseOffer(data)
-        assertNotNull(offer)
-        assertEquals(id, offer!!.id)
+        val parsed = FileCodec.parseOffer(data)
+        assertNotNull(parsed)
+        val offer = parsed!!
+        assertEquals(id, offer.id)
         assertEquals("holiday.jpg", offer.name)
         assertEquals(2048L, offer.size)
         assertEquals("image/jpeg", offer.mime)
@@ -95,15 +96,17 @@ class FileCodecTest {
         assertNull(ShareTextCodec.payload("   "))
         val payload = ShareTextCodec.payload("  https://example.com  ")
         assertNotNull(payload)
-        assertEquals("url", payload!!.kind)
-        assertEquals("https://example.com", payload.text)
-        val json = ShareTextCodec.toJson(payload)
+        val urlPayload = payload!!
+        assertEquals("url", urlPayload.kind)
+        assertEquals("https://example.com", urlPayload.text)
+        val json = ShareTextCodec.toJson(urlPayload)
         assertEquals("url", json.getString("kind"))
 
         val big = ShareTextCodec.payload("a".repeat(20000))
         assertNotNull(big)
-        assertTrue(big!!.text.toByteArray(Charsets.UTF_8).size <= FileCodec.SHARE_TEXT_MAX_BYTES)
-        assertFalse(big.text.isEmpty())
+        val capped = big!!
+        assertTrue(capped.text.toByteArray(Charsets.UTF_8).size <= FileCodec.SHARE_TEXT_MAX_BYTES)
+        assertFalse(capped.text.isEmpty())
     }
 
     @Test
