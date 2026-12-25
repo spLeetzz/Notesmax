@@ -373,6 +373,7 @@ public:
     }
 
     QJsonArray pendingEvents;
+    QJsonArray notifications;
     QJsonObject snapshot;
     bool resyncNext = false;
     bool unauthorized = false;
@@ -439,6 +440,11 @@ private:
             }
             pendingEvents = QJsonArray();
             responseBody = QJsonDocument(reply).toJson(QJsonDocument::Compact);
+        } else if (method == "GET" && target.startsWith("/local/notifications")) {
+            responseBody = QJsonDocument(QJsonObject{
+                {QStringLiteral("notifications"), notifications},
+                {QStringLiteral("count"), notifications.size()},
+            }).toJson(QJsonDocument::Compact);
         } else if (method == "GET" && target.startsWith("/local/devices")) {
             responseBody = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
         } else if (method == "POST" && target.startsWith("/local/")) {
@@ -7578,6 +7584,155 @@ private slots:
         }
         QVERIFY(pairingVisible);
         QVERIFY(!card->isVisible());
+    }
+
+    void devicesNotificationsTileListsRepliesAndDismisses() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        QVERIFY(QDir().mkpath(vault.filePath(QStringLiteral(".notesmax-sync"))));
+        writeFile(vault.filePath(QStringLiteral(".notesmax-sync/local-admin.token")),
+                  QByteArray("qt-token"));
+        FakeDeviceDaemon daemon("qt-token");
+        QVERIFY(daemon.listen());
+        daemon.snapshot = fakeDeviceSnapshot(QJsonArray{QStringLiteral("notifications")});
+        const double nowMs = 1766700000000.0;
+        daemon.notifications = QJsonArray{
+            QJsonObject{
+                {QStringLiteral("deviceId"), QStringLiteral("dev1")},
+                {QStringLiteral("key"), QStringLiteral("k1")},
+                {QStringLiteral("appName"), QStringLiteral("Signal")},
+                {QStringLiteral("appPackage"), QStringLiteral("org.thoughtcrime.securesms")},
+                {QStringLiteral("title"), QStringLiteral("Asha")},
+                {QStringLiteral("text"), QStringLiteral("Dinner at 8?")},
+                {QStringLiteral("tsMs"), nowMs},
+                {QStringLiteral("receivedAtMs"), nowMs},
+                {QStringLiteral("hasReply"), true},
+            },
+            QJsonObject{
+                {QStringLiteral("deviceId"), QStringLiteral("dev1")},
+                {QStringLiteral("key"), QStringLiteral("k2")},
+                {QStringLiteral("appName"), QStringLiteral("Gmail")},
+                {QStringLiteral("appPackage"), QStringLiteral("com.google.android.gm")},
+                {QStringLiteral("title"), QStringLiteral("Invoice")},
+                {QStringLiteral("text"), QStringLiteral("Your invoice is ready")},
+                {QStringLiteral("tsMs"), nowMs},
+                {QStringLiteral("receivedAtMs"), nowMs},
+                {QStringLiteral("hasReply"), false},
+            },
+        };
+        qputenv("NOTESMAX_SYNC_PORT", QByteArray::number(daemon.port()));
+        qputenv("NOTESMAX_VAULT_DIR", vault.path().toUtf8());
+        QScopeGuard restoreEnv([]() {
+            qunsetenv("NOTESMAX_SYNC_PORT");
+            qunsetenv("NOTESMAX_VAULT_DIR");
+        });
+
+        Backend backend;
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->resize(1024, 768);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *devicesDialog = window->findChild<QObject *>(QStringLiteral("devicesDialog"));
+        auto *syncButton = window->findChild<QQuickItem *>(QStringLiteral("syncButton"));
+        QVERIFY(devicesDialog && syncButton);
+        QVERIFY(QMetaObject::invokeMethod(syncButton, "clicked"));
+        QTRY_VERIFY(devicesDialog->property("opened").toBool());
+
+        QList<QQuickItem *> visualItems;
+        collectVisualItems(window->contentItem(), visualItems);
+        QQuickItem *notificationsTile = nullptr;
+        for (QQuickItem *item : visualItems) {
+            if (item->objectName() == QStringLiteral("devicesTile_notifications"))
+                notificationsTile = item;
+        }
+        QVERIFY(notificationsTile);
+        const QPointF tileCenter = notificationsTile->mapToScene(
+            QPointF(notificationsTile->width() / 2.0, notificationsTile->height() / 2.0));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, tileCenter.toPoint());
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QStringLiteral("notifications"));
+        auto findItem = [window](const QString &name) -> QQuickItem * {
+            QList<QQuickItem *> items;
+            collectVisualItems(window->contentItem(), items);
+            for (QQuickItem *item : items) {
+                if (item->objectName() == name)
+                    return item;
+            }
+            return nullptr;
+        };
+
+        // Rows come from GET /local/notifications for the current device.
+        QTRY_VERIFY(findItem(QStringLiteral("notificationsRow_k1")));
+        QTRY_VERIFY(findItem(QStringLiteral("notificationsRow_k2")));
+        auto *titleLabel = findItem(QStringLiteral("notificationsTitle_k1"));
+        auto *textLabel = findItem(QStringLiteral("notificationsText_k1"));
+        QVERIFY(titleLabel && textLabel);
+        QCOMPARE(titleLabel->property("text").toString(), QStringLiteral("Asha"));
+        QCOMPARE(textLabel->property("text").toString(), QStringLiteral("Dinner at 8?"));
+        auto *noReplyButton = findItem(QStringLiteral("notificationsReply_k2"));
+        QVERIFY(noReplyButton);
+        QVERIFY(!noReplyButton->isVisible());
+        auto *emptyLabel = findItem(QStringLiteral("notificationsEmpty"));
+        QVERIFY(emptyLabel);
+        QVERIFY(!emptyLabel->isVisible());
+
+        // Reply expands an inline field and posts /local/notifications/reply.
+        auto *replyButton = findItem(QStringLiteral("notificationsReply_k1"));
+        QVERIFY(replyButton && replyButton->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(replyButton, "clicked"));
+        QTRY_VERIFY(findItem(QStringLiteral("notificationsReplyField_k1"))
+                    && findItem(QStringLiteral("notificationsReplyField_k1"))->isVisible());
+        auto *replyField = findItem(QStringLiteral("notificationsReplyField_k1"));
+        QTRY_VERIFY(replyField->hasActiveFocus());
+        auto *sheetLoader = window->findChild<QObject *>(QStringLiteral("devicesSheetLoader"));
+        QVERIFY(sheetLoader);
+        QObject *sheet = sheetLoader->property("item").value<QObject *>();
+        QVERIFY(sheet);
+        sheet->setProperty("replyText", QStringLiteral("On my way"));
+        QTRY_COMPARE(replyField->property("text").toString(), QStringLiteral("On my way"));
+        auto *sendButton = findItem(QStringLiteral("notificationsReplySend_k1"));
+        QVERIFY(sendButton);
+        QTRY_VERIFY(sendButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(sendButton, "clicked"));
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/notifications/reply")));
+        const int replyIndex = daemon.postedPaths.indexOf(
+            QStringLiteral("/local/notifications/reply"));
+        const QJsonObject replyBody = QJsonDocument::fromJson(
+            daemon.postedBodies.at(replyIndex)).object();
+        QCOMPARE(replyBody.value(QStringLiteral("deviceId")).toString(), QStringLiteral("dev1"));
+        QCOMPARE(replyBody.value(QStringLiteral("key")).toString(), QStringLiteral("k1"));
+        QCOMPARE(replyBody.value(QStringLiteral("text")).toString(), QStringLiteral("On my way"));
+        QTRY_VERIFY(!findItem(QStringLiteral("notificationsReplyField_k1"))
+                    || !findItem(QStringLiteral("notificationsReplyField_k1"))->isVisible());
+
+        // Dismiss posts /local/notifications/dismiss and drops the row.
+        auto *dismissButton = findItem(QStringLiteral("notificationsDismiss_k2"));
+        QVERIFY(dismissButton);
+        QVERIFY(QMetaObject::invokeMethod(dismissButton, "clicked"));
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/notifications/dismiss")));
+        const int dismissIndex = daemon.postedPaths.indexOf(
+            QStringLiteral("/local/notifications/dismiss"));
+        const QJsonObject dismissBody = QJsonDocument::fromJson(
+            daemon.postedBodies.at(dismissIndex)).object();
+        QCOMPARE(dismissBody.value(QStringLiteral("deviceId")).toString(), QStringLiteral("dev1"));
+        QCOMPARE(dismissBody.value(QStringLiteral("key")).toString(), QStringLiteral("k2"));
+        QTRY_VERIFY(!findItem(QStringLiteral("notificationsRow_k2")));
+
+        // A notification.removed event refreshes the list; the empty state shows.
+        daemon.notifications = QJsonArray{};
+        daemon.queueEvent(QStringLiteral("notification.removed"), QStringLiteral("dev1"),
+                          QJsonObject{{QStringLiteral("key"), QStringLiteral("k1")}});
+        QTRY_VERIFY(findItem(QStringLiteral("notificationsEmpty"))
+                    && findItem(QStringLiteral("notificationsEmpty"))->isVisible());
     }
 
 private:
