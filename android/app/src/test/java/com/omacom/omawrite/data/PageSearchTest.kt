@@ -6,7 +6,7 @@ import org.junit.Test
 
 /**
  * JVM tests for [PageSearch]. Ranking/scope/negation/AND vectors port the
- * desktop fixtures in `tests/omawrite_tests.cpp`
+ * desktop fixtures in `tests/notesmex_tests.cpp`
  * (`vaultSearchTagsBacklinksAndRecent`, `vaultSearchRankingMatchedInAndOperators`)
  * by construction — same paths, titles and contents, one page per hit field
  * for "quixotic" — against the semantics of `VaultManager::searchPages`
@@ -51,7 +51,7 @@ class PageSearchTest {
     private fun matchedIn(hits: List<SearchHit>) = hits.map { it.matchedIn }
     private fun scores(hits: List<SearchHit>) = hits.map { it.score }
 
-    // ---- Desktop ranking vectors (omawrite_tests.cpp:5374ff) ----
+    // ---- Desktop ranking vectors (notesmex_tests.cpp:5374ff) ----
 
     @Test
     fun rankingTitleTagPathBodyWithMatchedIn() {

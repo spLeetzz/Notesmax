@@ -813,11 +813,11 @@ void Backend::discardRecovery() {
     m_discardArmedForSwitch = true;
 }
 
-// A file named on the command line need not exist yet: `notesmax new.md`
+// A file named on the command line need not exist yet: `notesmex new.md`
 // starts a blank document that the first save writes to that path. Opening
 // from the file picker or reloading still requires the file to be there.
 void Backend::openOrStartFile(const QUrl &requestedUrl) {
-    // A relative path names a file in the directory Notesmax was started
+    // A relative path names a file in the directory notesmex was started
     // from; a recovery draft must not resolve it against another one later.
     const QFileInfo info(requestedUrl.toLocalFile());
     const QUrl url = requestedUrl.isLocalFile()

@@ -4,20 +4,22 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUN_BIN="$(command -v bun || echo "$HOME/.bun/bin/bun")"
 UNIT_DIR="$HOME/.config/systemd/user"
-UNIT_FILE="$UNIT_DIR/notesmax-sync.service"
-LEGACY_UNIT_FILE="$UNIT_DIR/omawrite-sync.service"
+UNIT_FILE="$UNIT_DIR/notesmex-sync.service"
+LEGACY_UNITS=("notesmax-sync.service" "omawrite-sync.service")
 
 mkdir -p "$UNIT_DIR"
 
-# Retire the pre-rename service so only notesmax-sync runs after this.
-if [[ -f "$LEGACY_UNIT_FILE" ]]; then
-  systemctl --user disable --now omawrite-sync.service 2>/dev/null || true
-  rm -f "$LEGACY_UNIT_FILE"
-fi
+# Retire the pre-rename services so only notesmex-sync runs after this.
+for legacy in "${LEGACY_UNITS[@]}"; do
+  if [[ -f "$UNIT_DIR/$legacy" ]]; then
+    systemctl --user disable --now "$legacy" 2>/dev/null || true
+    rm -f "$UNIT_DIR/$legacy"
+  fi
+done
 
 cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=Notesmax Local Vault & Clipboard Sync Daemon
+Description=notesmex Local Vault & Clipboard Sync Daemon
 After=network-online.target graphical-session.target
 
 [Service]
@@ -34,6 +36,6 @@ WantedBy=default.target graphical-session.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now notesmax-sync.service
-systemctl --user restart notesmax-sync.service
-systemctl --user status notesmax-sync.service --no-pager | head -n 15
+systemctl --user enable --now notesmex-sync.service
+systemctl --user restart notesmex-sync.service
+systemctl --user status notesmex-sync.service --no-pager | head -n 15

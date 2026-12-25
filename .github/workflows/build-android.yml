@@ -83,7 +83,7 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: notesmax-android-debug-apk-${{ github.run_number }}
+          name: notesmex-android-debug-apk-${{ github.run_number }}
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
@@ -91,7 +91,7 @@ jobs:
       - name: Upload Release APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: notesmax-android-release-apk-${{ github.run_number }}
+          name: notesmex-android-release-apk-${{ github.run_number }}
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
@@ -99,7 +99,7 @@ jobs:
       - name: Upload release APK checksum
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: notesmax-android-release-sha256sums-${{ github.run_number }}
+          name: notesmex-android-release-sha256sums-${{ github.run_number }}
           path: SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30

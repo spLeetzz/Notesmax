@@ -6,7 +6,7 @@ package com.omacom.omawrite.recorder
  * Every distinct text state typed in any app is kept:
  * - Each typing burst (text that keeps changing) becomes its own immutable
  *   snapshot entry once the user pauses, switches fields/apps, or opens
- *   Notesmax — snapshots are never overwritten by later typing.
+ *   notesmex — snapshots are never overwritten by later typing.
  * - Deletions are coalesced while they happen (consecutive backspaces) and
  *   then stored as their own recoverable entry, however short.
  * - Clearing a field (or sending, which empties the box) stores the cleared

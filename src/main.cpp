@@ -32,27 +32,35 @@ int main(int argc, char *argv[]) {
         return *exitCode;
 
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("notesmax"));
-    app.setDesktopFileName(QStringLiteral("notesmax"));
-    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("notesmax")));
+    app.setApplicationName(QStringLiteral("notesmex"));
+    app.setDesktopFileName(QStringLiteral("notesmex"));
+    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("notesmex")));
 
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Regular.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Italic.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Bold.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-BoldItalic.ttf"));
-    app.setOrganizationName(QStringLiteral("Notesmax"));
+    app.setOrganizationName(QStringLiteral("notesmex"));
 
-    // One-time carry-over of settings from the old Omawrite identity, so the
-    // API key, model, theme, and editor preferences survive the rename.
+    // One-time carry-over of settings from the old Notesmax and Omawrite
+    // identities, so the API key, model, theme, and editor preferences
+    // survive the rename.
     {
         const QString newConfig = QSettings().fileName();
-        const QString oldConfig = QDir(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation))
-                                      .filePath(QStringLiteral("Omacom/omawrite.conf"));
-        if (newConfig != oldConfig && !QFile::exists(newConfig) && QFile::exists(oldConfig)) {
-            QDir().mkpath(QFileInfo(newConfig).absolutePath());
-            // Create owner-only from the start: this file holds the API key.
-            QFile oldFile(oldConfig);
-            if (oldFile.open(QIODevice::ReadOnly)) {
+        const QString configDir = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+        const QStringList legacyConfigs = {
+            QDir(configDir).filePath(QStringLiteral("Notesmax/notesmax.conf")),
+            QDir(configDir).filePath(QStringLiteral("Omacom/omawrite.conf")),
+        };
+        if (!QFile::exists(newConfig)) {
+            for (const QString &oldConfig : legacyConfigs) {
+                if (oldConfig == newConfig || !QFile::exists(oldConfig))
+                    continue;
+                QDir().mkpath(QFileInfo(newConfig).absolutePath());
+                // Create owner-only from the start: this file holds the API key.
+                QFile oldFile(oldConfig);
+                if (!oldFile.open(QIODevice::ReadOnly))
+                    continue;
                 const QByteArray bytes = oldFile.readAll();
                 oldFile.close();
                 const int fd = ::open(newConfig.toUtf8().constData(), O_CREAT | O_EXCL | O_WRONLY, 0600);
@@ -72,26 +80,27 @@ int main(int argc, char *argv[]) {
                     }
                     ::close(fd);
                 }
-                if (migrated)
+                if (migrated) {
                     QFile::remove(oldConfig);
+                    break;
+                }
             }
         }
         // Tighten a pre-existing config (e.g. created 0644 before
         // umask(077) took effect, or by an older build) to owner-only
         // before Backend/AiCompleter can write the API key into it.
-        // The migration above already creates 0600, so this is
-        // idempotent there; a missing file needs no chmod.
         if (QFile::exists(newConfig))
             QFile::setPermissions(newConfig,
                                   QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-        // Security #13: the legacy config can linger beside the new one
+        // Security #13: a legacy config can linger beside the new one
         // (e.g. when the new config already existed, so migration never
         // ran), still holding the API key at a permissive mode. Tighten
-        // it whenever it exists, regardless of whether the new config
-        // existed. Tighten, don't destroy: leave the file in place.
-        if (QFile::exists(oldConfig))
-            QFile::setPermissions(oldConfig,
-                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        // it whenever it exists. Tighten, don't destroy: leave it in place.
+        for (const QString &oldConfig : legacyConfigs) {
+            if (oldConfig != newConfig && QFile::exists(oldConfig))
+                QFile::setPermissions(oldConfig,
+                                      QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        }
     }
 
     QQuickStyle::setStyle(QStringLiteral("Material"));
@@ -153,7 +162,7 @@ int main(int argc, char *argv[]) {
 
     engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
-        qCritical() << "Could not load the Notesmax interface; resource available:"
+        qCritical() << "Could not load the notesmex interface; resource available:"
                     << QFile::exists(QStringLiteral(":/Main.qml"));
         return -1;
     }

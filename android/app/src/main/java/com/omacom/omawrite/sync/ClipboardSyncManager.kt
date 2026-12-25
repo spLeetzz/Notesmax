@@ -181,7 +181,7 @@ class ClipboardSyncManager(
             prefs.lastClipboardSha = sha
             withContext(Dispatchers.Main) {
                 clipboard.setPrimaryClip(
-                    sensitiveClip(ClipData.newUri(context.contentResolver, "Omawrite Image", contentUri))
+                    sensitiveClip(ClipData.newUri(context.contentResolver, "notesmex Image", contentUri))
                 )
             }
             // Drop screenshots pulled earlier (pc_clip.* with another
@@ -210,7 +210,7 @@ class ClipboardSyncManager(
             }
             prefs.lastClipboardSha = sha
             withContext(Dispatchers.Main) {
-                clipboard.setPrimaryClip(sensitiveClip(ClipData.newPlainText("Omawrite PC", text)))
+                clipboard.setPrimaryClip(sensitiveClip(ClipData.newPlainText("notesmex PC", text)))
             }
             return@withContext "Synced text from PC"
         }
@@ -236,7 +236,7 @@ class ClipboardSyncManager(
                 } else {
                     // Clone the description: extras on the ClipData-owned
                     // copy are not reliably mutable across OEM builds.
-                    val cloned = ClipDescription(description.label ?: "Omawrite", mimeTypes)
+                    val cloned = ClipDescription(description.label ?: "notesmex", mimeTypes)
                     val extras = cloned.extras ?: PersistableBundle()
                     extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                     cloned.extras = extras

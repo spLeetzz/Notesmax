@@ -672,7 +672,7 @@ class SyncEngine(
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "omawrite-android/0.1")
+                setRequestProperty("User-Agent", "notesmex-android/0.1")
                 if (!token.isNullOrBlank()) {
                     setRequestProperty("Authorization", "Bearer $token")
                 }

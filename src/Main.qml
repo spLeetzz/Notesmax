@@ -13,7 +13,7 @@ ApplicationWindow {
     minimumWidth: 720
     minimumHeight: 520
     visible: true
-    title: (backend.modified ? "* " : "") + backend.fileName + " - " + qsTr("Notesmax")
+    title: (backend.modified ? "* " : "") + backend.fileName + " - " + qsTr("notesmex")
 
     readonly property bool darkMode: backend.darkMode
     readonly property color pageColor: backend.themeBackground
@@ -2812,7 +2812,7 @@ ApplicationWindow {
 
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("Auto-save paused — file changed outside Notesmax")
+                    text: qsTr("Auto-save paused — file changed outside notesmex")
                     color: win.textColor
                     font.family: "IBM Plex Mono"
                     font.pixelSize: win.scaledSize(11)

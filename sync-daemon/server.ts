@@ -53,10 +53,14 @@ interface VaultCacheSnapshot {
 
 export interface SyncServerOptions {
   vaultDir?: string;
+  /** Documents folder used to resolve the default vault (tests override it). */
+  docsDir?: string;
   port?: number;
   host?: string;
+  notesmexConfPath?: string;
+  /** @deprecated old name, still accepted as an alias for notesmexConfPath. */
   notesmaxConfPath?: string;
-  /** @deprecated old name, still accepted as an alias for notesmaxConfPath. */
+  /** @deprecated old name, still accepted as an alias for notesmexConfPath. */
   omawriteConfPath?: string;
   enableSystemClipboard?: boolean;
   clipboardProvider?: ClipboardProvider;
@@ -80,8 +84,36 @@ interface SyncSettings {
   shareAiOnPair: boolean;
 }
 
-const SYNC_META_DIR = ".notesmax-sync";
-const LEGACY_SYNC_META_DIR = ".omawrite-sync";
+const SYNC_META_DIR = ".notesmex-sync";
+// Metadata directories written by earlier product names, newest first.
+const LEGACY_SYNC_META_DIRS = [".notesmax-sync", ".omawrite-sync"];
+
+function envFirst(names: string[]): string | undefined {
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined && value.trim() !== "") return value;
+  }
+  return undefined;
+}
+
+// The vault directory under docsDir. A pre-rename Notesmax or Omawrite
+// vault is renamed to notesmex once; if the rename is refused the legacy
+// vault is used as-is so no data is lost.
+export function resolveDefaultVaultDir(docsDir: string): string {
+  const current = join(docsDir, "notesmex");
+  if (existsSync(current)) return current;
+  for (const legacyName of ["Notesmax", "Omawrite"]) {
+    const legacy = join(docsDir, legacyName);
+    if (!existsSync(legacy)) continue;
+    try {
+      renameSync(legacy, current);
+      return current;
+    } catch {
+      return legacy;
+    }
+  }
+  return current;
+}
 const DEFAULT_PORT = 47821;
 const PAIR_TTL_MS = 5 * 60 * 1000;
 const DEVICE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -289,7 +321,7 @@ function parseReconcileIntervalMs(raw: string | undefined): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) {
     console.warn(
-      `[notesmax-sync] WARNING: ignoring invalid NOTESMAX_RECONCILE_MS=${JSON.stringify(raw)}; using ${DEFAULT_RECONCILE_INTERVAL_MS}ms`,
+      `[notesmex-sync] WARNING: ignoring invalid NOTESMEX_RECONCILE_MS=${JSON.stringify(raw)}; using ${DEFAULT_RECONCILE_INTERVAL_MS}ms`,
     );
     return DEFAULT_RECONCILE_INTERVAL_MS;
   }
@@ -303,16 +335,16 @@ interface TlsConfig {
 }
 
 function resolveTlsConfig(): TlsConfig {
-  const certPath = process.env.NOTESMAX_TLS_CERT?.trim() || "";
-  const keyPath = process.env.NOTESMAX_TLS_KEY?.trim() || "";
+  const certPath = envFirst(["NOTESMEX_TLS_CERT", "NOTESMAX_TLS_CERT"])?.trim() || "";
+  const keyPath = envFirst(["NOTESMEX_TLS_KEY", "NOTESMAX_TLS_KEY"])?.trim() || "";
   if (!certPath && !keyPath) return { enabled: false };
   // Fail closed: opting into TLS via either variable must never silently
   // downgrade to plaintext. Unparseable cert/key material is rejected when
   // Bun.serve constructs the TLS listener during startup, which also throws.
   if (!certPath || !keyPath) {
-    const missing = !certPath ? "NOTESMAX_TLS_CERT" : "NOTESMAX_TLS_KEY";
+    const missing = !certPath ? "NOTESMEX_TLS_CERT" : "NOTESMEX_TLS_KEY";
     throw new Error(
-      `[notesmax-sync] TLS misconfiguration: ${missing} is not set (both NOTESMAX_TLS_CERT and NOTESMAX_TLS_KEY must be set to enable TLS)`,
+      `[notesmex-sync] TLS misconfiguration: ${missing} is not set (both NOTESMEX_TLS_CERT and NOTESMEX_TLS_KEY must be set to enable TLS)`,
     );
   }
   try {
@@ -323,12 +355,12 @@ function resolveTlsConfig(): TlsConfig {
     };
   } catch (e) {
     throw new Error(
-      `[notesmax-sync] TLS misconfiguration: could not read NOTESMAX_TLS_CERT/NOTESMAX_TLS_KEY files (${e instanceof Error ? e.message : String(e)})`,
+      `[notesmex-sync] TLS misconfiguration: could not read NOTESMEX_TLS_CERT/NOTESMEX_TLS_KEY files (${e instanceof Error ? e.message : String(e)})`,
     );
   }
 }
 
-function readNotesmaxAiConfig(confPath: string): {
+function readNotesmexAiConfig(confPath: string): {
   enabled: boolean;
   baseUrl: string;
   apiKey: string;
@@ -399,45 +431,54 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   // request handlers) so new vault/meta/history files are never created
   // group/world-readable; explicit modes below are belt-and-braces.
   process.umask(0o077);
-  const docsDir = join(homedir(), "Documents");
-  const defaultVaultDir = existsSync(join(docsDir, "Notesmax"))
-    ? join(docsDir, "Notesmax")
-    : existsSync(join(docsDir, "Omawrite"))
-      ? join(docsDir, "Omawrite")
-      : join(docsDir, "Notesmax");
-  const vaultDir = resolve(
-    options.vaultDir ||
-      process.env.NOTESMAX_VAULT_DIR ||
-      process.env.OMAWRITE_VAULT_DIR ||
-      defaultVaultDir,
-  );
-  const metaDir = join(vaultDir, SYNC_META_DIR);
-  const devicesFile = join(metaDir, "devices.json");
-  const tombstonesFile = join(metaDir, "tombstones.json");
-  const collectionTombstonesFile = join(metaDir, "collection-tombstones.json");
-  const manifestFile = join(metaDir, "manifest.json");
-  const historyDir = join(metaDir, "history");
-  const settingsFile = join(metaDir, "settings.json");
-  const localAdminTokenFile = join(metaDir, "local-admin.token");
-  const notesmaxConfCandidates = [
+  const docsDir = options.docsDir || join(homedir(), "Documents");
+  const defaultVaultDir = resolveDefaultVaultDir(docsDir);
+  const explicitVaultDir = envFirst([
+    "NOTESMEX_VAULT_DIR",
+    "NOTESMAX_VAULT_DIR",
+    "OMAWRITE_VAULT_DIR",
+  ]);
+  const vaultDirExplicit = Boolean(options.vaultDir || explicitVaultDir);
+  let vaultDir = resolve(options.vaultDir || explicitVaultDir || defaultVaultDir);
+  // Vault-derived paths stay reassignable so the daemon can follow the
+  // default vault when the desktop renames it (Notesmax/Omawrite -> notesmex)
+  // instead of serving from or recreating the old directory.
+  let metaDir = join(vaultDir, SYNC_META_DIR);
+  let devicesFile = join(metaDir, "devices.json");
+  let tombstonesFile = join(metaDir, "tombstones.json");
+  let collectionTombstonesFile = join(metaDir, "collection-tombstones.json");
+  let manifestFile = join(metaDir, "manifest.json");
+  let historyDir = join(metaDir, "history");
+  let settingsFile = join(metaDir, "settings.json");
+  let localAdminTokenFile = join(metaDir, "local-admin.token");
+  const notesmexConfCandidates = [
+    join(homedir(), ".config", "notesmex", "notesmex.conf"),
     join(homedir(), ".config", "Notesmax", "notesmax.conf"),
     join(homedir(), ".config", "Omacom", "omawrite.conf"),
   ];
-  const notesmaxConfPath =
+  const notesmexConfPath =
+    options.notesmexConfPath ||
     options.notesmaxConfPath ||
     options.omawriteConfPath ||
-    notesmaxConfCandidates.find((p) => existsSync(p)) ||
-    notesmaxConfCandidates[0];
+    notesmexConfCandidates.find((p) => existsSync(p)) ||
+    notesmexConfCandidates[0];
 
-  const reconcileIntervalMs = parseReconcileIntervalMs(process.env.NOTESMAX_RECONCILE_MS);
+  const reconcileIntervalMs = parseReconcileIntervalMs(
+    envFirst(["NOTESMEX_RECONCILE_MS", "NOTESMAX_RECONCILE_MS"]),
+  );
   const tlsConfig = resolveTlsConfig();
   const tlsEnabled = tlsConfig.enabled;
 
   mkdirSync(vaultDir, { recursive: true });
-  // One-time carry-over of paired devices/settings from the old meta dir name.
-  const legacyMetaDir = join(vaultDir, LEGACY_SYNC_META_DIR);
-  if (!existsSync(metaDir) && existsSync(legacyMetaDir)) {
-    renameSync(legacyMetaDir, metaDir);
+  // One-time carry-over of paired devices/settings from an old meta dir name.
+  if (!existsSync(metaDir)) {
+    for (const legacyName of LEGACY_SYNC_META_DIRS) {
+      const legacyMetaDir = join(vaultDir, legacyName);
+      if (existsSync(legacyMetaDir)) {
+        renameSync(legacyMetaDir, metaDir);
+        break;
+      }
+    }
   }
   mkdirSync(metaDir, { recursive: true, mode: 0o700 });
 
@@ -564,7 +605,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     mkdirSync(inboxDir, { recursive: true });
     writeFileSync(
       join(inboxDir, "Welcome.md"),
-      "# Welcome to Notesmax\n\nYour notes live as plain Markdown files inside collections.\n",
+      "# Welcome to notesmex\n\nYour notes live as plain Markdown files inside collections.\n",
       "utf8",
     );
   }
@@ -616,7 +657,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         saveJson(devicesFile, devices, true);
       } catch (e) {
         console.error(
-          `[notesmax-sync] failed to persist legacy device expiry backfill: ${e instanceof Error ? e.message : String(e)}`,
+          `[notesmex-sync] failed to persist legacy device expiry backfill: ${e instanceof Error ? e.message : String(e)}`,
         );
       }
     }
@@ -716,7 +757,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     }
     return token;
   }
-  const localAdminToken = loadOrCreateLocalAdminToken();
+  let localAdminToken = loadOrCreateLocalAdminToken();
   // In-memory page index keyed by relPath; populated lazily by listPages().
   const pageIndex = new Map<string, PageIndexEntry>();
   // GET /api/vault snapshot cache, so unchanged 304 polls skip listPages()'s
@@ -762,6 +803,66 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     options.clipboardProvider,
     join(metaDir, "clipboard.json"),
   );
+
+  // Adopt a different vault directory at runtime. Used when the desktop
+  // renamed the default vault out from under the pinned path: the meta
+  // directory (devices, tombstones, history, token) moved with the vault,
+  // so reload every cached file from the new location.
+  function relocateVault(nextVaultDir: string): void {
+    vaultDir = nextVaultDir;
+    metaDir = join(vaultDir, SYNC_META_DIR);
+    devicesFile = join(metaDir, "devices.json");
+    tombstonesFile = join(metaDir, "tombstones.json");
+    collectionTombstonesFile = join(metaDir, "collection-tombstones.json");
+    manifestFile = join(metaDir, "manifest.json");
+    historyDir = join(metaDir, "history");
+    settingsFile = join(metaDir, "settings.json");
+    localAdminTokenFile = join(metaDir, "local-admin.token");
+    if (!existsSync(metaDir)) {
+      for (const legacyName of LEGACY_SYNC_META_DIRS) {
+        const legacyMetaDir = join(vaultDir, legacyName);
+        if (existsSync(legacyMetaDir)) {
+          renameSync(legacyMetaDir, metaDir);
+          break;
+        }
+      }
+    }
+    if (!existsSync(metaDir)) mkdirSync(metaDir, { recursive: true, mode: 0o700 });
+    devices = loadJson<PairedDevice[]>(devicesFile, []);
+    if (!Array.isArray(devices)) devices = [];
+    tombstones = loadJson<Record<string, number>>(tombstonesFile, {});
+    collectionTombstones = loadJson<Record<string, number>>(collectionTombstonesFile, {});
+    if (
+      !collectionTombstones ||
+      typeof collectionTombstones !== "object" ||
+      Array.isArray(collectionTombstones)
+    ) {
+      collectionTombstones = {};
+    }
+    manifest = loadJson<Record<string, string>>(manifestFile, {});
+    settings = loadJson<SyncSettings>(settingsFile, { shareAiOnPair: false });
+    persistedDeviceIds = new Set(devices.map((d) => d.id));
+    lastPersistedLastSeenByDevice = new Map(
+      devices.map((d) => [d.id, d.lastSeenMs] as const),
+    );
+    knownCollections = new Set(listCollections());
+    pageIndex.clear();
+    vaultCache = null;
+    bumpVaultCacheGeneration();
+    pendingPair = null;
+    pairAttemptsByIp.clear();
+    clipboard.setPersistPath(join(metaDir, "clipboard.json"));
+    localAdminToken = loadOrCreateLocalAdminToken();
+  }
+
+  // The default vault directory moved (e.g. the desktop carried Notesmax or
+  // Omawrite over to notesmex): adopt the new path rather than serving from
+  // or recreating a ghost directory at the stale one.
+  function resyncVaultLocation(): void {
+    if (vaultDirExplicit || existsSync(vaultDir)) return;
+    const candidate = resolveDefaultVaultDir(docsDir);
+    if (candidate !== vaultDir && existsSync(candidate)) relocateVault(candidate);
+  }
 
   // Device set and per-device lastSeenMs as last written to devices.json
   // (seeded from the loaded file, so a fresh daemon does not rewrite it on
@@ -1297,7 +1398,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   }
 
   // Reconciler: manifest is the last-known page -> sha256 map. Runs once at
-  // startup and, unless NOTESMAX_RECONCILE_MS=0, periodically thereafter to
+  // startup and, unless NOTESMEX_RECONCILE_MS=0, periodically thereafter to
   // pick up external edits/deletes/renames made directly on disk while the
   // daemon is running. A manifest path missing on disk with no tombstone was
   // deleted on disk (while down or while running), so mint a tombstone to
@@ -1305,7 +1406,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   // matches exactly one untracked file on disk it was renamed instead, so
   // adopt the new path silently. Untracked files are adopted into the rebuilt
   // manifest. `snapshotChangedFiles` is false only for the legacy startup-only
-  // pass when periodic reconcile is disabled (NOTESMAX_RECONCILE_MS=0), keeping
+  // pass when periodic reconcile is disabled (NOTESMEX_RECONCILE_MS=0), keeping
   // that startup behaviour identical. Must never prevent startup or crash the
   // daemon: failures are logged and retried on the next pass.
   function reconcileManifestWithDisk(snapshotChangedFiles = false) {
@@ -1454,7 +1555,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
       // invalidate any cached snapshot rather than risk serving it torn.
       bumpVaultCacheGeneration();
       console.error(
-        `[notesmax-sync] reconcile pass failed, will retry on next pass: ${e instanceof Error ? e.message : String(e)}`,
+        `[notesmex-sync] reconcile pass failed, will retry on next pass: ${e instanceof Error ? e.message : String(e)}`,
       );
     }
   }
@@ -1502,21 +1603,33 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
   // Reconcile manifest/tombstones with pages deleted or renamed on disk while
   // down. When the periodic reconciler is enabled this startup pass is that
   // same pass (including changed-file snapshots); when disabled
-  // (NOTESMAX_RECONCILE_MS=0) it stays exactly the legacy one-shot startup pass.
+  // (NOTESMEX_RECONCILE_MS=0) it stays exactly the legacy one-shot startup pass.
   knownCollections = new Set(listCollections());
   reconcileManifestWithDisk(reconcileIntervalMs > 0);
 
   const server = Bun.serve({
-    hostname: options.host || process.env.NOTESMAX_SYNC_HOST || process.env.OMAWRITE_SYNC_HOST || "0.0.0.0",
-    port: options.port ?? Number(process.env.NOTESMAX_SYNC_PORT || process.env.OMAWRITE_SYNC_PORT || DEFAULT_PORT),
+    hostname:
+      options.host ||
+      envFirst(["NOTESMEX_SYNC_HOST", "NOTESMAX_SYNC_HOST", "OMAWRITE_SYNC_HOST"]) ||
+      "0.0.0.0",
+    port:
+      options.port ??
+      Number(
+        envFirst(["NOTESMEX_SYNC_PORT", "NOTESMAX_SYNC_PORT", "OMAWRITE_SYNC_PORT"]) ||
+          DEFAULT_PORT,
+      ),
     ...(tlsEnabled ? { tls: { cert: tlsConfig.cert!, key: tlsConfig.key! } } : {}),
     maxRequestBodySize: GLOBAL_MAX_REQUEST_BODY_BYTES,
     async fetch(req, srv) {
       const url = new URL(req.url);
       const pathname = url.pathname;
       const clientIp = srv.requestIP(req)?.address;
+      resyncVaultLocation();
+      if (!existsSync(vaultDir) && pathname.startsWith("/api/")) {
+        return json({ error: "Vault unavailable" }, 503);
+      }
 
-      // Local-only admin endpoints for Desktop Notesmax
+      // Local-only admin endpoints for Desktop notesmex
       if (pathname.startsWith("/local/")) {
         if (!isLocalAddress(clientIp)) {
           return json({ error: "Local access only" }, 403);
@@ -1549,7 +1662,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         // all /local routing: loopback alone is not authorization, any
         // local UID can connect. 401 (not 403) distinguishes "loopback
         // but not authorized" from the browser/proxy attack shapes.
-        const providedLocalToken = (req.headers.get("x-notesmax-admin-token") || "").trim();
+        const providedLocalToken = (req.headers.get("x-notesmex-admin-token") || "").trim();
         if (!localAdminToken || !timingSafeStringEqual(providedLocalToken, localAdminToken)) {
           return json({ error: "Unauthorized" }, 401);
         }
@@ -1560,6 +1673,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             port: srv.port,
             host: hostname(),
             vaultDir,
+            vaultAvailable: existsSync(vaultDir),
             clipboardProvider: clipboard.providerName,
             urls: discoverUrls(srv.port, tlsEnabled),
             shareAiOnPair: settings.shareAiOnPair,
@@ -1571,6 +1685,18 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
               lastSeenMs: d.lastSeenMs,
             })),
           });
+        }
+
+        // Desktop tells the daemon the vault directory moved (legacy
+        // Notesmax/Omawrite -> notesmex rename). Requests already heal on
+        // their own when the pinned directory vanishes; this makes the
+        // switch immediate even if the old path still exists.
+        if (req.method === "POST" && pathname === "/local/vault-moved") {
+          if (!vaultDirExplicit) {
+            const resolved = resolveDefaultVaultDir(docsDir);
+            if (resolved !== vaultDir && existsSync(resolved)) relocateVault(resolved);
+          }
+          return json({ ok: true, vaultDir });
         }
 
         if (req.method === "POST" && pathname === "/local/pair-qr") {
@@ -1829,7 +1955,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           } catch (e) {
             settings.shareAiOnPair = true;
             console.error(
-              `[notesmax-sync] failed to persist shareAiOnPair consumption before minting device: ${e instanceof Error ? e.message : String(e)}`,
+              `[notesmex-sync] failed to persist shareAiOnPair consumption before minting device: ${e instanceof Error ? e.message : String(e)}`,
             );
             return json({ error: "Failed to persist pairing settings" }, 503);
           }
@@ -1857,9 +1983,9 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         // later pairing; a read failure just pairs without AI config
         // instead of failing a pairing whose device token was already
         // minted and persisted.
-        let aiConfig: ReturnType<typeof readNotesmaxAiConfig> = null;
+        let aiConfig: ReturnType<typeof readNotesmexAiConfig> = null;
         try {
-          aiConfig = shouldShareAiOnPair ? readNotesmaxAiConfig(notesmaxConfPath) : null;
+          aiConfig = shouldShareAiOnPair ? readNotesmexAiConfig(notesmexConfPath) : null;
         } catch {
           aiConfig = null;
         } finally {
@@ -1869,7 +1995,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
               persistSettings();
             } catch (e) {
               console.error(
-                `[notesmax-sync] failed to persist shareAiOnPair consumption: ${e instanceof Error ? e.message : String(e)}`,
+                `[notesmex-sync] failed to persist shareAiOnPair consumption: ${e instanceof Error ? e.message : String(e)}`,
               );
             }
           }
@@ -2291,21 +2417,24 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         return json({ error: "Not found" }, 404);
       }
 
-      return json({ service: "notesmax-sync", ok: true });
+      return json({ service: "notesmex-sync", ok: true });
     },
   });
 
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   if (reconcileIntervalMs > 0) {
     reconcileTimer = setInterval(() => {
-      reconcileManifestWithDisk(true);
+      resyncVaultLocation();
+      if (existsSync(vaultDir)) reconcileManifestWithDisk(true);
     }, reconcileIntervalMs);
     (reconcileTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   return {
     server,
-    vaultDir,
+    get vaultDir() {
+      return vaultDir;
+    },
     tlsEnabled,
     stop: () => {
       if (reconcileTimer !== null) {
@@ -2322,9 +2451,9 @@ if (import.meta.main) {
   const daemon = createSyncDaemon();
   const scheme = daemon.tlsEnabled ? "https" : "http";
   console.log(
-    `[notesmax-sync] listening on ${scheme}://0.0.0.0:${daemon.server.port} (TLS ${daemon.tlsEnabled ? "on" : "off"}, vault: ${daemon.vaultDir})`,
+    `[notesmex-sync] listening on ${scheme}://0.0.0.0:${daemon.server.port} (TLS ${daemon.tlsEnabled ? "on" : "off"}, vault: ${daemon.vaultDir})`,
   );
   console.log(
-    `[notesmax-sync] reachable URLs: ${discoverUrls(daemon.server.port, daemon.tlsEnabled).join(", ") || "localhost only"}`,
+    `[notesmex-sync] reachable URLs: ${discoverUrls(daemon.server.port, daemon.tlsEnabled).join(", ") || "localhost only"}`,
   );
 }

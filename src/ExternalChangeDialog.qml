@@ -73,10 +73,10 @@ Dialog {
         Label {
             width: parent.width
             text: root.deleted
-                ? qsTr("This file was removed outside Notesmax. Keep your text as an unsaved document?")
+                ? qsTr("This file was removed outside notesmex. Keep your text as an unsaved document?")
                 : (root.locallyModified
-                   ? qsTr("This file changed outside Notesmax. Reloading will discard your changes.")
-                   : qsTr("This file changed outside Notesmax."))
+                   ? qsTr("This file changed outside notesmex. Reloading will discard your changes.")
+                   : qsTr("This file changed outside notesmex."))
             color: root.textColor
             wrapMode: Text.Wrap
             font.family: "IBM Plex Mono"

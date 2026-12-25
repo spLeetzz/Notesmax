@@ -145,7 +145,7 @@ class AiClient(private val prefs: PrefsStore) {
                     connectTimeout = 10_000
                     readTimeout = 12_000
                     setRequestProperty("Accept", "application/json")
-                    setRequestProperty("User-Agent", "notesmax-android/ai")
+                    setRequestProperty("User-Agent", "notesmex-android/ai")
                     if (apiKey.isNotBlank()) {
                         setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                     }
@@ -277,7 +277,7 @@ class AiClient(private val prefs: PrefsStore) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "notesex-android/ai")
+                setRequestProperty("User-Agent", "notesmex-android/ai")
                 if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
             }.also { connRef.set(it) }
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }

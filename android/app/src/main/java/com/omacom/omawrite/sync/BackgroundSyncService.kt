@@ -311,7 +311,7 @@ class BackgroundSyncService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Omawrite Background Sync",
+                "notesmex Background Sync",
                 NotificationManager.IMPORTANCE_MIN
             ).apply {
                 description = "Keeps notes and clipboard synced with your desktop."
@@ -336,7 +336,7 @@ class BackgroundSyncService : Service() {
         }
         return builder
             .setSmallIcon(R.drawable.ic_launcher_omawrite)
-            .setContentTitle("Omawrite Sync")
+            .setContentTitle("notesmex Sync")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openIntent)

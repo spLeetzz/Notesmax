@@ -161,7 +161,7 @@ fun QrScannerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "Point at Omawrite desktop QR code",
+                    text = "Point at notesmex desktop QR code",
                     color = Color(0xFFEEEEEE),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,

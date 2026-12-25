@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSyncDaemon } from "./server";
+import { createSyncDaemon, resolveDefaultVaultDir } from "./server";
 
 let workDir = "";
 let daemon: ReturnType<typeof createSyncDaemon> | null = null;
@@ -13,8 +13,8 @@ let localToken = "";
 let localAuth: Record<string, string> = {};
 
 beforeEach(() => {
-  workDir = mkdtempSync(join(tmpdir(), "notesmax-sync-test-"));
-  const confPath = join(workDir, "notesmax.conf");
+  workDir = mkdtempSync(join(tmpdir(), "notesmex-sync-test-"));
+  const confPath = join(workDir, "notesmex.conf");
   writeFileSync(
     confPath,
     "[ai]\nenabled=true\nbaseUrl=https://api.subq.ai/v1\napiKey=sk-test-secret\nmodel=subq-savant-1.4\n",
@@ -24,15 +24,15 @@ beforeEach(() => {
     vaultDir: join(workDir, "vault"),
     port: 0,
     host: "127.0.0.1",
-    notesmaxConfPath: confPath,
+    notesmexConfPath: confPath,
     enableSystemClipboard: false,
   });
   baseUrl = `http://127.0.0.1:${daemon.server.port}`;
   localToken = readFileSync(
-    join(workDir, "vault", ".notesmax-sync", "local-admin.token"),
+    join(workDir, "vault", ".notesmex-sync", "local-admin.token"),
     "utf8",
   ).trim();
-  localAuth = { "x-notesmax-admin-token": localToken };
+  localAuth = { "x-notesmex-admin-token": localToken };
 });
 
 afterEach(() => {
@@ -41,7 +41,7 @@ afterEach(() => {
   if (workDir) rmSync(workDir, { recursive: true, force: true });
 });
 
-describe("notesmax sync daemon", () => {
+describe("notesmex sync daemon", () => {
   test("pairs via single-use QR token, syncs collections/pages/conflicts/deletions, and shares AI config", async () => {
     // 1. Desktop generates QR pairing payload
     const qrRes = await fetch(`${baseUrl}/local/pair-qr`, {
@@ -407,13 +407,13 @@ describe("notesmax sync daemon", () => {
 
   function restartDaemon(reconcileEnv?: string) {
     daemon?.stop();
-    if (reconcileEnv === undefined) delete process.env.NOTESMAX_RECONCILE_MS;
-    else process.env.NOTESMAX_RECONCILE_MS = reconcileEnv;
+    if (reconcileEnv === undefined) delete process.env.NOTESMEX_RECONCILE_MS;
+    else process.env.NOTESMEX_RECONCILE_MS = reconcileEnv;
     daemon = createSyncDaemon({
       vaultDir: join(workDir, "vault"),
       port: 0,
       host: "127.0.0.1",
-      notesmaxConfPath: join(workDir, "notesmax.conf"),
+      notesmexConfPath: join(workDir, "notesmex.conf"),
       enableSystemClipboard: false,
     });
     baseUrl = `http://127.0.0.1:${daemon.server.port}`;
@@ -528,7 +528,7 @@ describe("notesmax sync daemon", () => {
       });
       expect(tombstoned).toBe(true);
     } finally {
-      delete process.env.NOTESMAX_RECONCILE_MS;
+      delete process.env.NOTESMEX_RECONCILE_MS;
     }
   });
 
@@ -818,7 +818,7 @@ describe("notesmax sync daemon", () => {
   test("clipboard persistence survives restart, expires by TTL, skips sensitive at rest", async () => {
     const paired = await pairDevice("Clip Phone");
     const auth = { Authorization: `Bearer ${paired.deviceToken}`, "Content-Type": "application/json" };
-    const clipPath = join(workDir, "vault", ".notesmax-sync", "clipboard.json");
+    const clipPath = join(workDir, "vault", ".notesmex-sync", "clipboard.json");
 
     // Sensitive-shaped text syncs live but is never persisted to disk.
     const sensitive = await fetch(`${baseUrl}/api/clipboard`, {
@@ -909,10 +909,10 @@ describe("notesmax sync daemon", () => {
   });
 
   test("tlsPartialConfigThrows: cert-only TLS config fails closed in createSyncDaemon", () => {
-    const priorCert = process.env.NOTESMAX_TLS_CERT;
-    const priorKey = process.env.NOTESMAX_TLS_KEY;
-    process.env.NOTESMAX_TLS_CERT = join(workDir, "tls-cert.pem");
-    delete process.env.NOTESMAX_TLS_KEY;
+    const priorCert = process.env.NOTESMEX_TLS_CERT;
+    const priorKey = process.env.NOTESMEX_TLS_KEY;
+    process.env.NOTESMEX_TLS_CERT = join(workDir, "tls-cert.pem");
+    delete process.env.NOTESMEX_TLS_KEY;
     try {
       // resolveTlsConfig() runs inside createSyncDaemon before any
       // mkdir/Bun.serve, so a partial config throws and nothing binds.
@@ -921,15 +921,15 @@ describe("notesmax sync daemon", () => {
           vaultDir: join(workDir, "vault-tls"),
           port: 0,
           host: "127.0.0.1",
-          notesmaxConfPath: join(workDir, "notesmax.conf"),
+          notesmexConfPath: join(workDir, "notesmex.conf"),
           enableSystemClipboard: false,
         }),
-      ).toThrow(/NOTESMAX_TLS_KEY/);
+      ).toThrow(/NOTESMEX_TLS_KEY/);
     } finally {
-      if (priorCert === undefined) delete process.env.NOTESMAX_TLS_CERT;
-      else process.env.NOTESMAX_TLS_CERT = priorCert;
-      if (priorKey === undefined) delete process.env.NOTESMAX_TLS_KEY;
-      else process.env.NOTESMAX_TLS_KEY = priorKey;
+      if (priorCert === undefined) delete process.env.NOTESMEX_TLS_CERT;
+      else process.env.NOTESMEX_TLS_CERT = priorCert;
+      if (priorKey === undefined) delete process.env.NOTESMEX_TLS_KEY;
+      else process.env.NOTESMEX_TLS_KEY = priorKey;
     }
   });
 
@@ -993,11 +993,11 @@ describe("notesmax sync daemon", () => {
     expect(v2.status).toBe(200);
 
     // Hand-write a 31-day-old version in the on-disk layout:
-    // vault/.notesmax-sync/history/<sha1(relPath)>/<ms>-<sha256(content)>.md
+    // vault/.notesmex-sync/history/<sha1(relPath)>/<ms>-<sha256(content)>.md
     const oldContent = "# Old\n\nancient version";
     const oldSha = createHash("sha256").update(oldContent, "utf8").digest("hex");
     const dirHash = createHash("sha1").update(pagePath, "utf8").digest("hex");
-    const historyDir = join(workDir, "vault", ".notesmax-sync", "history", dirHash);
+    const historyDir = join(workDir, "vault", ".notesmex-sync", "history", dirHash);
     mkdirSync(historyDir, { recursive: true });
     const oldName = `${Date.now() - 31 * 24 * 60 * 60 * 1000}-${oldSha}.md`;
     writeFileSync(join(historyDir, oldName), oldContent, "utf8");
@@ -1054,7 +1054,7 @@ describe("notesmax sync daemon", () => {
 
   test("local admin token (b): wrong token -> 401", async () => {
     const wrongToken = localToken === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64);
-    const wrongAuth = { "x-notesmax-admin-token": wrongToken };
+    const wrongAuth = { "x-notesmex-admin-token": wrongToken };
 
     expect((await fetch(`${baseUrl}/local/status`, { headers: wrongAuth })).status).toBe(401);
     expect(
@@ -1076,12 +1076,12 @@ describe("notesmax sync daemon", () => {
     ).toBe(401);
     // Wrong length must also be 401 (not 500) via the timingSafeStringEqual length guard.
     expect(
-      (await fetch(`${baseUrl}/local/status`, { headers: { "x-notesmax-admin-token": "short" } })).status,
+      (await fetch(`${baseUrl}/local/status`, { headers: { "x-notesmex-admin-token": "short" } })).status,
     ).toBe(401);
   });
 
   test("local admin token (d): file is 64-hex 0600 and token absent from /local/status body", async () => {
-    const tokenPath = join(workDir, "vault", ".notesmax-sync", "local-admin.token");
+    const tokenPath = join(workDir, "vault", ".notesmex-sync", "local-admin.token");
     expect(existsSync(tokenPath)).toBe(true);
     const fileToken = readFileSync(tokenPath, "utf8").trim();
     expect(fileToken).toMatch(/^[0-9a-f]{64}$/);
@@ -1096,19 +1096,19 @@ describe("notesmax sync daemon", () => {
   });
 
   test("local admin token (e): same token persists across restart", async () => {
-    const tokenPath = join(workDir, "vault", ".notesmax-sync", "local-admin.token");
+    const tokenPath = join(workDir, "vault", ".notesmex-sync", "local-admin.token");
     const tokenBefore = readFileSync(tokenPath, "utf8").trim();
     expect(tokenBefore).toBe(localToken);
     restartDaemon("0");
     expect(readFileSync(tokenPath, "utf8").trim()).toBe(tokenBefore);
     const res = await fetch(`${baseUrl}/local/status`, {
-      headers: { "x-notesmax-admin-token": tokenBefore },
+      headers: { "x-notesmex-admin-token": tokenBefore },
     });
     expect(res.status).toBe(200);
   });
 
   test("local admin token (f): deleted token file + restart mints a new token, old -> 401", async () => {
-    const tokenPath = join(workDir, "vault", ".notesmax-sync", "local-admin.token");
+    const tokenPath = join(workDir, "vault", ".notesmex-sync", "local-admin.token");
     const oldToken = localToken;
     rmSync(tokenPath, { force: true });
     restartDaemon("0");
@@ -1116,15 +1116,15 @@ describe("notesmax sync daemon", () => {
     expect(newToken).toMatch(/^[0-9a-f]{64}$/);
     expect(newToken).not.toBe(oldToken);
     expect(
-      (await fetch(`${baseUrl}/local/status`, { headers: { "x-notesmax-admin-token": oldToken } })).status,
+      (await fetch(`${baseUrl}/local/status`, { headers: { "x-notesmex-admin-token": oldToken } })).status,
     ).toBe(401);
     expect(
-      (await fetch(`${baseUrl}/local/status`, { headers: { "x-notesmax-admin-token": newToken } })).status,
+      (await fetch(`${baseUrl}/local/status`, { headers: { "x-notesmex-admin-token": newToken } })).status,
     ).toBe(200);
   });
 
   test("local admin token corruptRegenerated: corrupt token file is replaced with a fresh 64-hex 0600 token", async () => {
-    const tokenPath = join(workDir, "vault", ".notesmax-sync", "local-admin.token");
+    const tokenPath = join(workDir, "vault", ".notesmex-sync", "local-admin.token");
     // Seed the corrupt file on disk before the next daemon start, exactly
     // as a torn write would leave it, and prove the seed mode really is
     // 0644 (writeFileSync mode alone is umask-filtered on re-creation).
@@ -1141,13 +1141,13 @@ describe("notesmax sync daemon", () => {
     expect(newToken).not.toBe("x");
     expect(statSync(tokenPath).mode & 0o777).toBe(0o600);
     const res = await fetch(`${baseUrl}/local/status`, {
-      headers: { "x-notesmax-admin-token": newToken },
+      headers: { "x-notesmex-admin-token": newToken },
     });
     expect(res.status).toBe(200);
   });
 
   test("local admin token tokenPathSquattedThrows: token path as a directory fails closed (EISDIR)", async () => {
-    const tokenPath = join(workDir, "vault", ".notesmax-sync", "local-admin.token");
+    const tokenPath = join(workDir, "vault", ".notesmex-sync", "local-admin.token");
     daemon?.stop();
     daemon = null;
     rmSync(tokenPath, { force: true });
@@ -1161,7 +1161,7 @@ describe("notesmax sync daemon", () => {
         vaultDir: join(workDir, "vault"),
         port: 0,
         host: "127.0.0.1",
-        notesmaxConfPath: join(workDir, "notesmax.conf"),
+        notesmexConfPath: join(workDir, "notesmex.conf"),
         enableSystemClipboard: false,
       });
     } catch (e) {
@@ -1179,13 +1179,13 @@ describe("notesmax sync daemon", () => {
     const restoredToken = readFileSync(tokenPath, "utf8").trim();
     expect(restoredToken).toMatch(/^[0-9a-f]{64}$/);
     const res = await fetch(`${baseUrl}/local/status`, {
-      headers: { "x-notesmax-admin-token": restoredToken },
+      headers: { "x-notesmex-admin-token": restoredToken },
     });
     expect(res.status).toBe(200);
   });
 
   test("local admin token validAdoptedUnchanged: valid pre-seeded token is adopted byte-for-byte", async () => {
-    const tokenPath = join(workDir, "vault", ".notesmax-sync", "local-admin.token");
+    const tokenPath = join(workDir, "vault", ".notesmex-sync", "local-admin.token");
     const validToken = "0123456789abcdef".repeat(4);
     const seeded = `${validToken}\n`;
     daemon?.stop();
@@ -1197,7 +1197,7 @@ describe("notesmax sync daemon", () => {
     // Adopted, not regenerated: bytes are exactly the seeded ones.
     expect(readFileSync(tokenPath, "utf8")).toBe(seeded);
     const res = await fetch(`${baseUrl}/local/status`, {
-      headers: { "x-notesmax-admin-token": validToken },
+      headers: { "x-notesmex-admin-token": validToken },
     });
     expect(res.status).toBe(200);
   });
@@ -1701,5 +1701,105 @@ describe("notesmax sync daemon", () => {
       { headers: auth },
     );
     expect(pageRes.status).toBe(404);
+  });
+
+  test("legacy .notesmax-sync metadata is migrated to .notesmex-sync on startup", () => {
+    daemon?.stop();
+    daemon = null;
+    const legacyVault = join(workDir, "legacy-vault");
+    const legacyToken = "ab".repeat(32);
+    mkdirSync(join(legacyVault, ".notesmax-sync"), { recursive: true });
+    writeFileSync(join(legacyVault, ".notesmax-sync", "settings.json"), '{"shareAiOnPair":false}', "utf8");
+    writeFileSync(join(legacyVault, ".notesmax-sync", "local-admin.token"), `${legacyToken}\n`, "utf8");
+    daemon = createSyncDaemon({
+      vaultDir: legacyVault,
+      port: 0,
+      host: "127.0.0.1",
+      notesmexConfPath: join(workDir, "notesmex.conf"),
+      enableSystemClipboard: false,
+    });
+    expect(existsSync(join(legacyVault, ".notesmex-sync"))).toBe(true);
+    expect(existsSync(join(legacyVault, ".notesmax-sync"))).toBe(false);
+    expect(readFileSync(join(legacyVault, ".notesmex-sync", "settings.json"), "utf8")).toBe(
+      '{"shareAiOnPair":false}',
+    );
+    expect(readFileSync(join(legacyVault, ".notesmex-sync", "local-admin.token"), "utf8").trim()).toBe(
+      legacyToken,
+    );
+  });
+
+  test("resolveDefaultVaultDir carries a Notesmax or Omawrite vault over to notesmex", () => {
+    const docsNotesmax = join(workDir, "docs-notesmax");
+    mkdirSync(join(docsNotesmax, "Notesmax", "Inbox"), { recursive: true });
+    writeFileSync(join(docsNotesmax, "Notesmax", "Inbox", "a.md"), "hello", "utf8");
+    expect(resolveDefaultVaultDir(docsNotesmax)).toBe(join(docsNotesmax, "notesmex"));
+    expect(existsSync(join(docsNotesmax, "Notesmax"))).toBe(false);
+    expect(readFileSync(join(docsNotesmax, "notesmex", "Inbox", "a.md"), "utf8")).toBe("hello");
+
+    const docsOmawrite = join(workDir, "docs-omawrite");
+    mkdirSync(join(join(docsOmawrite, "Omawrite")), { recursive: true });
+    expect(resolveDefaultVaultDir(docsOmawrite)).toBe(join(docsOmawrite, "notesmex"));
+    expect(existsSync(join(docsOmawrite, "Omawrite"))).toBe(false);
+
+    const docsCurrent = join(workDir, "docs-current");
+    mkdirSync(join(docsCurrent, "notesmex"), { recursive: true });
+    mkdirSync(join(docsCurrent, "Notesmax"), { recursive: true });
+    expect(resolveDefaultVaultDir(docsCurrent)).toBe(join(docsCurrent, "notesmex"));
+    expect(existsSync(join(docsCurrent, "Notesmax"))).toBe(true);
+  });
+
+  test("re-resolves the default vault when the pinned directory is renamed away (no ghost vault)", async () => {
+    daemon?.stop();
+    daemon = null;
+    const fakeHome = mkdtempSync(join(tmpdir(), "notesmex-home-"));
+    try {
+      const docs = join(fakeHome, "Documents");
+      mkdirSync(join(docs, "Notesmax", "Inbox"), { recursive: true });
+      writeFileSync(join(docs, "Notesmax", "Inbox", "old.md"), "old vault page", "utf8");
+      daemon = createSyncDaemon({
+        docsDir: docs,
+        port: 0,
+        host: "127.0.0.1",
+        notesmexConfPath: join(workDir, "notesmex.conf"),
+        enableSystemClipboard: false,
+      });
+      baseUrl = `http://127.0.0.1:${daemon.server.port}`;
+      expect(daemon.vaultDir).toBe(join(docs, "notesmex"));
+      const token = readFileSync(
+        join(docs, "notesmex", ".notesmex-sync", "local-admin.token"),
+        "utf8",
+      ).trim();
+      localAuth = { "x-notesmex-admin-token": token };
+      const paired = await pairDevice("Migration Phone");
+
+      // Simulate the vault directory being renamed out from under the
+      // daemon's pinned default path.
+      renameSync(join(docs, "notesmex"), join(docs, "Notesmax"));
+
+      const statusRes = await fetch(`${baseUrl}/local/status`, { headers: localAuth });
+      expect(statusRes.status).toBe(200);
+      const status = (await statusRes.json()) as { vaultDir: string; vaultAvailable: boolean };
+      expect(status.vaultDir).toBe(join(docs, "notesmex"));
+      expect(status.vaultAvailable).toBe(true);
+      expect(existsSync(join(docs, "Notesmax"))).toBe(false);
+
+      // The paired device survives the relocation and new pages land in
+      // the adopted vault, alongside the vault's existing content.
+      const putRes = await fetch(`${baseUrl}/api/page`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${paired.deviceToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ path: "Inbox/new.md", content: "after rename" }),
+      });
+      expect(putRes.status).toBe(200);
+      expect(readFileSync(join(docs, "notesmex", "Inbox", "new.md"), "utf8")).toBe("after rename");
+      expect(readFileSync(join(docs, "notesmex", "Inbox", "old.md"), "utf8")).toBe("old vault page");
+      daemon.stop();
+      daemon = null;
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 });

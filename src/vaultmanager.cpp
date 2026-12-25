@@ -32,8 +32,10 @@ constexpr int localSyncTimeoutMs = 4000;
 // same page set. (C82 coordination.)
 constexpr int kMaxPageSegments = 8;
 
-QString defaultVaultDirectory() {
-    QString env = qEnvironmentVariable("NOTESMAX_VAULT_DIR").trimmed();
+QString defaultVaultDirectory(bool *migrated) {
+    QString env = qEnvironmentVariable("NOTESMEX_VAULT_DIR").trimmed();
+    if (env.isEmpty())
+        env = qEnvironmentVariable("NOTESMAX_VAULT_DIR").trimmed();
     if (env.isEmpty())
         env = qEnvironmentVariable("OMAWRITE_VAULT_DIR").trimmed();
     if (!env.isEmpty())
@@ -41,13 +43,12 @@ QString defaultVaultDirectory() {
     QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     if (docs.isEmpty())
         docs = QDir::homePath();
-    const QString current = QDir(docs).filePath(QStringLiteral("Notesmax"));
-    const QString legacy = QDir(docs).filePath(QStringLiteral("Omawrite"));
-    if (!QDir(current).exists() && QDir(legacy).exists()) {
-        // One-time carry-over from the old Omawrite vault name.
-        return QDir(docs).rename(QStringLiteral("Omawrite"), QStringLiteral("Notesmax")) ? current : legacy;
-    }
-    return current;
+    const QString current = QDir(docs).filePath(QStringLiteral("notesmex"));
+    const bool existed = QDir(current).exists();
+    const QString resolved = VaultManager::resolveVaultDirectory(docs);
+    if (migrated)
+        *migrated = !existed && resolved == current;
+    return resolved;
 }
 
 // Reads a page as UTF-8 text with LF endings, the same normalisation the
@@ -295,11 +296,47 @@ QString searchSnippet(const QString &body, const QString &query) {
 
 } // namespace
 
+QString VaultManager::resolveVaultDirectory(const QString &docsDir) {
+    QDir docs(docsDir);
+    const QString currentName = QStringLiteral("notesmex");
+    if (docs.exists(currentName))
+        return docs.filePath(currentName);
+    const QString legacyNames[] = {QStringLiteral("Notesmax"), QStringLiteral("Omawrite")};
+    for (const QString &legacyName : legacyNames) {
+        if (!docs.exists(legacyName))
+            continue;
+        // One-time carry-over from an old product name. If the rename is
+        // refused (e.g. a mount point), keep using the legacy vault as-is
+        // rather than starting an empty one.
+        if (docs.rename(legacyName, currentName))
+            return docs.filePath(currentName);
+        return docs.filePath(legacyName);
+    }
+    return docs.filePath(currentName);
+}
+
+void VaultManager::migrateLegacySyncMetaDir(const QString &vaultDir) {
+    QDir vault(vaultDir);
+    if (!vault.exists() || vault.exists(QStringLiteral(".notesmex-sync")))
+        return;
+    const QString legacyNames[] = {QStringLiteral(".notesmax-sync"), QStringLiteral(".omawrite-sync")};
+    for (const QString &legacyName : legacyNames) {
+        if (vault.exists(legacyName)) {
+            vault.rename(legacyName, QStringLiteral(".notesmex-sync"));
+            return;
+        }
+    }
+}
+
 VaultManager::VaultManager(QObject *parent)
-    : QObject(parent)
-    , m_vaultDir(defaultVaultDirectory()) {
+    : QObject(parent) {
+    bool migratedVault = false;
+    m_vaultDir = defaultVaultDirectory(&migratedVault);
+    migrateLegacySyncMetaDir(m_vaultDir);
     m_vaultAbsPath = QDir(m_vaultDir).absolutePath();
-    QString envPort = qEnvironmentVariable("NOTESMAX_SYNC_PORT").trimmed();
+    QString envPort = qEnvironmentVariable("NOTESMEX_SYNC_PORT").trimmed();
+    if (envPort.isEmpty())
+        envPort = qEnvironmentVariable("NOTESMAX_SYNC_PORT").trimmed();
     if (envPort.isEmpty())
         envPort = qEnvironmentVariable("OMAWRITE_SYNC_PORT").trimmed();
     bool ok = false;
@@ -312,6 +349,8 @@ VaultManager::VaultManager(QObject *parent)
     connect(&m_refreshCoalesceTimer, &QTimer::timeout, this, [this]() { incrementalRefresh(); });
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this,
             [this](const QString &) { m_refreshCoalesceTimer.start(); });
+    if (migratedVault)
+        notifyDaemonOfVaultMoved();
     refresh();
 }
 
@@ -327,7 +366,7 @@ QString VaultManager::daemonBaseUrl() const {
 }
 
 QString VaultManager::localAdminToken() const {
-    QFile f(QDir(m_vaultDir).filePath(QStringLiteral(".notesmax-sync/local-admin.token")));
+    QFile f(QDir(m_vaultDir).filePath(QStringLiteral(".notesmex-sync/local-admin.token")));
     if (!f.open(QIODevice::ReadOnly))
         return {};
     return QString::fromUtf8(f.readAll()).trimmed();
@@ -336,7 +375,7 @@ QString VaultManager::localAdminToken() const {
 void VaultManager::applyLocalAdminHeader(QNetworkRequest &req) const {
     const QString token = localAdminToken();
     if (!token.isEmpty())
-        req.setRawHeader(QByteArrayLiteral("X-Notesmax-Admin-Token"), token.toUtf8());
+        req.setRawHeader(QByteArrayLiteral("X-Notesmex-Admin-Token"), token.toUtf8());
 }
 
 QString VaultManager::sanitizeSegment(const QString &raw) {
@@ -470,7 +509,7 @@ VaultManager::VaultScan VaultManager::scanVault() const {
     scan.dirs.append(m_vaultAbsPath);
 
     // Iterative depth-first walk. Dot-segments are skipped at every
-    // level (covers .notesmax-sync and hidden folders/files) and
+    // level (covers .notesmex-sync and hidden folders/files) and
     // directory symlinks are never followed (cycle/dupe guard);
     // symlinked *files* still count as files, as entryInfoList did.
     struct Frame {
@@ -623,7 +662,7 @@ void VaultManager::refresh() {
         if (!QFile::exists(welcomePath)) {
             QFile welcome(welcomePath);
             if (welcome.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                welcome.write("# Welcome to Notesmax\n\n"
+                welcome.write("# Welcome to notesmex\n\n"
                               "Your notes live as plain Markdown files inside collections.\n\n"
                               "- Press Ctrl+\\ to open the sidebar\n"
                               "- Pair your phone from Phone Sync & QR (Ctrl+Shift+Y)\n");
@@ -1532,7 +1571,7 @@ void prunePageHistory(const QDir &dir) {
 // timestamp+sha256) and drop the source dir. Best-effort, then pruned with
 // the unified retention above.
 void carryPageHistory(const QString &vaultDir, const QString &fromRel, const QString &toRel) {
-    const QDir historyRoot = QDir(vaultDir).filePath(QStringLiteral(".notesmax-sync/history"));
+    const QDir historyRoot = QDir(vaultDir).filePath(QStringLiteral(".notesmex-sync/history"));
     const QString fromName = historyDirName(fromRel);
     const QString toName = historyDirName(toRel);
     if (fromName == toName || !QDir(historyRoot.filePath(fromName)).exists())
@@ -1573,7 +1612,7 @@ void VaultManager::snapshotForHistory(const QString &relPath) {
     const QString sha = QString::fromLatin1(
         QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
     const QDir histDir = QDir(m_vaultDir).filePath(
-        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+        QStringLiteral(".notesmex-sync/history/") + historyDirName(rel));
     QDir().mkpath(histDir.absolutePath());
     const QString fileName = QStringLiteral("%1-%2.md")
                                  .arg(info.lastModified().toMSecsSinceEpoch()).arg(sha);
@@ -1607,7 +1646,7 @@ QVariantList VaultManager::pageHistory(const QString &relPath) {
     if (rel.isEmpty())
         return result;
     const QDir histDir = QDir(m_vaultDir).filePath(
-        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+        QStringLiteral(".notesmex-sync/history/") + historyDirName(rel));
     QList<QVariantMap> entries;
     for (const QString &name : histDir.entryList({QStringLiteral("*.md")}, QDir::Files)) {
         const QRegularExpressionMatch match = versionFileRe().match(name);
@@ -1638,7 +1677,7 @@ bool VaultManager::restoreVersion(const QString &relPath, const QString &version
     if (rel.isEmpty())
         return false;
     const QDir histDir = QDir(m_vaultDir).filePath(
-        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+        QStringLiteral(".notesmex-sync/history/") + historyDirName(rel));
     QFile versionFile(histDir.filePath(versionId + QStringLiteral(".md")));
     if (!versionFile.open(QIODevice::ReadOnly))
         return false;
@@ -1667,7 +1706,7 @@ QString VaultManager::pageVersionPreview(const QString &relPath, const QString &
     if (rel.isEmpty())
         return {};
     const QDir histDir = QDir(m_vaultDir).filePath(
-        QStringLiteral(".notesmax-sync/history/") + historyDirName(rel));
+        QStringLiteral(".notesmex-sync/history/") + historyDirName(rel));
     QFile file(histDir.filePath(versionId + QStringLiteral(".md")));
     if (!file.open(QIODevice::ReadOnly))
         return {};
@@ -1975,6 +2014,23 @@ QString VaultManager::resolveWikilink(const QString &target, const QString &sour
         clean = clean.left(hash);
     const PageEntry *source = sourceRelPath.isEmpty() ? nullptr : findEntryForPath(sourceRelPath);
     return resolveLinkTarget(clean, source);
+}
+
+void VaultManager::notifyDaemonOfVaultMoved() {
+    // The vault was just renamed to notesmex. An already-running daemon
+    // pinned to the old path must adopt the new directory; if no daemon is
+    // listening the request fails silently and its next request re-resolves.
+    QNetworkRequest req(QUrl(daemonBaseUrl() + QStringLiteral("/local/vault-moved")));
+    applyLocalAdminHeader(req);
+    req.setTransferTimeout(localSyncTimeoutMs);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QNetworkReply *reply = m_network.post(req, QByteArrayLiteral("{}"));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (status >= 200 && status < 300)
+            refreshSyncStatus();
+    });
 }
 
 void VaultManager::notifyDaemonOfRename(const QString &fromRel, const QString &toRel) {

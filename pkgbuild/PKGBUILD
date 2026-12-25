@@ -1,5 +1,5 @@
-# Maintainer: Notesmax contributors
-pkgname=notesmax
+# Maintainer: notesmex contributors
+pkgname=notesmex
 # Manual sync: bump pkgver alongside each git tag. CMake derives
 # PROJECT_VERSION from `git describe` (e.g. v0.7.9-28-gc5b3be1 -> 0.7.9);
 # an in-tree makepkg run could derive it the same way, but pkgver stays

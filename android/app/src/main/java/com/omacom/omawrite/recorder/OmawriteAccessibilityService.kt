@@ -260,7 +260,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank()) return
         if (pkg == packageName) {
-            // Opening Notesmax itself: flush pending bursts/deletions so the
+            // Opening notesmex itself: flush pending bursts/deletions so the
             // Vault tab is up to date the moment the user looks at it.
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 mainHandler.removeCallbacks(flushRunnable)
@@ -1285,7 +1285,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, selEnd)
         }
         node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-        writeSelfClip(cm, ClipData.newPlainText("Omawrite", addition))
+        writeSelfClip(cm, ClipData.newPlainText("notesmex", addition))
         pendingPasteRestoreClip = priorClip
         pendingPasteRestoreText = addition
         val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)

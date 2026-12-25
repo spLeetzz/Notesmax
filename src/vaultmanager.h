@@ -33,6 +33,14 @@ public:
     explicit VaultManager(QObject *parent = nullptr);
     ~VaultManager() override;
 
+    // The vault directory under docsDir, carrying a pre-rename Notesmax or
+    // Omawrite vault over to notesmex once. Public static so tests can cover
+    // the migration without touching the user's Documents folder.
+    static QString resolveVaultDirectory(const QString &docsDir);
+    // Renames a legacy .notesmax-sync or .omawrite-sync metadata directory
+    // to .notesmex-sync if the new one does not exist yet.
+    static void migrateLegacySyncMetaDir(const QString &vaultDir);
+
     QString vaultDir() const { return m_vaultDir; }
     QVariantList collections() const { return m_collections; }
     // Every #tag in the vault as {tag, name, count} maps; see tags() in the
@@ -103,7 +111,7 @@ public:
     Q_INVOKABLE QVariantList recentPages(int limit);
 
     // Snapshot a vault page's current on-disk bytes into the shared history
-    // store (.notesmax-sync/history/<sha1(path)>/), same layout the sync
+    // store (.notesmex-sync/history/<sha1(path)>/), same layout the sync
     // daemon uses, so desktop autosaves are recoverable too. Best-effort:
     // failures are silent and never block the triggering write.
     Q_INVOKABLE void snapshotForHistory(const QString &relPath);
@@ -197,7 +205,7 @@ private:
     };
     VaultScan scanVault() const;
     QString daemonBaseUrl() const;
-    // Reads <vaultDir>/.notesmax-sync/local-admin.token fresh on every
+    // Reads <vaultDir>/.notesmex-sync/local-admin.token fresh on every
     // call (the daemon may mint it after this process launched, and a
     // manual rotation must apply without a restart). "" when the file
     // is absent/unreadable; callers then send no header and the daemon
@@ -222,6 +230,7 @@ private:
     // metaDir admin-token header like every other /local call. The
     // daemon adopts the already-moved file. A non-2xx reply is never
     // retried with force: it surfaces through syncError/syncChanged.
+    void notifyDaemonOfVaultMoved();
     void notifyDaemonOfRename(const QString &fromRel, const QString &toRel);
     // Shared rename/move tail: snapshot, unlink-free rename with target
     // parent creation, history carry, daemon notify, wikilink rewrite,

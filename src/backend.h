@@ -186,7 +186,7 @@ signals:
     void historyChanged();
 
 private:
-    friend class OmawriteTest;
+    friend class NotesmexTest;
 
     // One theme, built-in or parsed from a user theme file. User themes win
     // over a built-in preset carrying the same id.

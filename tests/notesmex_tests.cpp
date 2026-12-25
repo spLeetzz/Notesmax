@@ -23,6 +23,7 @@
 #include "cli.h"
 
 #include "backend.h"
+#include "vaultmanager.h"
 #include "aicompleter.h"
 #include "markdownhighlighter.h"
 #include "portalfilepicker.h"
@@ -148,7 +149,7 @@ private:
     QtMessageHandler m_previous = nullptr;
 };
 
-// Omawrite's sources, beside the tests.
+// notesmex's sources, beside the tests.
 static QString sourceFolder() {
     return QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
 }
@@ -335,7 +336,7 @@ static QStringList catalogProblems(const QString &folder) {
     return problems;
 }
 
-class OmawriteTest : public QObject {
+class NotesmexTest : public QObject {
     Q_OBJECT
 
 private slots:
@@ -476,11 +477,11 @@ private slots:
 
     void answersHelpBeforeOpeningAWindow() {
         const QString usage = Cli::usage();
-        QVERIFY(usage.contains(QStringLiteral("notesmax [FILE]")));
+        QVERIFY(usage.contains(QStringLiteral("notesmex [FILE]")));
         QVERIFY(usage.contains(QStringLiteral("-h, --help")));
 
         const auto answer = [](const QStringList &arguments) {
-            return Cli::handleArguments(QStringList{QStringLiteral("omawrite")} + arguments);
+            return Cli::handleArguments(QStringList{QStringLiteral("notesmex")} + arguments);
         };
         QCOMPARE(answer({QStringLiteral("--help")}), std::optional<int>(0));
         QCOMPARE(answer({QStringLiteral("-h")}), std::optional<int>(0));
@@ -492,6 +493,86 @@ private slots:
         QCOMPARE(answer({QStringLiteral("-platform"), QStringLiteral("offscreen")}),
                  std::nullopt);
         QCOMPARE(answer({QStringLiteral("-notes.md")}), std::nullopt);
+    }
+
+    void carriesLegacyVaultsOverToNotesmex() {
+        QTemporaryDir docs;
+        QVERIFY(docs.isValid());
+        const QDir root(docs.path());
+
+        // Notesmax vault is renamed to notesmex with its pages intact.
+        QVERIFY(root.mkpath(QStringLiteral("Notesmax/Inbox")));
+        {
+            QFile legacy(root.filePath(QStringLiteral("Notesmax/Inbox/page.md")));
+            QVERIFY(legacy.open(QIODevice::WriteOnly));
+            legacy.write("hello notesmex");
+        }
+        QCOMPARE(VaultManager::resolveVaultDirectory(docs.path()),
+                 root.filePath(QStringLiteral("notesmex")));
+        QVERIFY(!root.exists(QStringLiteral("Notesmax")));
+        {
+            QFile moved(root.filePath(QStringLiteral("notesmex/Inbox/page.md")));
+            QVERIFY(moved.open(QIODevice::ReadOnly));
+            QCOMPARE(moved.readAll(), QByteArray("hello notesmex"));
+        }
+
+        // An Omawrite vault is carried over too.
+        QTemporaryDir oldDocs;
+        QVERIFY(oldDocs.isValid());
+        const QDir oldRoot(oldDocs.path());
+        QVERIFY(oldRoot.mkpath(QStringLiteral("Omawrite")));
+        QCOMPARE(VaultManager::resolveVaultDirectory(oldDocs.path()),
+                 oldRoot.filePath(QStringLiteral("notesmex")));
+        QVERIFY(!oldRoot.exists(QStringLiteral("Omawrite")));
+
+        // An existing notesmex vault wins; legacy directories are left alone.
+        QTemporaryDir bothDocs;
+        QVERIFY(bothDocs.isValid());
+        const QDir bothRoot(bothDocs.path());
+        QVERIFY(bothRoot.mkpath(QStringLiteral("notesmex")));
+        QVERIFY(bothRoot.mkpath(QStringLiteral("Notesmax")));
+        QCOMPARE(VaultManager::resolveVaultDirectory(bothDocs.path()),
+                 bothRoot.filePath(QStringLiteral("notesmex")));
+        QVERIFY(bothRoot.exists(QStringLiteral("Notesmax")));
+    }
+
+    void migratesLegacySyncMetadataDirectory() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        const QDir root(vault.path());
+
+        QVERIFY(root.mkpath(QStringLiteral(".notesmax-sync/history")));
+        {
+            QFile token(root.filePath(QStringLiteral(".notesmax-sync/local-admin.token")));
+            QVERIFY(token.open(QIODevice::WriteOnly));
+            token.write("legacy-token");
+        }
+        VaultManager::migrateLegacySyncMetaDir(vault.path());
+        QVERIFY(root.exists(QStringLiteral(".notesmex-sync")));
+        QVERIFY(!root.exists(QStringLiteral(".notesmax-sync")));
+        {
+            QFile token(root.filePath(QStringLiteral(".notesmex-sync/local-admin.token")));
+            QVERIFY(token.open(QIODevice::ReadOnly));
+            QCOMPARE(token.readAll(), QByteArray("legacy-token"));
+        }
+
+        // The pre-Omawrite name migrates as well.
+        QTemporaryDir oldVault;
+        QVERIFY(oldVault.isValid());
+        const QDir oldRoot(oldVault.path());
+        QVERIFY(oldRoot.mkpath(QStringLiteral(".omawrite-sync")));
+        VaultManager::migrateLegacySyncMetaDir(oldVault.path());
+        QVERIFY(oldRoot.exists(QStringLiteral(".notesmex-sync")));
+        QVERIFY(!oldRoot.exists(QStringLiteral(".omawrite-sync")));
+
+        // Once the new directory exists, legacy ones are not touched.
+        QTemporaryDir bothVault;
+        QVERIFY(bothVault.isValid());
+        const QDir bothRoot(bothVault.path());
+        QVERIFY(bothRoot.mkpath(QStringLiteral(".notesmex-sync")));
+        QVERIFY(bothRoot.mkpath(QStringLiteral(".notesmax-sync")));
+        VaultManager::migrateLegacySyncMetaDir(bothVault.path());
+        QVERIFY(bothRoot.exists(QStringLiteral(".notesmax-sync")));
     }
 
     void printsInPointsNotPixels() {
@@ -2506,8 +2587,8 @@ private slots:
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
         writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         Backend backend;
         QQmlEngine engine;
@@ -2547,12 +2628,12 @@ private slots:
         QVERIFY(daemon.waitForReadyRead(5000));
         const QString address = QString::fromUtf8(daemon.readLine()).trimmed();
         QDBusConnection serviceBus =
-            QDBusConnection::connectToBus(address, QStringLiteral("notesmax-portal-service"));
+            QDBusConnection::connectToBus(address, QStringLiteral("notesmex-portal-service"));
         QDBusConnection clientBus =
-            QDBusConnection::connectToBus(address, QStringLiteral("notesmax-portal-client"));
+            QDBusConnection::connectToBus(address, QStringLiteral("notesmex-portal-client"));
         const auto cleanup = qScopeGuard([&] {
-            QDBusConnection::disconnectFromBus(QStringLiteral("notesmax-portal-client"));
-            QDBusConnection::disconnectFromBus(QStringLiteral("notesmax-portal-service"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("notesmex-portal-client"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("notesmex-portal-service"));
             daemon.kill();
             daemon.waitForFinished();
         });
@@ -3557,8 +3638,8 @@ private slots:
         // genuinely untitled, as this test assumes.
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         Backend backend;
         QQmlEngine engine;
@@ -4640,7 +4721,7 @@ private slots:
         }
         QCOMPARE(readFile(path), QByteArray());
 
-        // The file moves on before Omawrite comes back.
+        // The file moves on before notesmex comes back.
         writeFile(path, "newer on disk");
 
         // Earlier tests may have left drafts of their own; claim until ours.
@@ -4977,8 +5058,8 @@ private slots:
         // genuinely untitled, as this test assumes.
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         Backend backend;
         backend.ai()->setDebounceMs(15);
@@ -5442,8 +5523,8 @@ private slots:
     void vaultSearchTagsBacklinksAndRecent() {
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         const QDir root(vaultDir.path());
         QVERIFY(root.mkpath(QStringLiteral("Inbox")));
@@ -5529,14 +5610,14 @@ private slots:
     }
 
     void vaultGraphDataShape() {
-        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         // Empty vault (existing-but-empty dir: refresh seeds nothing):
         // one map holding empty node and edge arrays.
         {
             QTemporaryDir emptyVaultDir;
             QVERIFY(emptyVaultDir.isValid());
-            qputenv("NOTESMAX_VAULT_DIR", emptyVaultDir.path().toUtf8());
+            qputenv("NOTESMEX_VAULT_DIR", emptyVaultDir.path().toUtf8());
 
             VaultManager emptyVault;
             const QVariantList emptyGraph = emptyVault.graphData();
@@ -5548,7 +5629,7 @@ private slots:
 
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
 
         const QDir root(vaultDir.path());
         QVERIFY(root.mkpath(QStringLiteral("Inbox")));
@@ -5622,8 +5703,8 @@ private slots:
     void vaultScanDepthAndCaseCaps() {
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         const QDir root(vaultDir.path());
         const auto writePage = [&root](const QString &rel, const QString &content) {
@@ -5707,7 +5788,7 @@ private slots:
     // segments and copy fence segments (delimiters, info strings,
     // interiors) byte-for-byte (rewriteBody, vaultmanager.cpp).
     void renamePagePreservesFencedLinks() {
-        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
         const auto writePage = [](const QDir &root, const QString &rel, const QString &content) {
             QFile file(root.filePath(rel));
             QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -5717,7 +5798,7 @@ private slots:
         const auto freshVault = [&writePage](QTemporaryDir &dir, const QString &linkRel,
                                              const QString &linkBody) {
             QVERIFY(dir.isValid());
-            qputenv("NOTESMAX_VAULT_DIR", dir.path().toUtf8());
+            qputenv("NOTESMEX_VAULT_DIR", dir.path().toUtf8());
             const QDir root(dir.path());
             QVERIFY(root.mkpath(QStringLiteral("Inbox")));
             writePage(root, QStringLiteral("Inbox/Old.md"), QStringLiteral("# Old\n"));
@@ -5839,8 +5920,8 @@ private slots:
     void vaultSearchRankingMatchedInAndOperators() {
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         const QDir root(vaultDir.path());
         QVERIFY(root.mkpath(QStringLiteral("Inbox")));
@@ -6661,8 +6742,8 @@ private slots:
         // below is created in this vault by createPage itself.
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         Backend backend;
         const QUrl pageUrl = backend.vault()->createPage(QStringLiteral("Inbox"),
@@ -7026,8 +7107,8 @@ private slots:
     void vaultGraphDialogSmoke() {
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
@@ -7072,8 +7153,8 @@ private slots:
     void sidebarTreeHomeEndFromHeader() {
         QTemporaryDir vaultDir;
         QVERIFY(vaultDir.isValid());
-        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
-        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+        qputenv("NOTESMEX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("NOTESMEX_VAULT_DIR"); });
 
         const QDir root(vaultDir.path());
         QVERIFY(root.mkpath(QStringLiteral("Inbox")));
@@ -7257,5 +7338,5 @@ private:
     QTemporaryDir m_settingsDirectory;
 };
 
-QTEST_MAIN(OmawriteTest)
-#include "omawrite_tests.moc"
+QTEST_MAIN(NotesmexTest)
+#include "notesmex_tests.moc"

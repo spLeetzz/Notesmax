@@ -251,7 +251,7 @@ fun OmawriteApp() {
 
     MaterialTheme(colorScheme = colorScheme) {
         CompositionLocalProvider(LocalNotesTheme provides activeTheme) {
-            NotesmaxBackdropBox(theme = activeTheme, wallpaperEnabled = themeWallpaper) {
+            NotesmexBackdropBox(theme = activeTheme, wallpaperEnabled = themeWallpaper) {
             if (scanningQr) {
                 QrScannerScreen(
                     onScanned = { payload ->
@@ -611,7 +611,7 @@ private fun NotesListScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Notesmax",
+                    text = "notesmex",
                     color = TextMain,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 17.sp,
@@ -2760,7 +2760,7 @@ private fun TypedVaultScreen(
         if (entries.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    text = "Nothing recorded yet.\nEnable Omawrite Keyboard or Text Vault Watcher in the Sync & AI tab.",
+                    text = "Nothing recorded yet.\nEnable notesmex Keyboard or Text Vault Watcher in the Sync & AI tab.",
                     color = TextMuted,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
@@ -2820,7 +2820,7 @@ private fun TypedVaultScreen(
                                 fontSize = 11.sp,
                                 modifier = Modifier.clickable {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Omawrite Vault", entry.text))
+                                    cm.setPrimaryClip(ClipData.newPlainText("notesmex Vault", entry.text))
                                     Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                 }
                             )
@@ -2866,7 +2866,7 @@ private fun TypedVaultScreen(
         AlertDialog(
             onDismissRequest = { sendToPageEntry = null },
             containerColor = BgPanel,
-            title = { Text("Save to Omawrite Page", color = TextMain, fontFamily = FontFamily.Monospace) },
+            title = { Text("Save to notesmex Page", color = TextMain, fontFamily = FontFamily.Monospace) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -3052,7 +3052,7 @@ private fun SyncAndSettingsScreen(
                 fontSize = 11.sp,
             )
             Text(
-                text = "Keep using Gboard! Enable Omawrite in Accessibility once for:\n• Swipe → / Tap pill to accept AI\n• Swipe ← pill to undo AI / dismiss\n• 1-tap Restore whenever you delete text\n• Drag ⋮ grip to position right above Gboard",
+                text = "Keep using Gboard! Enable notesmex in Accessibility once for:\n• Swipe → / Tap pill to accept AI\n• Swipe ← pill to undo AI / dismiss\n• 1-tap Restore whenever you delete text\n• Drag ⋮ grip to position right above Gboard",
                 color = TextMuted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
@@ -3076,9 +3076,9 @@ private fun SyncAndSettingsScreen(
             ) {
                 Text(
                     text = if (accessibilityConnected) {
-                        "Omawrite AI & Vault connected (Accessibility)"
+                        "notesmex AI & Vault connected (Accessibility)"
                     } else {
-                        "Enable Omawrite AI & Vault (Accessibility)"
+                        "Enable notesmex AI & Vault (Accessibility)"
                     },
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,

@@ -4,9 +4,9 @@
 
 QString Cli::usage() {
     return QStringLiteral(
-        "Usage: notesmax [FILE]\n"
+        "Usage: notesmex [FILE]\n"
         "\n"
-        "Opens FILE, a Markdown file, or an empty document without one. Notesmax\n"
+        "Opens FILE, a Markdown file, or an empty document without one. notesmex\n"
         "is a graphical app and keeps running until its window is closed.\n"
         "\n"
         "Options:\n"

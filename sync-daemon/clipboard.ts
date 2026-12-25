@@ -21,7 +21,7 @@ export interface ClipboardItem {
 
 /**
  * Narrow pluggable seam for desktop clipboard backends.
- * Swap providers via NOTESMAX_CLIPBOARD_PROVIDER=auto|cliphist|wayland|memory
+ * Swap providers via NOTESMEX_CLIPBOARD_PROVIDER=auto|cliphist|wayland|memory
  * or implement this interface for any custom clipboard manager.
  */
 export interface ClipboardProvider {
@@ -292,6 +292,7 @@ export class CliphistClipboardProvider implements ClipboardProvider {
 export function createClipboardProvider(mode?: string): ClipboardProvider {
   const chosen = (
     mode ||
+    process.env.NOTESMEX_CLIPBOARD_PROVIDER ||
     process.env.NOTESMAX_CLIPBOARD_PROVIDER ||
     process.env.OMAWRITE_CLIPBOARD_PROVIDER ||
     "auto"
@@ -311,7 +312,7 @@ export class ClipboardBridge {
   private expiryTimer: ReturnType<typeof setInterval> | null = null;
   private readonly provider: ClipboardProvider;
   private readonly hostLabel: string;
-  private readonly persistPath?: string;
+  private persistPath?: string;
 
   constructor(
     enableSystemClipboard: boolean,
@@ -343,6 +344,11 @@ export class ClipboardBridge {
       this.expiryTimer = setInterval(() => this.unlinkExpiredPersistedClip(), 1000);
       (this.expiryTimer as unknown as { unref?: () => void }).unref?.();
     }
+  }
+
+  /** Point persistence at a new path after the vault directory moved. */
+  setPersistPath(persistPath?: string): void {
+    this.persistPath = persistPath;
   }
 
   private unlinkExpiredPersistedClip(): void {

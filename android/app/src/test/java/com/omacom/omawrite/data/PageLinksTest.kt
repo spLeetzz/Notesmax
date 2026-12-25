@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * JVM tests for [PageLinks]. Fixtures and expectations port the desktop
- * vectors in `tests/omawrite_tests.cpp` (`vaultSearchTagsBacklinksAndRecent`
+ * vectors in `tests/notesmex_tests.cpp` (`vaultSearchTagsBacklinksAndRecent`
  * Alpha/Beta fixture and the `resolveWikilink` path/heading/missing checks)
  * against the semantics of `VaultManager::resolveLinkTarget` /
  * `backlinksFor` / `outgoingLinksFor` / `outgoingLinkTargetsFor`
@@ -50,7 +50,7 @@ class PageLinksTest {
 
     private fun resolved(link: PageLinks.ResolvedLink) = link.resolvedPath
 
-    /** Desktop Alpha/Beta/Gamma fixture (`omawrite_tests.cpp` vaultSearchTagsBacklinksAndRecent). */
+    /** Desktop Alpha/Beta/Gamma fixture (`notesmex_tests.cpp` vaultSearchTagsBacklinksAndRecent). */
     private fun desktopPages(): List<NotePage> = listOf(
         page(
             "Inbox/Alpha.md",
@@ -94,7 +94,7 @@ class PageLinksTest {
     fun desktopResolveWikilinkVectors() {
         val index = PageLinks.build(desktopPages())
         val alpha = desktopPages()[0]
-        // Path form, heading form, missing (omawrite_tests.cpp resolveWikilink checks).
+        // Path form, heading form, missing (notesmex_tests.cpp resolveWikilink checks).
         assertEquals("Ideas/Beta.md", PageLinks.resolve("Ideas/Beta", alpha, index))
         assertEquals("Ideas/Beta.md", PageLinks.resolve("Beta#Heading", alpha, index))
         assertNull(PageLinks.resolve("Nope", alpha, index))

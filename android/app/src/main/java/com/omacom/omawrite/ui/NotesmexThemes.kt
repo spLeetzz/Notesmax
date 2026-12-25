@@ -272,7 +272,7 @@ fun resolveNotesTheme(themeId: String): NotesThemePreset {
 val LocalNotesTheme = staticCompositionLocalOf { NotesThemePresets.first() }
 
 @Composable
-fun NotesmaxBackdropBox(
+fun NotesmexBackdropBox(
     theme: NotesThemePreset,
     wallpaperEnabled: Boolean,
     modifier: Modifier = Modifier,

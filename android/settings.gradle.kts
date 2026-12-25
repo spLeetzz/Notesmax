@@ -16,5 +16,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "OmawriteAndroid"
+rootProject.name = "NotesmexAndroid"
 include(":app")
