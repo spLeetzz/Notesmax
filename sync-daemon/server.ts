@@ -3,6 +3,18 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { hostname, homedir, networkInterfaces } from "node:os";
 import { basename, dirname, join, normalize, relative, resolve, sep } from "node:path";
 import { ClipboardBridge, type ClipboardProvider } from "./clipboard";
+import { DeviceStateStore, normalizeBatteryState, normalizeMediaState } from "./device-state";
+import { DESKTOP_IDENTITY, EventHub, parseEventPollQuery } from "./events";
+import { featureModules } from "./features/index";
+import {
+  contentLengthExceeds as featureContentLengthExceeds,
+  FeatureRegistry,
+  readBytesBody,
+  readJsonBody,
+  readTextBody,
+  type FeatureContextInput,
+  type FeatureScope,
+} from "./features/registry";
 
 export interface PairedDevice {
   id: string;
@@ -60,6 +72,10 @@ export interface SyncServerOptions {
   omawriteConfPath?: string;
   enableSystemClipboard?: boolean;
   clipboardProvider?: ClipboardProvider;
+  /** Directory incoming phone->PC files land in (feature modules write here). */
+  incomingDir?: string;
+  /** sysfs power_supply root for the PC battery snapshot; null disables. */
+  pcBatteryRoot?: string | null;
 }
 
 interface PendingPair {
@@ -762,6 +778,87 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     options.clipboardProvider,
     join(metaDir, "clipboard.json"),
   );
+
+  // KDE Connect-class foundation: ephemeral event hub, per-device runtime
+  // state, and the feature route registry. Feature modules only fill their
+  // own files under features/; routes are dispatched after built-in routes.
+  const eventHub = new EventHub();
+  const deviceState = new DeviceStateStore({ pcBatteryRoot: options.pcBatteryRoot });
+  const featureRegistry = new FeatureRegistry(featureModules);
+  const capabilities = featureRegistry.capabilities();
+  const incomingDir = resolve(
+    options.incomingDir || process.env.NOTESMAX_INCOMING_DIR || join(homedir(), "Downloads", "notesmex"),
+  );
+  for (const d of devices) deviceState.touch(d.id, d.lastSeenMs);
+  void featureRegistry.runInit({ events: eventHub, deviceState, metaDir, incomingDir });
+
+  // Per-device token bucket for POST /api/events (20/s, burst 40).
+  const EVENT_POST_RATE_PER_SEC = 20;
+  const EVENT_POST_BURST = 40;
+  const eventPostBuckets = new Map<string, { tokens: number; lastMs: number }>();
+  function takeEventPostToken(deviceId: string): boolean {
+    const nowMs = Date.now();
+    let bucket = eventPostBuckets.get(deviceId);
+    if (!bucket) {
+      bucket = { tokens: EVENT_POST_BURST, lastMs: nowMs };
+      eventPostBuckets.set(deviceId, bucket);
+    }
+    const elapsedSec = Math.max(0, nowMs - bucket.lastMs) / 1000;
+    bucket.tokens = Math.min(EVENT_POST_BURST, bucket.tokens + elapsedSec * EVENT_POST_RATE_PER_SEC);
+    bucket.lastMs = nowMs;
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  }
+
+  // Event types a paired phone may publish through POST /api/events.
+  const PHONE_EVENT_TYPES = new Set([
+    "battery",
+    "ping",
+    "notification.posted",
+    "notification.removed",
+    "media.state",
+    "share.text",
+    "command.result",
+  ]);
+
+  function eventsResponseJson(result: {
+    events: unknown[];
+    cursor: number;
+    resync: boolean;
+  }): Record<string, unknown> {
+    const body: Record<string, unknown> = { events: result.events, cursor: result.cursor };
+    if (result.resync) body.resync = true;
+    return body;
+  }
+
+  function buildFeatureContext(
+    req: Request,
+    url: URL,
+    scope: FeatureScope,
+    srv: { port: number },
+    device: PairedDevice | undefined,
+    clientIp: string | undefined,
+  ): FeatureContextInput {
+    return {
+      req,
+      url,
+      scope,
+      device,
+      clientIp,
+      events: eventHub,
+      deviceState,
+      clipboard,
+      metaDir,
+      incomingDir,
+      host: { name: hostname(), port: srv.port, urls: discoverUrls(srv.port, tlsEnabled) },
+      json,
+      readJson: <T = Record<string, unknown>>(maxBytes?: number) => readJsonBody<T>(req, maxBytes),
+      readText: (maxBytes?: number) => readTextBody(req, maxBytes),
+      readBytes: (maxBytes?: number) => readBytesBody(req, maxBytes),
+      contentLengthExceeds: (maxBytes: number) => featureContentLengthExceeds(req, maxBytes),
+    };
+  }
 
   // Device set and per-device lastSeenMs as last written to devices.json
   // (seeded from the loaded file, so a fresh daemon does not rewrite it on
@@ -1480,10 +1577,13 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
       if (typeof dev.expiresAtMs === "number" && nowMs >= dev.expiresAtMs) {
         const expiredId = dev.id;
         devices = devices.filter((d) => d.id !== expiredId);
+        deviceState.remove(expiredId);
+        eventPostBuckets.delete(expiredId);
         persistDevices(true);
         return null;
       }
       dev.lastSeenMs = nowMs;
+      deviceState.touch(dev.id, nowMs);
       persistDevices();
     }
     return dev;
@@ -1511,6 +1611,9 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
     port: options.port ?? Number(process.env.NOTESMAX_SYNC_PORT || process.env.OMAWRITE_SYNC_PORT || DEFAULT_PORT),
     ...(tlsEnabled ? { tls: { cert: tlsConfig.cert!, key: tlsConfig.key! } } : {}),
     maxRequestBodySize: GLOBAL_MAX_REQUEST_BODY_BYTES,
+    // Long-polls (/local/events, /api/events) wait up to 25-30 s; Bun's
+    // default 10 s idle timeout would cut every poll short.
+    idleTimeout: 60,
     async fetch(req, srv) {
       const url = new URL(req.url);
       const pathname = url.pathname;
@@ -1563,6 +1666,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             clipboardProvider: clipboard.providerName,
             urls: discoverUrls(srv.port, tlsEnabled),
             shareAiOnPair: settings.shareAiOnPair,
+            capabilities,
             failedPairAttempts: pendingPair ? pendingPair.totalFailures : 0,
             pairedDevices: devices.map((d) => ({
               id: d.id,
@@ -1624,6 +1728,8 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         if (req.method === "POST" && pathname === "/local/devices/revoke-all") {
           const removed = devices.length;
           devices = [];
+          deviceState.clear();
+          eventPostBuckets.clear();
           persistDevices(true);
           return json({ ok: true, removed });
         }
@@ -1632,7 +1738,11 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           const id = decodeURIComponent(pathname.slice("/local/devices/".length));
           const before = devices.length;
           devices = devices.filter((d) => d.id !== id);
-          if (devices.length !== before) persistDevices(true);
+          if (devices.length !== before) {
+            deviceState.remove(id);
+            eventPostBuckets.delete(id);
+            persistDevices(true);
+          }
           return json({ ok: true, removed: devices.length !== before });
         }
 
@@ -1752,6 +1862,97 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           persistTombstones();
           return json({ ok: true, adopted: true, path: rel, deletedAtMs });
         }
+
+        // ---- KDE Connect-class foundation: local device/event routes ----
+
+        if (req.method === "GET" && pathname === "/local/events") {
+          const poll = parseEventPollQuery(url);
+          if (!poll.ok) return json({ error: poll.error }, 400);
+          const result = await eventHub.wait(poll.since, DESKTOP_IDENTITY, poll.timeoutMs);
+          if (result.conflict) return json({ error: "Too many concurrent event polls" }, 409);
+          if (result.closed) return json({ error: "Server stopping" }, 503);
+          return json(eventsResponseJson(result));
+        }
+
+        if (req.method === "GET" && pathname === "/local/devices") {
+          const pc = deviceState.pcState();
+          return json({
+            devices: devices.map((d) => {
+              const runtime = deviceState.get(d.id);
+              return {
+                id: d.id,
+                name: d.name,
+                online: deviceState.isOnline(d.id),
+                lastSeenMs: Math.max(d.lastSeenMs, runtime?.lastSeenMs ?? 0),
+                battery: runtime?.battery ?? null,
+                media: runtime?.media ?? null,
+                notificationCount: runtime?.notificationCount ?? 0,
+              };
+            }),
+            capabilities,
+            desktop: { name: hostname(), online: true, battery: pc.battery, media: pc.media },
+          });
+        }
+
+        if (req.method === "POST" && pathname === "/local/ping") {
+          if (contentLengthExceeds(req, SMALL_JSON_MAX_BODY_BYTES)) {
+            return json({ error: "Request body too large" }, 413);
+          }
+          const body = (await req.json().catch(() => null)) as
+            | { deviceId?: unknown; message?: unknown }
+            | null;
+          const deviceId = typeof body?.deviceId === "string" ? body.deviceId : "";
+          const target = devices.find((d) => d.id === deviceId);
+          if (!target) return json({ error: "Unknown device" }, 404);
+          const message = typeof body?.message === "string" ? body.message.slice(0, 256) : undefined;
+          const event = eventHub.publish(
+            DESKTOP_IDENTITY,
+            "ping",
+            message === undefined ? {} : { message },
+            target.id,
+          );
+          return json({ ok: true, seq: event.seq });
+        }
+
+        if (req.method === "POST" && pathname === "/local/clipboard") {
+          if (contentLengthExceeds(req, CLIPBOARD_MAX_BODY_BYTES)) {
+            return json({ error: "Request body too large" }, 413);
+          }
+          const body = (await req.json().catch(() => null)) as
+            | { kind?: "text" | "image"; mime?: string; text?: string; dataBase64?: string }
+            | null;
+          if (!body || (body.kind !== "text" && body.kind !== "image")) {
+            return json({ error: "Invalid clipboard payload" }, 400);
+          }
+          try {
+            const saved = clipboard.applyRemote({
+              kind: body.kind,
+              mime: body.mime,
+              text: body.text,
+              dataBase64: body.dataBase64,
+              sourceDevice: hostname(),
+            });
+            for (const d of devices) {
+              eventHub.publish(
+                DESKTOP_IDENTITY,
+                "clipboard.changed",
+                { sha256: saved.sha256, kind: saved.kind },
+                d.id,
+              );
+            }
+            return json({ ok: true, sha256: saved.sha256, updatedAtMs: saved.updatedAtMs });
+          } catch (e) {
+            return json({ error: (e as Error).message || "Clipboard update failed" }, 400);
+          }
+        }
+
+        const localFeatureResponse = await featureRegistry.handle(
+          req.method,
+          pathname,
+          "local",
+          buildFeatureContext(req, url, "local", srv, undefined, clientIp),
+        );
+        if (localFeatureResponse) return localFeatureResponse;
 
         return json({ error: "Not found" }, 404);
       }
@@ -1880,6 +2081,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           host: hostname(),
           urls: discoverUrls(srv.port, tlsEnabled),
           aiConfig,
+          capabilities,
         });
       }
 
@@ -1894,6 +2096,79 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
             host: hostname(),
             deviceId: dev.id,
             serverTimeMs: Date.now(),
+          });
+        }
+
+        // ---- KDE Connect-class foundation: device event stream + snapshot ----
+
+        if (req.method === "GET" && pathname === "/api/events") {
+          const poll = parseEventPollQuery(url);
+          if (!poll.ok) return json({ error: poll.error }, 400);
+          deviceState.touch(dev.id);
+          deviceState.openPoll(dev.id);
+          try {
+            const result = await eventHub.wait(poll.since, dev.id, poll.timeoutMs);
+            if (result.conflict) return json({ error: "Too many concurrent event polls" }, 409);
+            if (result.closed) return json({ error: "Server stopping" }, 503);
+            return json(eventsResponseJson(result));
+          } finally {
+            deviceState.closePoll(dev.id);
+          }
+        }
+
+        if (req.method === "POST" && pathname === "/api/events") {
+          if (!takeEventPostToken(dev.id)) {
+            return json({ error: "Too many events" }, 429);
+          }
+          let body: { type?: unknown; data?: unknown } | null;
+          try {
+            body = await readJsonBody<{ type?: unknown; data?: unknown }>(
+              req,
+              SMALL_JSON_MAX_BODY_BYTES,
+            );
+          } catch (e) {
+            const status = (e as { status?: number }).status ?? 400;
+            return json({ error: (e as Error).message || "Invalid event payload" }, status === 413 ? 413 : 400);
+          }
+          const type = body && typeof body.type === "string" ? body.type : "";
+          if (!PHONE_EVENT_TYPES.has(type)) {
+            return json({ error: "Unsupported event type" }, 400);
+          }
+          const rawData = body?.data === undefined ? {} : body?.data;
+          if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) {
+            return json({ error: "Invalid event data" }, 400);
+          }
+          let data: Record<string, unknown> = rawData as Record<string, unknown>;
+          if (type === "battery") {
+            const battery = normalizeBatteryState(rawData);
+            if (!battery) return json({ error: "Invalid battery payload" }, 400);
+            deviceState.setBattery(dev.id, battery);
+            data = battery;
+          } else if (type === "media.state") {
+            const media = normalizeMediaState(rawData);
+            if (!media) return json({ error: "Invalid media payload" }, 400);
+            deviceState.setMedia(dev.id, media);
+            data = media as Record<string, unknown>;
+          } else if (type === "notification.posted") {
+            deviceState.adjustNotificationCount(dev.id, 1);
+          } else if (type === "notification.removed") {
+            deviceState.adjustNotificationCount(dev.id, -1);
+          } else if (type === "ping" && typeof data.message === "string") {
+            data = { ...data, message: data.message.slice(0, 256) };
+          }
+          // `from` is always the authenticated device; a body-supplied from is ignored.
+          const event = eventHub.publish(dev.id, type, data, DESKTOP_IDENTITY);
+          return json({ seq: event.seq });
+        }
+
+        if (req.method === "GET" && pathname === "/api/devices") {
+          const pc = deviceState.pcState();
+          return json({
+            host: { name: hostname(), deviceId: DESKTOP_IDENTITY },
+            capabilities,
+            battery: pc.battery,
+            media: pc.media,
+            desktop: { name: hostname(), online: true },
           });
         }
 
@@ -2288,6 +2563,14 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
           return json({ ok: true, name });
         }
 
+        const apiFeatureResponse = await featureRegistry.handle(
+          req.method,
+          pathname,
+          "api",
+          buildFeatureContext(req, url, "api", srv, dev, clientIp),
+        );
+        if (apiFeatureResponse) return apiFeatureResponse;
+
         return json({ error: "Not found" }, 404);
       }
 
@@ -2312,6 +2595,7 @@ export function createSyncDaemon(options: SyncServerOptions = {}) {
         clearInterval(reconcileTimer);
         reconcileTimer = null;
       }
+      eventHub.closeAll();
       clipboard.stop();
       server.stop(true);
     },
