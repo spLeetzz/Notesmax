@@ -3099,16 +3099,18 @@ private slots:
         tabKey();
         QVERIFY(!text().contains(QStringLiteral("    ")));
 
-        // Outside a list, on a rule, and inside a code fence, Tab types a tab.
+        // Outside a list and on a rule, Tab does nothing instead of writing
+        // a raw tab into prose; inside a code fence it still indents.
         load(QStringLiteral("plain"), 5);
         tabKey();
-        QCOMPARE(text(), QStringLiteral("plain\t"));
+        QCOMPARE(text(), QStringLiteral("plain"));
+        QCOMPARE(caret(), 5);
         load(QStringLiteral("\n- a"), 0);
         tabKey();
-        QCOMPARE(text(), QStringLiteral("\t\n- a"));
+        QCOMPARE(text(), QStringLiteral("\n- a"));
         load(QStringLiteral("- a\n* * *"), 9);
         tabKey();
-        QCOMPARE(text(), QStringLiteral("- a\n* * *\t"));
+        QCOMPARE(text(), QStringLiteral("- a\n* * *"));
         load(QStringLiteral("```\n- a\n```"), 7);
         tabKey();
         QCOMPARE(text(), QStringLiteral("```\n- a\t\n```"));
@@ -6936,6 +6938,420 @@ private slots:
         QTRY_VERIFY(editor->property("visible").toBool());
         QVERIFY(!preview->property("visible").toBool());
         QTRY_VERIFY(editor->hasActiveFocus());
+    }
+
+    void restoresRecoveryDraftBeforeWelcomeOnLaunch() {
+        QTemporaryDir vaultParent;
+        QVERIFY(vaultParent.isValid());
+        const QString vaultPath = vaultParent.filePath(QStringLiteral("FreshVault"));
+        qputenv("NOTESMAX_VAULT_DIR", vaultPath.toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        QString draftPath;
+        {
+            Backend first;
+            QQuickTextDocument *doc = attachTextEdit(&first);
+            QVERIFY(doc);
+            draftPath = first.m_recoveryPath;
+            QVERIFY(!draftPath.isEmpty());
+            doc->textDocument()->setPlainText(QStringLiteral("recovered draft"));
+            QVERIFY(first.editorTextChanged());
+            QVERIFY(first.modified());
+            QTest::qWait(900);
+            QVERIFY(QFileInfo::exists(draftPath));
+        }
+        QVERIFY(QFileInfo::exists(QDir(vaultPath).filePath(QStringLiteral("Inbox/Welcome.md"))));
+        QVERIFY(QFileInfo::exists(draftPath));
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        const auto forgetDraft = qScopeGuard([&backend] { backend.discardRecovery(); });
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+
+        QTRY_VERIFY(backend.modified());
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("recovered draft"));
+        QVERIFY(backend.fileUrl().isEmpty());
+        QVERIFY(backend.openTabs().isEmpty());
+        QVERIFY(QFileInfo::exists(draftPath));
+        QVERIFY(!backend.status().contains(QStringLiteral("Save or discard")));
+    }
+
+    void restoresEachTabsCaretWhenSwitching() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString aPath = directory.filePath(QStringLiteral("A.md"));
+        const QString bPath = directory.filePath(QStringLiteral("B.md"));
+        writeFile(aPath, "alpha body\n");
+        writeFile(bPath, "beta body\n");
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+
+        QVERIFY(QMetaObject::invokeMethod(window, "requestOpen",
+                                          Q_ARG(QVariant, QUrl::fromLocalFile(aPath))));
+        QCOMPARE(editor->property("cursorPosition").toInt(), 0);
+        editor->setProperty("cursorPosition", 5);
+        QVERIFY(QMetaObject::invokeMethod(window, "requestOpen",
+                                          Q_ARG(QVariant, QUrl::fromLocalFile(bPath))));
+        QCOMPARE(editor->property("cursorPosition").toInt(), 0);
+        editor->setProperty("cursorPosition", 2);
+        QVERIFY(QMetaObject::invokeMethod(window, "requestOpen",
+                                          Q_ARG(QVariant, QUrl::fromLocalFile(aPath))));
+        QCOMPARE(editor->property("cursorPosition").toInt(), 5);
+        QVERIFY(QMetaObject::invokeMethod(window, "requestOpen",
+                                          Q_ARG(QVariant, QUrl::fromLocalFile(bPath))));
+        QCOMPARE(editor->property("cursorPosition").toInt(), 2);
+    }
+
+    void previewModeGatesEditingShortcuts() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        QMetaObject::invokeMethod(editor, "forceActiveFocus");
+        QTRY_VERIFY(editor->hasActiveFocus());
+        QTest::keyClick(window, 'x');
+        const QString edited = editor->property("text").toString();
+        QVERIFY(edited.contains('x'));
+
+        QVERIFY(QMetaObject::invokeMethod(window, "togglePreview"));
+        QTRY_VERIFY(window->property("previewOpen").toBool());
+        QVERIFY(QMetaObject::invokeMethod(editor, "select", Q_ARG(int, 0), Q_ARG(int, 1)));
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        QTest::qWait(30);
+        QCOMPARE(editor->property("text").toString(), edited);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QTest::qWait(30);
+        QCOMPARE(editor->property("text").toString(), edited);
+    }
+
+    void autoSaveBannerShowsOnlyForExternalChanges() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString crlfPath = directory.filePath(QStringLiteral("windows.md"));
+        writeFile(crlfPath, "# title\r\nline\r\n");
+        const QString normalPath = directory.filePath(QStringLiteral("plain.md"));
+        writeFile(normalPath, "one\n");
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *banner = window->findChild<QObject *>(QStringLiteral("autoSaveBanner"));
+        QVERIFY(banner);
+
+        backend.open(QUrl::fromLocalFile(crlfPath));
+        QVERIFY(backend.autoSaveSuspended());
+        QCOMPARE(backend.autoSavePausedReason(), QStringLiteral("encoding"));
+        QVERIFY(!banner->property("visible").toBool());
+
+        backend.open(QUrl::fromLocalFile(normalPath));
+        QVERIFY(!backend.autoSaveSuspended());
+        QCOMPARE(backend.autoSavePausedReason(), QString());
+        QVERIFY(!banner->property("visible").toBool());
+
+        QSignalSpy externalSpy(&backend, &Backend::externalChangeDetected);
+        writeFile(normalPath, "changed outside\n");
+        QTRY_VERIFY(externalSpy.count() >= 1);
+        QCOMPARE(backend.autoSavePausedReason(), QStringLiteral("external"));
+        QTRY_VERIFY(banner->property("visible").toBool());
+    }
+
+    void historyRowsShowVersionDetailsAndOnlyRestoreButtonRestores() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        QVERIFY(QDir(vaultDir.path()).mkpath(QStringLiteral("Inbox")));
+        const QString pagePath = vaultDir.filePath(QStringLiteral("Inbox/Notes.md"));
+        writeFile(pagePath, "version one\n");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QObject *sidebar = window->findChild<QObject *>(QStringLiteral("vaultSidebar"));
+        QVERIFY(editor && sidebar);
+
+        backend.open(QUrl::fromLocalFile(pagePath));
+        editor->setProperty("text", QStringLiteral("version two\n"));
+        QTRY_VERIFY(backend.modified());
+        backend.save();
+        editor->setProperty("text", QStringLiteral("version three\n"));
+        QTRY_VERIFY(backend.modified());
+        backend.save();
+        QVERIFY2(QMetaObject::invokeMethod(sidebar, "refreshContextSections"), "refresh failed");
+        QTRY_VERIFY(sidebar->property("historyList").toList().size() >= 2);
+
+        QTest::qWait(200);
+        QObject *repeater = window->findChild<QObject *>(QStringLiteral("historyRepeater"));
+        QVERIFY(repeater);
+        QTRY_VERIFY(repeater->property("count").toInt() >= 2);
+        QQuickItem *rowItem = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(repeater, "itemAt", Q_RETURN_ARG(QQuickItem *, rowItem),
+                                          Q_ARG(int, 0)));
+        QVERIFY(rowItem);
+        QObject *row = rowItem;
+        QObject *dateLabel = row->findChild<QObject *>(QStringLiteral("historyRowDate"));
+        QObject *sizeLabel = row->findChild<QObject *>(QStringLiteral("historyRowSize"));
+        QVERIFY(dateLabel && sizeLabel);
+        QTRY_VERIFY(!dateLabel->property("text").toString().isEmpty());
+        QVERIFY(!sizeLabel->property("text").toString().isEmpty());
+        QVERIFY(sizeLabel->property("text").toString() != QStringLiteral("0 KB"));
+
+        const QByteArray before = readFile(pagePath);
+        const QPointF center = rowItem->mapToScene(QPointF(rowItem->width() * 0.3,
+                                                          rowItem->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+        QTest::qWait(50);
+        QCOMPARE(readFile(pagePath), before);
+    }
+
+    void outlineSkipsHeadingsInsideCodeFences() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QObject *sidebar = window->findChild<QObject *>(QStringLiteral("vaultSidebar"));
+        QVERIFY(editor && sidebar);
+
+        editor->setProperty("text", QStringLiteral("# Real Heading\n\n```\n# Fake Heading\n```\n\n## Second Heading\n"));
+        QTRY_VERIFY(sidebar->property("outlineList").toList().size() == 2);
+        const QVariantList outline = sidebar->property("outlineList").toList();
+        QCOMPARE(outline.at(0).toMap().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("Real Heading"));
+        QCOMPARE(outline.at(1).toMap().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("Second Heading"));
+    }
+
+    void previewBindsRenderedTextLazily() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QObject *preview = window->findChild<QObject *>(QStringLiteral("previewView"));
+        QVERIFY(editor && preview);
+
+        const QString large = QStringLiteral("# Heading\n\n") + QString(200000, QLatin1Char('x'));
+        editor->setProperty("text", large);
+        QCOMPARE(preview->property("text").toString(), QString());
+        QVERIFY(QMetaObject::invokeMethod(window, "togglePreview"));
+        QTRY_VERIFY(window->property("previewOpen").toBool());
+        QTRY_VERIFY(preview->property("text").toString().contains(QString(1000, QLatin1Char('x'))));
+    }
+
+    void previewInteractsWithWikilinksTagsAndTasks() {
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        writeFile(vaultDir.filePath(QStringLiteral("Other.md")), "other\n");
+        QVERIFY(QDir(vaultDir.path()).mkpath(QStringLiteral("Inbox")));
+        writeFile(vaultDir.filePath(QStringLiteral("Inbox/WikiPage.md")), "wiki body\n");
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        auto *preview = window->findChild<QQuickItem *>(QStringLiteral("previewView"));
+        QObject *filter = window->findChild<QObject *>(QStringLiteral("filterInput"));
+        QVERIFY(editor && preview && filter);
+
+        backend.open(QUrl::fromLocalFile(vaultDir.filePath(QStringLiteral("Other.md"))));
+        editor->setProperty("text", QStringLiteral("See [[WikiPage]] and #mytag\n- [ ] task one\n"));
+        QVERIFY(QMetaObject::invokeMethod(window, "togglePreview"));
+        QTRY_VERIFY(window->property("previewOpen").toBool());
+        QTRY_VERIFY(preview->hasActiveFocus());
+
+        auto previewDocument = [preview] {
+            return qobject_cast<QQuickTextDocument *>(
+                preview->property("textDocument").value<QObject *>())->textDocument();
+        };
+        auto clickAtPosition = [&](int position) {
+            QRectF rect;
+            QVERIFY(QMetaObject::invokeMethod(preview, "positionToRectangle",
+                                              Q_RETURN_ARG(QRectF, rect), Q_ARG(int, position)));
+            const QPointF scenePoint = preview->mapToScene(QPointF(rect.center().x(),
+                                                                   rect.center().y()));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, scenePoint.toPoint());
+        };
+
+        QString rendered = previewDocument()->toPlainText();
+        const int tagIndex = rendered.indexOf(QStringLiteral("#mytag"));
+        QVERIFY(tagIndex >= 0);
+        clickAtPosition(tagIndex + 2);
+        QTRY_COMPARE(filter->property("text").toString(), QStringLiteral("mytag"));
+        filter->setProperty("text", QString());
+
+        rendered = previewDocument()->toPlainText();
+        const int wikiIndex = rendered.indexOf(QStringLiteral("WikiPage"));
+        QVERIFY(wikiIndex >= 0);
+        clickAtPosition(wikiIndex + 2);
+        QTRY_VERIFY(backend.fileUrl().toLocalFile().endsWith(QStringLiteral("WikiPage.md")));
+
+        editor->setProperty("text", QStringLiteral("- [ ] task one\n"));
+        QTRY_VERIFY(previewDocument()->toPlainText().contains(QStringLiteral("task one")));
+        rendered = previewDocument()->toPlainText();
+        const int taskIndex = rendered.indexOf(QStringLiteral("task one"));
+        QVERIFY(taskIndex >= 0);
+        QRectF taskRect;
+        QVERIFY(QMetaObject::invokeMethod(preview, "positionToRectangle",
+                                          Q_RETURN_ARG(QRectF, taskRect), Q_ARG(int, taskIndex)));
+        const QPointF taskPoint = preview->mapToScene(QPointF(3, taskRect.center().y()));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, taskPoint.toPoint());
+        QTRY_VERIFY(editor->property("text").toString().contains(QStringLiteral("- [x] task one")));
+    }
+
+    void searchHighlightRestylesOnlyAffectedBlocks() {
+        QTextDocument document;
+        document.setPlainText(QStringLiteral("first line has alpha here\n") +
+                              QString(200, QLatin1Char('z')) + QStringLiteral("\nlast line has beta here\n"));
+        MarkdownHighlighter highlighter(&document);
+        highlighter.setTheme(true, "#101010", "#eeeeee", "#5584aa", "#23372b");
+        document.documentLayout()->documentSize();
+
+        const auto backgroundAt = [&document](int position) {
+            const QTextBlock block = document.findBlock(position);
+            const int offset = position - block.position();
+            QColor color;
+            if (block.layout()) {
+                for (const QTextLayout::FormatRange &range : block.layout()->formats()) {
+                    if (offset >= range.start && offset < range.start + range.length)
+                        color = range.format.background().color();
+                }
+            }
+            return color;
+        };
+        const int alphaPos = document.toPlainText().indexOf(QStringLiteral("alpha"));
+        const int betaPos = document.toPlainText().indexOf(QStringLiteral("beta"));
+        QVERIFY(alphaPos >= 0 && betaPos >= 0);
+
+        highlighter.setSearch(QStringLiteral("alpha"), alphaPos);
+        const QColor alphaHighlight = backgroundAt(alphaPos);
+        QVERIFY(alphaHighlight.isValid());
+
+        highlighter.setSearch(QStringLiteral("beta"), betaPos);
+        QVERIFY(backgroundAt(alphaPos) != alphaHighlight);
+        QVERIFY(backgroundAt(betaPos).isValid());
+        QCOMPARE(backgroundAt(betaPos), alphaHighlight);
+
+        highlighter.setSearch(QString(), -1);
+        QVERIFY(backgroundAt(betaPos) != alphaHighlight);
     }
 
     void closeTabModifiedUntitledDialog() {

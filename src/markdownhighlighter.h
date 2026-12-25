@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QRegularExpression>
+#include <QSet>
 #include <QSyntaxHighlighter>
 #include <QTextCharFormat>
 #include <QTextCursor>
@@ -118,6 +119,9 @@ private:
     // Moves with edits, so it still finds the block the current match was
     // painted in after text above it changes.
     QTextCursor m_currentMatch;
+    // Blocks carrying painted search matches, so a query change can clear and
+    // repaint only those blocks instead of restyling the whole document.
+    QSet<int> m_searchMatchBlocks;
     // The markers of whatever markup the caret is in or against are shown,
     // so they can be seen and edited.
     QTextCursor m_caret;

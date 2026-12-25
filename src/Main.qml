@@ -359,6 +359,182 @@ ApplicationWindow {
             graphDialog.openGraph();
     }
 
+    function plainMarkdownInline(text) {
+        return text
+            .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+            .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+            .replace(/\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, "$1")
+            .replace(/`([^`]*)`/g, "$1")
+            .replace(/\*\*([^*]+)\*\*/g, "$1")
+            .replace(/\*([^*]+)\*/g, "$1")
+            .replace(/~~([^~]+)~~/g, "$1")
+            .replace(/_([^_]+)_/g, "$1");
+    }
+
+    function previewRenderedText() {
+        return previewView.getText(0, previewView.text.length + 1);
+    }
+
+    // Preview renders markdown markers away, so hits are resolved against
+    // the rendered document the pointer landed in, then mapped back to the
+    // source document for task toggles.
+    function previewTaskHitForRenderedLine(renderedLine) {
+        var lines = editor.text.split("\n");
+        var offset = 0;
+        var wanted = renderedLine.trim();
+        for (var i = 0; i < lines.length; ++i) {
+            var tm = lines[i].match(/^(\s*)([-*+]) \[([ xX])\](\s|$)(.*)$/);
+            if (tm && plainMarkdownInline(tm[5]).trim() === wanted) {
+                return {kind: "task", checkPos: offset + tm[1].length + 3,
+                        checked: tm[3].toLowerCase() === "x", label: qsTr("Toggle task")};
+            }
+            offset += lines[i].length + 1;
+        }
+        return null;
+    }
+
+    function previewHitAt(x, y) {
+        var pos = previewView.positionAt(x, y);
+        if (pos < 0)
+            return null;
+        var rendered = previewRenderedText();
+        if (pos > rendered.length)
+            pos = rendered.length;
+        var lineStart = pos;
+        while (lineStart > 0) {
+            var prev = rendered.charAt(lineStart - 1);
+            if (prev === "\n" || prev === "\u2029")
+                break;
+            lineStart--;
+        }
+        var lineEnd = pos;
+        while (lineEnd < rendered.length) {
+            var cur = rendered.charAt(lineEnd);
+            if (cur === "\n" || cur === "\u2029")
+                break;
+            lineEnd++;
+        }
+        var line = rendered.slice(lineStart, lineEnd);
+        var lineOff = pos - lineStart;
+        var m;
+        var wre = /\[\[([^\]\n]+)\]\]/g;
+        while ((m = wre.exec(line)) !== null) {
+            if (lineOff >= m.index && lineOff <= m.index + m[0].length)
+                return {kind: "wiki", target: m[1].split("|")[0].trim(),
+                        label: m[1].split("|")[0].trim()};
+        }
+        var tre = /(^|\s)(#[A-Za-z_][\w/-]*)/g;
+        while ((m = tre.exec(line)) !== null) {
+            var s = m.index + m[1].length;
+            if (lineOff >= s && lineOff < s + m[2].length)
+                return {kind: "tag", target: m[2], label: m[2]};
+        }
+        if (lineOff <= 1 && line.trim().length > 0)
+            return previewTaskHitForRenderedLine(line);
+        return null;
+    }
+
+    function applyPreviewHit(hit) {
+        if (!hit)
+            return false;
+        if (hit.kind === "task") {
+            var cur = backend.documentText().slice(hit.checkPos, hit.checkPos + 1);
+            EditorMutations.replaceRange(editor, hit.checkPos, hit.checkPos + 1,
+                                         (cur === "x" || cur === "X") ? " " : "x");
+            return true;
+        }
+        if (hit.kind === "wiki") {
+            var clean = hit.target.trim();
+            if (clean.length === 0)
+                return false;
+            var rel = "";
+            if (backend.activeTabIndex >= 0 && backend.activeTabIndex < backend.openTabs.length)
+                rel = backend.openTabs[backend.activeTabIndex].path || "";
+            var resolved = backend.vault ? backend.vault.resolveWikilink(clean, rel) : "";
+            if (!resolved) {
+                backend.setStatus(qsTr("Page not found: %1").arg(clean));
+                return true;
+            }
+            win.requestOpen("file://" + encodeURI(backend.vault.vaultDir + "/" + resolved));
+            return true;
+        }
+        if (hit.kind === "tag") {
+            win.sidebarOpen = true;
+            vaultSidebar.applyTagFilter(hit.target);
+            vaultSidebar.focusFilter();
+            return true;
+        }
+        return false;
+    }
+
+    // Outline positions are source offsets; in preview, jump to the same
+    // heading in the rendered document instead of touching the hidden editor.
+    function jumpToHeading(position) {
+        if (!previewOpen) {
+            editor.cursorPosition = position;
+            editor.forceActiveFocus();
+            return;
+        }
+        var srcLines = editor.text.split("\n");
+        var offset = 0;
+        var fenceChar = "";
+        var fenceLength = 0;
+        var ordinal = 0;
+        var title = "";
+        for (var i = 0; i < srcLines.length; ++i) {
+            var line = srcLines[i];
+            var fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
+            if (fence) {
+                if (fenceChar.length === 0) {
+                    fenceChar = fence[1].charAt(0);
+                    fenceLength = fence[1].length;
+                } else if (fence[1].charAt(0) === fenceChar
+                           && fence[1].length >= fenceLength
+                           && /^ {0,3}[`~]+\s*$/.test(line)) {
+                    fenceChar = "";
+                    fenceLength = 0;
+                }
+            } else if (fenceChar.length === 0) {
+                var hm = line.match(/^(#{1,6})\s+(.*)$/);
+                if (hm) {
+                    if (offset === position) {
+                        title = plainMarkdownInline(hm[2].trim()).trim();
+                        break;
+                    }
+                    ordinal++;
+                }
+            }
+            offset += line.length + 1;
+        }
+        if (title.length === 0) {
+            previewView.forceActiveFocus();
+            return;
+        }
+        var rendered = previewRenderedText();
+        var renderedStart = 0;
+        var seen = 0;
+        var targetStart = -1;
+        var separators = rendered.split(/([\n\u2029])/);
+        for (var j = 0; j < separators.length; j += 2) {
+            var rline = separators[j];
+            if (rline.trim() === title) {
+                if (seen === ordinal) {
+                    targetStart = renderedStart;
+                    break;
+                }
+                seen++;
+            }
+            renderedStart += rline.length + (j + 1 < separators.length
+                ? separators[j + 1].length : 0);
+        }
+        if (targetStart >= 0) {
+            previewView.cursorPosition = targetStart;
+            var rect = previewView.cursorRectangle;
+            editorFlick.scrollTo(Math.max(0, editor.y + rect.y - win.editorFontPixelSize * 2));
+        }
+        previewView.forceActiveFocus();
+    }
+
     // External links leave the app; a relative .md link names a vault page.
     function openPreviewLink(link) {
         var destination = link.toString();
@@ -550,24 +726,28 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+B"
         context: Qt.WindowShortcut
+        enabled: !win.previewOpen
         onActivated: editor.wrapSelection("**")
     }
 
     Shortcut {
         sequence: "Ctrl+I"
         context: Qt.WindowShortcut
+        enabled: !win.previewOpen
         onActivated: editor.wrapSelection("*")
     }
 
     Shortcut {
         sequence: "Ctrl+Shift+X"
         context: Qt.WindowShortcut
+        enabled: !win.previewOpen
         onActivated: editor.wrapSelection("~~")
     }
 
     Shortcut {
         sequence: "Ctrl+K"
         context: Qt.WindowShortcut
+        enabled: !win.previewOpen
         onActivated: editor.insertLink()
     }
 
@@ -665,6 +845,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Alt+Z"
         context: Qt.WindowShortcut
+        enabled: !win.previewOpen
         onActivated: {
             if (!editor.undoLastAiAccept())
                 editor.undo();
@@ -742,12 +923,14 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Z"
         context: Qt.WindowShortcut
+        enabled: !win.previewOpen
         onActivated: editor.undo()
     }
 
     Shortcut {
         sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]
         context: Qt.WindowShortcut
+        enabled: !win.previewOpen
         onActivated: editor.redo()
     }
 
@@ -1040,10 +1223,9 @@ ApplicationWindow {
             onDeletePageRequested: function(path, pageUrl) {
                 win.requestDeletePage(path, pageUrl);
             }
-            activeDocumentText: editor.text
+            activeDocumentText: win.sidebarOpen ? editor.text : ""
             onHeadingJumpRequested: function(position) {
-                editor.cursorPosition = position;
-                editor.forceActiveFocus();
+                win.jumpToHeading(position);
             }
             onRestoreVersionRequested: function(versionId) {
                 if (backend.modified) {
@@ -1630,12 +1812,16 @@ ApplicationWindow {
                 }
 
                 function wrapSelection(marker) {
+                    if (win.previewOpen)
+                        return;
                     forceActiveFocus();
                     EditorMutations.toggleWrap(editor, marker,
                                                backend.emphasisSpanAt(cursorPosition, marker));
                 }
 
                 function insertLink() {
+                    if (win.previewOpen)
+                        return;
                     forceActiveFocus();
                     var start = selectionStart;
                     var end = selectionEnd;
@@ -1998,6 +2184,11 @@ ApplicationWindow {
                                && indentListItems(event.key === Qt.Key_Backtab
                                                   || (event.modifiers & Qt.ShiftModifier))) {
                         event.accepted = true;
+                    } else if (!commandModifier
+                               && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+                        // A raw tab belongs inside code fences only; in prose
+                        // and on rules Tab does nothing instead of writing it.
+                        event.accepted = !backend.insideFence(cursorPosition);
                     } else if (!commandModifier
                                && (event.key === Qt.Key_PageDown || event.key === Qt.Key_PageUp)) {
                         movePage(event.key === Qt.Key_PageDown ? 1 : -1,
@@ -2753,7 +2944,8 @@ ApplicationWindow {
                 Component.onCompleted: {
                     backend.attachDocument(textDocument);
                     forceActiveFocus();
-                    if (backend.fileUrl.toString().length === 0 && backend.activeTabIndex >= 0)
+                    if (!backend.modified && backend.fileUrl.toString().length === 0
+                            && backend.activeTabIndex >= 0)
                         backend.activateTab(backend.activeTabIndex);
                 }
             }
@@ -2772,7 +2964,10 @@ ApplicationWindow {
                 y: editor.y
                 width: editor.width
                 height: Math.max(editorFlick.height - y - 96, implicitHeight + 20)
-                text: editor.text
+                // Only parse markdown when the preview is actually shown;
+                // otherwise every keystroke pays a full markdown parse in an
+                // invisible sibling.
+                text: win.previewOpen ? editor.text : ""
                 textFormat: TextEdit.MarkdownText
                 wrapMode: TextEdit.Wrap
                 selectByMouse: true
@@ -2786,12 +2981,43 @@ ApplicationWindow {
                 renderType: Screen.devicePixelRatio % 1 === 0 ? TextEdit.NativeRendering : TextEdit.QtRendering
                 onLinkActivated: function(link) { win.openPreviewLink(link); }
             }
+
+            MouseArea {
+                id: previewHitMouse
+                anchors.fill: previewView
+                visible: win.previewOpen
+                acceptedButtons: Qt.LeftButton
+                propagateComposedEvents: true
+                hoverEnabled: true
+                cursorShape: Qt.IBeamCursor
+                property var pressHit: null
+                onPressed: (mouse) => {
+                    pressHit = win.previewHitAt(mouse.x, mouse.y);
+                    mouse.accepted = pressHit !== null;
+                }
+                onReleased: (mouse) => {
+                    if (pressHit !== null) {
+                        win.applyPreviewHit(pressHit);
+                        pressHit = null;
+                        mouse.accepted = true;
+                    } else {
+                        mouse.accepted = false;
+                    }
+                }
+                onCanceled: pressHit = null
+                onPositionChanged: (mouse) => {
+                    cursorShape = win.previewHitAt(mouse.x, mouse.y)
+                        ? Qt.PointingHandCursor : Qt.IBeamCursor;
+                }
+                onExited: cursorShape = Qt.IBeamCursor
+            }
         }
 
         Rectangle {
             id: autoSaveBanner
             objectName: "autoSaveBanner"
             visible: backend.autoSaveSuspended === true
+                     && backend.autoSavePausedReason === "external"
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
@@ -2812,7 +3038,7 @@ ApplicationWindow {
 
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("Auto-save paused — file changed outside Notesmax")
+                    text: qsTr("Auto-save paused: file changed outside notesmex")
                     color: win.textColor
                     font.family: "IBM Plex Mono"
                     font.pixelSize: win.scaledSize(11)
@@ -3678,7 +3904,7 @@ ApplicationWindow {
 
             Timer {
                 id: quickSwitchDebounce
-                interval: 120
+                interval: 300
                 onTriggered: {
                     var reset = !quickSwitch.vaultRefreshPending;
                     quickSwitch.vaultRefreshPending = false;
@@ -3707,21 +3933,24 @@ ApplicationWindow {
         if (geometry.maximized) showMaximized();
         sidebarOpen = appSettings.sidebarOpen;
         // First run in a brand-new vault: land on the seeded Welcome page
-        // instead of a blank untitled buffer.
-        if (backend.openTabs.length === 0 && backend.vault) {
+        // instead of a blank untitled buffer. Deferred until the editor has
+        // attached and recovery has restored, so a crash-recovery draft is
+        // never replaced or cleared by this auto-open.
+        Qt.callLater(function() {
+            if (backend.modified || backend.fileUrl.toString().length > 0
+                    || backend.openTabs.length > 0 || !backend.vault)
+                return;
             var cols = backend.vault.collections || [];
-            var welcomeFound = false;
-            for (var c = 0; c < cols.length && !welcomeFound; ++c) {
+            for (var c = 0; c < cols.length; ++c) {
                 var pages = cols[c].pages || [];
                 for (var p = 0; p < pages.length; ++p) {
                     if (pages[p].path === "Inbox/Welcome.md") {
                         win.requestOpen("file://" + encodeURI(backend.vault.vaultDir + "/Inbox/Welcome.md"));
-                        welcomeFound = true;
-                        break;
+                        return;
                     }
                 }
             }
-        }
+        });
     }
 
     Component.onDestruction: {

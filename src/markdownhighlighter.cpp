@@ -143,7 +143,25 @@ void MarkdownHighlighter::setSearch(const QString &query, int currentMatchStart)
         m_currentMatch.setPosition(qBound(0, currentMatchStart, document()->characterCount() - 1));
     }
     if (!sameQuery) {
-        rehighlightAll();
+        // Restyle only the blocks that held matches for the old query and
+        // those that hold matches for the new one. Scanning block text is
+        // linear and cheap; rehighlighting every block is what made typing
+        // in find freeze large documents.
+        QSet<int> affected = m_searchMatchBlocks;
+        m_searchMatchBlocks.clear();
+        if (document() && !m_searchQuery.isEmpty()) {
+            for (QTextBlock block = document()->begin(); block.isValid(); block = block.next()) {
+                if (!findMatches(block.text(), m_searchPattern).isEmpty())
+                    affected.insert(block.blockNumber());
+            }
+        }
+        if (document()) {
+            for (const int blockNumber : std::as_const(affected)) {
+                const QTextBlock block = document()->findBlockByNumber(blockNumber);
+                if (block.isValid())
+                    rehighlightBlock(block);
+            }
+        }
         return;
     }
 
@@ -579,11 +597,20 @@ QList<int> MarkdownHighlighter::visibleSearchMatches(const QString &query) const
 }
 
 void MarkdownHighlighter::highlightSearch(const QString &text) {
-    if (m_searchPattern.length == 0 || text.size() < m_searchPattern.length)
+    if (m_searchPattern.length == 0 || text.size() < m_searchPattern.length) {
+        if (m_searchQuery.isEmpty())
+            m_searchMatchBlocks.remove(currentBlock().blockNumber());
         return;
+    }
 
+    const QList<int> matches = findMatches(text, m_searchPattern);
+    if (matches.isEmpty()) {
+        m_searchMatchBlocks.remove(currentBlock().blockNumber());
+        return;
+    }
+    m_searchMatchBlocks.insert(currentBlock().blockNumber());
     const int length = m_searchQuery.length();
-    for (const int from : findMatches(text, m_searchPattern)) {
+    for (const int from : matches) {
         const int documentStart = currentBlock().position() + from;
         const QBrush background = documentStart == m_currentMatchStart
             ? m_currentSearchFormat.background()

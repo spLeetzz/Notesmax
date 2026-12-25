@@ -764,20 +764,27 @@ void Backend::open(const QUrl &url) {
         return;
     }
     const DecodedFile decoded = decodeFileContents(raw);
+    // Before attachDocument() the load is stashed and recovery has not run
+    // yet; keep the snapshot so a recovered draft still wins over it on
+    // attach instead of being deleted unseen.
+    const bool documentAttached = m_document != nullptr;
     loadDocumentText(decoded.text);
-    emit fileOpened();
-    clearRecovery();
+    if (documentAttached)
+        clearRecovery();
     setKnownFileContents(decoded.contents, decoded.text);
     setAutoSaveSuspended(false);
     setFileUrl(url);
     watchCurrentFile();
     setModified(false);
+    // Emitted after the URL is committed so listeners restore this file's
+    // caret and scroll, not the previous file's.
+    emit fileOpened();
     if (decoded.savesUnchanged) {
         setStatus(tr("Opened %1").arg(fileName()));
     } else {
         // Saving writes UTF-8 with plain line endings, which would change
         // bytes this file holds. Leave that to an explicit save.
-        suspendAutoSave();
+        suspendAutoSave(QStringLiteral("encoding"));
         setStatus(tr("Opened %1. Auto-save is off to keep its encoding and line endings.")
                       .arg(fileName()));
     }
@@ -805,7 +812,7 @@ void Backend::discardRecovery() {
     // Discarded changes must never reach the file, even if the open or close
     // that follows fails and leaves them in the editor. Opening a file or an
     // explicit save lifts this.
-    suspendAutoSave();
+    suspendAutoSave(QStringLiteral("discarded"));
     // The dialog's Discard choice is followed by the open it was for, which
     // replaces this document outright. Arm one switch so that open (and a
     // tab or history activation standing in for it) is allowed to do so;
@@ -1137,7 +1144,8 @@ void Backend::keepExternalVersion() {
         // overwrite it, so auto-save may resume, unless saving would change
         // the file's encoding or line endings. A removed file stays removed
         // until the writer saves it again.
-        setAutoSaveSuspended(!decoded.savesUnchanged);
+        setAutoSaveSuspended(!decoded.savesUnchanged,
+                             !decoded.savesUnchanged ? QStringLiteral("encoding") : QString());
     } else {
         clearKnownFileContents();
     }
@@ -1853,11 +1861,13 @@ void Backend::setModified(bool modified) {
     emit modifiedChanged();
 }
 
-void Backend::setAutoSaveSuspended(bool suspended) {
-    if (m_autoSaveSuspended == suspended)
+void Backend::setAutoSaveSuspended(bool suspended, const QString &reason) {
+    const QString nextReason = suspended ? reason : QString();
+    if (m_autoSaveSuspended == suspended && m_autoSavePausedReason == nextReason)
         return;
 
     m_autoSaveSuspended = suspended;
+    m_autoSavePausedReason = nextReason;
     emit autoSaveSuspendedChanged();
 }
 
@@ -1973,7 +1983,7 @@ void Backend::autoSave() {
     if (!m_hasKnownFileContents) {
         // A removed file, a new one not yet saved, or a recovered draft whose
         // file was gone waits for an explicit save rather than being created.
-        suspendAutoSave();
+        suspendAutoSave(exists ? QStringLiteral("external") : QStringLiteral("missing"));
         if (exists)
             emit externalChangeDetected(false, m_modified);
         return;
@@ -1986,11 +1996,11 @@ void Backend::autoSave() {
     saveTo(m_fileUrl);
 }
 
-void Backend::suspendAutoSave() {
+void Backend::suspendAutoSave(const QString &reason) {
     // Held until the writer reloads, keeps their version, merges, or saves
     // explicitly over a file that still matches what we last read.
     m_autoSaveTimer.stop();
-    setAutoSaveSuspended(true);
+    setAutoSaveSuspended(true, reason);
 }
 
 // Whether the file still holds what we last read or wrote, read as open()
@@ -2014,7 +2024,7 @@ void Backend::reportExternalChange(bool deleted) {
         m_hasMergeBaseText = true;
     }
     clearKnownFileContents();
-    suspendAutoSave();
+    suspendAutoSave(QStringLiteral("external"));
     emit externalChangeDetected(deleted, m_modified);
 }
 
@@ -2072,7 +2082,8 @@ bool Backend::restoreRecovery() {
     setFileUrl(recoveredUrl);
     // The file may have moved on since this draft was written, and the draft
     // alone cannot tell. Leave overwriting it to an explicit save.
-    setAutoSaveSuspended(recoveredUrl.isLocalFile());
+    setAutoSaveSuspended(recoveredUrl.isLocalFile(),
+                         recoveredUrl.isLocalFile() ? QStringLiteral("recovered") : QString());
     watchCurrentFile();
     setModified(true);
     setStatus(tr("Recovered unsaved changes"));

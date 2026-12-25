@@ -27,6 +27,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString fileName READ fileName NOTIFY fileUrlChanged)
     Q_PROPERTY(bool modified READ modified NOTIFY modifiedChanged)
     Q_PROPERTY(bool autoSaveSuspended READ autoSaveSuspended NOTIFY autoSaveSuspendedChanged)
+    Q_PROPERTY(QString autoSavePausedReason READ autoSavePausedReason NOTIFY autoSaveSuspendedChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(int wordCount READ wordCount NOTIFY wordCountChanged)
     Q_PROPERTY(bool darkMode READ darkMode WRITE setDarkMode NOTIFY darkModeChanged)
@@ -62,6 +63,7 @@ public:
 
     bool modified() const { return m_modified; }
     bool autoSaveSuspended() const { return m_autoSaveSuspended; }
+    QString autoSavePausedReason() const { return m_autoSavePausedReason; }
     QString status() const { return m_status; }
     int wordCount() const { return m_wordCount; }
     bool darkMode() const { return m_darkMode; }
@@ -210,7 +212,7 @@ private:
     void setTextZoom(qreal zoom);
     void setFileUrl(const QUrl &url);
     void setModified(bool modified);
-    void setAutoSaveSuspended(bool suspended);
+    void setAutoSaveSuspended(bool suspended, const QString &reason = QString());
     void saveTo(const QUrl &url);
     QUrl suggestedSaveUrl() const;
     QString currentDocumentText() const;
@@ -223,7 +225,7 @@ private:
     void writeRecovery();
     void scheduleAutoSave();
     void autoSave();
-    void suspendAutoSave();
+    void suspendAutoSave(const QString &reason);
     bool restoreRecovery();
     void clearRecovery();
     bool diskMatchesKnownContents() const;
@@ -291,6 +293,7 @@ private:
     QString m_mergeBaseText;
     bool m_hasMergeBaseText = false;
     bool m_autoSaveSuspended = false;
+    QString m_autoSavePausedReason;
     bool m_autoSaveHeld = false;
     QString m_recoveryPath;
     std::unique_ptr<QLockFile> m_recoveryLock;

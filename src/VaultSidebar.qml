@@ -86,7 +86,7 @@ Rectangle {
 
     Timer {
         id: searchDebounceTimer
-        interval: 120
+        interval: 300
         onTriggered: root.refreshSearchResults()
     }
 
@@ -458,14 +458,38 @@ Rectangle {
     function refreshOutline() {
         var out = [];
         var offset = 0;
+        var fenceChar = "";
+        var fenceLength = 0;
         var lines = root.activeDocumentText.split("\n");
         for (var i = 0; i < lines.length; ++i) {
-            var m = lines[i].match(/^(#{1,6})\s+(.*)$/);
-            if (m)
-                out.push({title: m[2].trim(), level: m[1].length, position: offset});
-            offset += lines[i].length + 1;
+            var line = lines[i];
+            var fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
+            if (fence) {
+                if (fenceChar.length === 0) {
+                    fenceChar = fence[1].charAt(0);
+                    fenceLength = fence[1].length;
+                } else if (fence[1].charAt(0) === fenceChar
+                           && fence[1].length >= fenceLength
+                           && /^ {0,3}[`~]+\s*$/.test(line)) {
+                    fenceChar = "";
+                    fenceLength = 0;
+                }
+            } else if (fenceChar.length === 0) {
+                var m = line.match(/^(#{1,6})\s+(.*)$/);
+                if (m)
+                    out.push({title: m[2].trim(), level: m[1].length, position: offset});
+            }
+            offset += line.length + 1;
         }
         root.outlineList = out.slice(0, 60);
+    }
+
+    function formatVersionSize(bytes) {
+        var size = Number(bytes) || 0;
+        if (size < 1024)
+            return "< 1 KB";
+        var kb = size / 1024;
+        return (kb < 10 ? kb.toFixed(1) : String(Math.round(kb))) + " KB";
     }
 
     Connections {
@@ -607,6 +631,7 @@ Rectangle {
 
             TextInput {
                 id: filterInput
+                objectName: "filterInput"
                 anchors.fill: parent
                 anchors.leftMargin: 8
                 anchors.rightMargin: 8
@@ -744,6 +769,7 @@ Rectangle {
                 required property var modelData
                 required property int index
                 readonly property string rowKind: modelData ? (modelData.kind || "") : ""
+                readonly property var safeModelData: modelData ? modelData : ({})
                 readonly property bool isCollectionRow: rowKind === "collection"
                 readonly property bool isFolderRow: rowKind === "folder"
                 readonly property string nodePath: isCollectionRow ? (modelData.name || "")
@@ -802,12 +828,12 @@ Rectangle {
 
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 12 + (treeRow.isFolderRow ? (treeRow.modelData.depth || 0) * 12 : 0)
+                        anchors.leftMargin: 12 + (treeRow.isFolderRow ? (treeRow.safeModelData.depth || 0) * 12 : 0)
                         anchors.rightMargin: 8
                         spacing: 6
 
                         Label {
-                            text: treeRow.modelData.collapsed ? "▸" : "▾"
+                            text: treeRow.safeModelData.collapsed ? "▸" : "▾"
                             color: root.mutedColor
                             font.family: "IBM Plex Mono"
                             font.pixelSize: root.scaled(10)
@@ -815,7 +841,7 @@ Rectangle {
 
                         Label {
                             Layout.fillWidth: true
-                            text: treeRow.modelData.name
+                            text: String(treeRow.safeModelData.name || "")
                             elide: Text.ElideRight
                             color: root.strongTextColor
                             font.family: "IBM Plex Mono"
@@ -824,7 +850,7 @@ Rectangle {
                         }
 
                         Label {
-                            text: String(treeRow.modelData.count)
+                            text: String(treeRow.safeModelData.count)
                             color: root.mutedColor
                             opacity: 0.7
                             font.family: "IBM Plex Mono"
@@ -852,7 +878,7 @@ Rectangle {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    if (treeRow.modelData.collapsed)
+                                    if (treeRow.safeModelData.collapsed)
                                         root.toggleCollapsed(treeRow.nodePath);
                                     if (root.creatingPageIn !== treeRow.nodePath) {
                                         root.newPageDraft = "";
@@ -892,7 +918,7 @@ Rectangle {
                             onTextChanged: {
                                 if (treeRow.isNewPageRow) {
                                     root.newPageDraft = text;
-                                    root.newPageDraftCollection = treeRow.modelData.collection || "";
+                                    root.newPageDraftCollection = treeRow.safeModelData.collection || "";
                                 }
                             }
                             Component.onCompleted: {
@@ -913,7 +939,7 @@ Rectangle {
                             Keys.onReturnPressed: {
                                 if (root.vault && text.trim().length > 0) {
                                     var url = root.vault.createPage(
-                                        treeRow.modelData.collection, text.trim());
+                                        treeRow.safeModelData.collection, text.trim());
                                     if (url.toString().length > 0)
                                         root.openPageRequested(url);
                                 }
@@ -945,10 +971,10 @@ Rectangle {
                         anchors.left: parent.left
                         anchors.right: deleteLabel.left
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 24 + (treeRow.modelData.depth || 0) * 12
+                        anchors.leftMargin: 24 + (treeRow.safeModelData.depth || 0) * 12
                         anchors.rightMargin: 6
                         visible: root.renamingPath !== treeRow.pagePath
-                        text: treeRow.modelData.title
+                        text: String(treeRow.safeModelData.title || "")
                         elide: Text.ElideRight
                         color: treeRow.isActive ? root.strongTextColor : root.textColor
                         font.family: "IBM Plex Mono"
@@ -960,7 +986,7 @@ Rectangle {
                         // full vault-relative path (same string deletePage
                         // and the Main.qml status messages receive).
                         ToolTip {
-                            visible: (treeRow.modelData.depth || 0) > 0
+                            visible: (treeRow.safeModelData.depth || 0) > 0
                                      && pageMouse.containsMouse
                                      && !deleteMouse.containsMouse
                                      && root.renamingPath !== treeRow.pagePath
@@ -974,7 +1000,7 @@ Rectangle {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 24 + (treeRow.modelData.depth || 0) * 12
+                        anchors.leftMargin: 24 + (treeRow.safeModelData.depth || 0) * 12
                         anchors.rightMargin: 10
                         visible: root.renamingPath === treeRow.pagePath
                         color: root.strongTextColor
@@ -1020,12 +1046,12 @@ Rectangle {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             treeList.currentIndex = treeRow.index;
-                            root.openPageRequested(treeRow.modelData.fileUrl);
+                            root.openPageRequested(treeRow.safeModelData.fileUrl);
                             if (root.renamingPath.length === 0 && root.creatingPageIn.length === 0)
                                 treeList.forceActiveFocus();
                         }
                         onDoubleClicked: {
-                            root.renamingDraft = treeRow.modelData.title || "";
+                            root.renamingDraft = treeRow.safeModelData.title || "";
                             root.renamingDraftPath = treeRow.pagePath;
                             root.renamingPath = treeRow.pagePath;
                         }
@@ -1058,7 +1084,7 @@ Rectangle {
                                     return;
                                 }
                                 root.disarmDelete();
-                                root.deletePageRequested(treeRow.pagePath, treeRow.modelData.fileUrl);
+                                root.deletePageRequested(treeRow.pagePath, treeRow.safeModelData.fileUrl);
                             }
                         }
 
@@ -1516,10 +1542,13 @@ Rectangle {
                     }
                 }
                 Repeater {
+                    id: historyRepeater
+                    objectName: "historyRepeater"
                     model: root.sectionCollapsed("history") ? [] : root.historyList
 
                     Rectangle {
                         id: historyDelegate
+                        objectName: "historyRow"
                         required property var modelData
                         Layout.fillWidth: true
                         implicitHeight: root.scaled(24)
@@ -1533,8 +1562,9 @@ Rectangle {
                             spacing: 8
 
                             Label {
+                                objectName: "historyRowDate"
                                 Layout.fillWidth: true
-                                text: Qt.formatDateTime(new Date(parent.modelData.updatedAtMs), "yyyy-MM-dd HH:mm")
+                                text: Qt.formatDateTime(new Date(historyDelegate.modelData.updatedAtMs), "yyyy-MM-dd HH:mm")
                                 color: root.textColor
                                 font.family: "IBM Plex Mono"
                                 font.pixelSize: root.scaled(11)
@@ -1542,7 +1572,8 @@ Rectangle {
                             }
 
                             Label {
-                                text: Math.round(parent.modelData.sizeBytes / 1024) + " KB"
+                                objectName: "historyRowSize"
+                                text: root.formatVersionSize(historyDelegate.modelData.sizeBytes)
                                 color: root.mutedColor
                                 font.family: "IBM Plex Mono"
                                 font.pixelSize: root.scaled(10)
@@ -1558,6 +1589,7 @@ Rectangle {
                                 MouseArea {
                                     id: restoreMouse
                                     anchors.fill: parent
+                                    hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: root.restoreVersionRequested(historyDelegate.modelData.id)
                                 }
@@ -1575,8 +1607,8 @@ Rectangle {
                             id: historyMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: root.restoreVersionRequested(modelData.id)
+                            acceptedButtons: Qt.NoButton
+                            cursorShape: Qt.ArrowCursor
                         }
                     }
                 }
@@ -1626,6 +1658,7 @@ Rectangle {
                     model: root.sectionCollapsed("outline") ? [] : root.outlineList
 
                     Rectangle {
+                        id: outlineDelegate
                         required property var modelData
                         Layout.fillWidth: true
                         implicitHeight: root.scaled(24)
@@ -1636,9 +1669,9 @@ Rectangle {
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            anchors.leftMargin: 24 + (parent.modelData.level - 1) * 12
+                            anchors.leftMargin: 24 + (outlineDelegate.modelData.level - 1) * 12
                             anchors.rightMargin: 10
-                            text: parent.modelData.title
+                            text: outlineDelegate.modelData.title
                             elide: Text.ElideRight
                             color: root.textColor
                             font.family: "IBM Plex Mono"
@@ -1650,7 +1683,7 @@ Rectangle {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.headingJumpRequested(parent.modelData.position)
+                            onClicked: root.headingJumpRequested(outlineDelegate.modelData.position)
                         }
                     }
                 }
