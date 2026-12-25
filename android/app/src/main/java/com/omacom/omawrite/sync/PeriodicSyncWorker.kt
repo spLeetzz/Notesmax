@@ -73,13 +73,35 @@ class PeriodicSyncWorker(
                 }
             }
 
-            if (report.ok) Result.success() else Result.retry()
+            if (report.ok) {
+                // Best-effort: once Android 15's dataSync quota has reset,
+                // bring the continuous FGS (2.5 s clipboard loop) back up
+                // from the worker. Backs off if the platform refuses.
+                tryRestartForegroundService(prefs)
+                Result.success()
+            } else {
+                Result.retry()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // Transient failure: let WorkManager retry with backoff.
             Log.w(TAG, "periodic sync pass failed; retrying", e)
             Result.retry()
+        }
+    }
+
+    private fun tryRestartForegroundService(prefs: PrefsStore) {
+        if (!prefs.isPaired) return
+        if (!DataSyncQuota.canRestartFgs(System.currentTimeMillis(), prefs.dataSyncNextRestartAtMs)) return
+        runCatching { BackgroundSyncService.ensureRunning(applicationContext) }
+        if (BackgroundSyncService.lastStartError != null) {
+            // Refused (quota exhausted / background restriction): back off
+            // before the next attempt instead of retrying every run.
+            val timeouts = prefs.dataSyncTimeoutCount + 1
+            prefs.dataSyncTimeoutCount = timeouts
+            prefs.dataSyncNextRestartAtMs =
+                DataSyncQuota.nextRestartAtMs(System.currentTimeMillis(), timeouts)
         }
     }
 

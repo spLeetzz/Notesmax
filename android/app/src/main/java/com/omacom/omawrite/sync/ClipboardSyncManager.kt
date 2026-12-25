@@ -13,9 +13,7 @@ import com.omacom.omawrite.data.PrefsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -34,6 +32,9 @@ class ClipboardSyncManager(
 
         /** Mirrors sync-daemon clipboard.ts MAX_IMAGE_BYTES (12 MiB). */
         const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
+
+        /** Upper bound for one GET /api/clipboard response body (base64 + envelope). */
+        const val MAX_PULL_RESPONSE_BYTES = 18 * 1024 * 1024
     }
 
     /** Distinguishes the reasons [pushLocalClipboardResult] did not push. */
@@ -97,11 +98,20 @@ class ClipboardSyncManager(
         if (uri != null) {
             val mime = context.contentResolver.getType(uri).orEmpty()
             if (mime.startsWith("image/")) {
-                val bytes = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                // Cap-while-reading: never pull a huge image into memory.
+                val outcome = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        ClipboardLimits.readCapped(input, MAX_IMAGE_BYTES)
+                    }
                 }.getOrNull() ?: return@withContext PushResult.FAILED
-                if (bytes.isEmpty()) return@withContext PushResult.FAILED
-                if (bytes.size > MAX_IMAGE_BYTES) return@withContext PushResult.SKIPPED
+                val bytes = when (outcome) {
+                    is ClipboardLimits.ReadOutcome.Data -> outcome.bytes
+                    ClipboardLimits.ReadOutcome.Empty -> return@withContext PushResult.FAILED
+                    ClipboardLimits.ReadOutcome.Oversized -> {
+                        Log.w(TAG, "Skipping oversized clipboard image (> $MAX_IMAGE_BYTES bytes)")
+                        return@withContext PushResult.SKIPPED
+                    }
+                }
                 val sha = sha256Hex(bytes)
                 if (sha == prefs.lastClipboardSha) return@withContext PushResult.ALREADY_SYNCED
 
@@ -118,6 +128,7 @@ class ClipboardSyncManager(
 
         val text = runCatching { item.coerceToText(context)?.toString() }.getOrNull().orEmpty()
         if (text.isBlank()) return@withContext PushResult.SKIPPED
+        if (text.length > MAX_TEXT_BYTES) return@withContext PushResult.SKIPPED
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_TEXT_BYTES) return@withContext PushResult.SKIPPED
         val sha = sha256Hex(bytes)
@@ -157,6 +168,13 @@ class ClipboardSyncManager(
             val mime = item.optString("mime", "image/png")
             val b64 = item.optString("dataBase64")
             if (b64.isBlank()) return@withContext null
+            // Reject oversize pulls from the base64 length before decoding
+            // (avoids allocating a giant buffer just to discard it).
+            val estimatedBytes = ClipboardLimits.base64DecodedByteLength(b64)
+            if (estimatedBytes > MAX_IMAGE_BYTES) {
+                Log.w(TAG, "Skipping oversized pulled image: ~$estimatedBytes bytes > MAX_IMAGE_BYTES ($MAX_IMAGE_BYTES)")
+                return@withContext null
+            }
             val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return@withContext null
             // Cap enforced BEFORE writeBytes/setPrimaryClip: oversize pulls
             // are skipped whole (no partial file, no clipboard write, no
@@ -277,7 +295,12 @@ class ClipboardSyncManager(
         }
         val code = conn.responseCode
         val text = if (code in 200..299) {
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            conn.inputStream.use { input ->
+                when (val outcome = ClipboardLimits.readCapped(input, MAX_PULL_RESPONSE_BYTES)) {
+                    is ClipboardLimits.ReadOutcome.Data -> String(outcome.bytes, Charsets.UTF_8)
+                    else -> null
+                }
+            }
         } else {
             null
         }

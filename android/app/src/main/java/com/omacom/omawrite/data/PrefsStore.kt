@@ -79,6 +79,26 @@ class PrefsStore(context: Context) {
         get() = prefs.getLong("ai_last_models_fetch_ms", 0L)
         set(value) = prefs.edit().putLong("ai_last_models_fetch_ms", value).apply()
 
+    /** Last successful `/models` list, persisted so the picker works offline and across restarts. */
+    var cachedModels: List<String>
+        get() {
+            val raw = prefs.getString("ai_models_cache", "[]") ?: "[]"
+            return runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            }.getOrDefault(emptyList())
+        }
+        set(value) {
+            val arr = JSONArray()
+            value.map { it.trim() }.filter { it.isNotBlank() }.distinct().forEach { arr.put(it) }
+            prefs.edit().putString("ai_models_cache", arr.toString()).apply()
+        }
+
+    /** Base URL the cached `/models` list came from (the cache is per-provider). */
+    var modelsCacheBaseUrl: String
+        get() = prefs.getString("ai_models_cache_base_url", "") ?: ""
+        set(value) = prefs.edit().putString("ai_models_cache_base_url", value.trim().trimEnd('/')).apply()
+
     var aiReasoningMode: String
         get() {
             val raw = (prefs.getString("ai_reasoning_mode", "auto") ?: "auto").trim().lowercase()
@@ -158,6 +178,16 @@ class PrefsStore(context: Context) {
     var themeWallpaper: Boolean
         get() = prefs.getBoolean("appearance_theme_wallpaper", true)
         set(value) = prefs.edit().putBoolean("appearance_theme_wallpaper", value).apply()
+
+    /** Consecutive Android 15 dataSync FGS quota timeouts (drives restart backoff). */
+    var dataSyncTimeoutCount: Int
+        get() = prefs.getInt("data_sync_timeout_count", 0).coerceAtLeast(0)
+        set(value) = prefs.edit().putInt("data_sync_timeout_count", value.coerceAtLeast(0)).apply()
+
+    /** Earliest wall-clock ms at which a Worker may try to restart the dataSync FGS. */
+    var dataSyncNextRestartAtMs: Long
+        get() = prefs.getLong("data_sync_next_restart_at_ms", 0L)
+        set(value) = prefs.edit().putLong("data_sync_next_restart_at_ms", value).apply()
 
     val isPaired: Boolean
         get() = deviceToken.isNotBlank() && serverUrls.isNotEmpty()

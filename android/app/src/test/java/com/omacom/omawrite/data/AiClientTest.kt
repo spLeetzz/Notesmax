@@ -29,4 +29,16 @@ class AiClientTest {
         assertEquals("", AiClient.resolveReasoningEffort("auto", ""))
         assertEquals("low", AiClient.resolveReasoningEffort("bogus", "low"))
     }
+
+    @Test
+    fun modelsCacheFreshnessUsesAgeBoundaryAndRejectsUnsetOrFuture() {
+        val maxAge = AiClient.MODELS_CACHE_MAX_AGE_MS
+        val now = 10 * maxAge
+        assertEquals(false, AiClient.isModelsCacheFresh(0L, now))
+        assertEquals(false, AiClient.isModelsCacheFresh(-1L, now))
+        assertEquals(true, AiClient.isModelsCacheFresh(now, now))
+        assertEquals(true, AiClient.isModelsCacheFresh(now - maxAge + 1, now))
+        assertEquals(false, AiClient.isModelsCacheFresh(now - maxAge, now))
+        assertEquals(false, AiClient.isModelsCacheFresh(now + 1, now))
+    }
 }

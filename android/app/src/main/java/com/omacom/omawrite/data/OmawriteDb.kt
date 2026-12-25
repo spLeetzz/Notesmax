@@ -230,21 +230,38 @@ class OmawriteDb private constructor(context: Context) :
 
         val existing = getPage(path)
         val now = System.currentTimeMillis()
+        val title = extractTitle(cleanFile, content)
+        if (existing != null) {
+            // Hot path (typing): one UPDATE that leaves base_content and the
+            // conflict/deleted metadata untouched, instead of REPLACE
+            // rewriting both copies of the document on every save.
+            val cv = ContentValues().apply {
+                put("content", content)
+                put("title", title)
+                put("updated_at_ms", now)
+                put("dirty", 1)
+                put("deleted", 0)
+            }
+            writableDatabase.update("pages", cv, "path = ?", arrayOf(path))
+            return existing.copy(
+                title = title,
+                content = content,
+                updatedAtMs = now,
+                dirty = true,
+                deleted = false,
+            )
+        }
         val page = NotePage(
             path = path,
             collection = cleanCol,
             name = cleanFile,
-            title = extractTitle(cleanFile, content),
+            title = title,
             content = content,
-            baseContent = existing?.baseContent ?: "",
-            baseSha256 = existing?.baseSha256 ?: "",
+            baseContent = "",
+            baseSha256 = "",
             updatedAtMs = now,
             dirty = true,
             deleted = false,
-            conflictRemoteContent = existing?.conflictRemoteContent,
-            conflictRemoteSha256 = existing?.conflictRemoteSha256,
-            deletedRemote = existing?.deletedRemote ?: false,
-            forceRecreate = existing?.forceRecreate ?: false,
         )
         upsertPage(page)
         return page
@@ -544,6 +561,13 @@ class OmawriteDb private constructor(context: Context) :
     fun clearUnpinnedVault() {
         writableDatabase.delete("typed_vault", "pinned = 0", null)
     }
+
+    @Synchronized
+    fun countUnpinnedVault(): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM typed_vault WHERE pinned = 0",
+            null,
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
     /**
      * Per-kind unpinned count at which a prune found no eligible rows

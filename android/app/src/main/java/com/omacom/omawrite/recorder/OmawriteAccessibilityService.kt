@@ -38,6 +38,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
@@ -54,6 +55,11 @@ import kotlin.math.abs
 class OmawriteAccessibilityService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
+    // Vault inserts run off the main handler on one FIFO thread (keeps typing
+    // smooth while preserving insertion order).
+    private val vaultIo = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "notesmax-vault-io").apply { isDaemon = true }
+    }
 
     private lateinit var db: OmawriteDb
     private lateinit var prefs: PrefsStore
@@ -172,6 +178,11 @@ class OmawriteAccessibilityService : AccessibilityService() {
         mainHandler.postDelayed(flushRunnable, 1400L)
     }
 
+    /** Queues a vault insert off the main thread; drops silently after shutdown. */
+    private fun postVault(block: () -> Unit) {
+        runCatching { vaultIo.execute(block) }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         db = OmawriteDb.get(this)
@@ -189,7 +200,9 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     text: String,
                     timestampMs: Long,
                 ) {
-                    db.insertTextSnapshot(sessionKey, appPackage, appLabel, screenTitle, text, timestampMs)
+                    postVault {
+                        db.insertTextSnapshot(sessionKey, appPackage, appLabel, screenTitle, text, timestampMs)
+                    }
                 }
 
                 override fun onDeletedSnapshot(
@@ -200,7 +213,9 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     deletedText: String,
                     timestampMs: Long,
                 ) {
-                    db.insertDeletedSnapshot(sessionKey, appPackage, appLabel, screenTitle, deletedText, timestampMs)
+                    postVault {
+                        db.insertDeletedSnapshot(sessionKey, appPackage, appLabel, screenTitle, deletedText, timestampMs)
+                    }
                 }
 
                 override fun onClearedSnapshot(
@@ -214,7 +229,9 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     // Cleared/sent text is vaulted as CLEARED only — it never
                     // reaches onRecoverableDelete, so it is never offered for
                     // restore into whatever field happens to be focused.
-                    db.insertClearedSnapshot(sessionKey, appPackage, appLabel, screenTitle, clearedText, timestampMs)
+                    postVault {
+                        db.insertClearedSnapshot(sessionKey, appPackage, appLabel, screenTitle, clearedText, timestampMs)
+                    }
                 }
             },
             onRecoverableDelete = { deleted, deletedFieldId ->
@@ -246,6 +263,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
         aiGeneration++
         aiJob?.cancel()
         if (::recorder.isInitialized) recorder.flush(System.currentTimeMillis())
+        vaultIo.shutdown()
         removeOverlayView()
         scope.cancel()
         super.onDestroy()
@@ -308,7 +326,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
-                val src = event.source ?: return
+                val src = event.source ?: resolveEditableNode(null) ?: return
                 if (src.isEditable && (src.isPassword || event.isPassword)) {
                     // Editable password field focused: notify the recorder
                     // (flushes + resets, records nothing), clear bindings,
@@ -377,58 +395,25 @@ class OmawriteAccessibilityService : AccessibilityService() {
                 }
             }
 
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                // Some apps fire only content-changed (no text-changed) when
-                // their text changes; sample the focused field so nothing is missed.
-                runCatching {
-                val node = focusedNode
-                if (node != null && node.isEditable && !node.isPassword) {
-                    // The cached node may be stale; refresh before reading so
-                    // we never diff/sample outdated text.
-                    node.refresh()
-                    val text = readNodeText(node)
-                    if (text != activeFieldText) {
-                        activeFieldText = text
-                        val fieldId = computeFieldId(pkg, node)
-                        val previousFieldId = currentFieldId
-                        val label = resolveAppLabel(pkg)
-                        recorder.onFieldTextObserved(
-                            newAppPackage = pkg,
-                            newAppLabel = label,
-                            newScreenTitle = currentScreenTitle.ifBlank { label },
-                            currentText = text,
-                            nowMs = System.currentTimeMillis(),
-                            isPassword = node.isPassword,
-                            fieldId = fieldId,
-                        )
-                        // Service field id updates only AFTER the recorder call.
-                        currentFieldId = fieldId
-                        if (previousFieldId.isNotEmpty() && fieldId != previousFieldId) {
-                            clearDeletedBinding()
-                        }
-                        scheduleRecorderFlush()
-                        if (prefs.floatingPillEnabled) {
-                            scheduleAiSuggestion(
-                                text,
-                                knownSelectionRange(node, text.length),
-                                fieldId,
-                                immediate = false,
-                            )
-                        }
-                    }
-                }
-                }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                // Some apps (Compose, Flutter, WebView) fire only
+                // content-changed / selection-changed events, sometimes with a
+                // null source, when their text changes; sample the focused
+                // field (cached → live input focus) so nothing is missed.
+                sampleFocusedEditableField(pkg)
             }
 
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 val src = event.source
-                val isPwd = event.isPassword || (src?.isPassword == true)
+                val node = resolveEditableNode(src)
+                val isPwd = event.isPassword || (src?.isPassword == true) || (node?.isPassword == true)
                 if (isPwd) {
                     // Notify the recorder (it flushes + resets field state
                     // and records nothing) instead of silently returning, so
                     // a previous field's baseline can't bleed into this one.
                     // The password text itself is never passed along.
-                    val passwordFieldId = computeFieldId(pkg, src)
+                    val passwordFieldId = computeFieldId(pkg, node ?: src)
                     val label = resolveAppLabel(pkg)
                     recorder.onFieldTextObserved(
                         newAppPackage = pkg,
@@ -446,13 +431,20 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     setOverlayVisible(false)
                     return
                 }
-                if (src != null && src.isEditable) {
-                    focusedNode = src
+                if (node != null) {
+                    focusedNode = node
                 }
-                val text = src?.let { readNodeText(it) } ?: event.text?.joinToString("") ?: return
+                val fallbackText = event.text?.joinToString("").orEmpty()
+                val nodeText = node?.let { readNodeText(it) }
+                val text = when {
+                    !nodeText.isNullOrEmpty() -> nodeText
+                    fallbackText.isNotEmpty() -> fallbackText
+                    nodeText != null -> nodeText
+                    else -> fallbackText
+                }
                 activeFieldText = text
                 currentAppPkg = pkg
-                val fieldId = computeFieldId(pkg, src)
+                val fieldId = computeFieldId(pkg, node ?: src)
                 val previousFieldId = currentFieldId
 
                 val label = resolveAppLabel(pkg)
@@ -495,7 +487,7 @@ class OmawriteAccessibilityService : AccessibilityService() {
                     setOverlayVisible(true)
                     scheduleAiSuggestion(
                         text,
-                        knownSelectionRange(src, text.length),
+                        knownSelectionRange(node ?: src, text.length),
                         fieldId,
                         immediate = false,
                     )
@@ -1373,6 +1365,66 @@ class OmawriteAccessibilityService : AccessibilityService() {
             return cached
         }
         return null
+    }
+
+    /**
+     * Resolves the editable node an event refers to. Some apps (Compose,
+     * Flutter, WebView) fire text/content events with a null or non-editable
+     * source; fall back to the cached focused node (refreshed) and then the
+     * live input focus so typed text is never dropped.
+     */
+    private fun resolveEditableNode(src: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (src != null && runCatching { src.isEditable }.getOrDefault(false)) return src
+        val cached = focusedNode
+        if (cached != null) {
+            val refreshed = runCatching { cached.refresh() }.getOrDefault(false)
+            if (refreshed && runCatching { cached.isEditable }.getOrDefault(false)) return cached
+        }
+        val live = runCatching {
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull()
+        if (live != null && runCatching { live.isEditable }.getOrDefault(false)) {
+            focusedNode = live
+            return live
+        }
+        return null
+    }
+
+    /** Samples the currently focused editable field (content/selection events). */
+    private fun sampleFocusedEditableField(pkg: String) {
+        runCatching {
+            val node = resolveEditableNode(null) ?: return
+            if (!node.isEditable || node.isPassword) return
+            val text = readNodeText(node)
+            if (text == activeFieldText) return
+            activeFieldText = text
+            val fieldId = computeFieldId(pkg, node)
+            val previousFieldId = currentFieldId
+            val label = resolveAppLabel(pkg)
+            recorder.onFieldTextObserved(
+                newAppPackage = pkg,
+                newAppLabel = label,
+                newScreenTitle = currentScreenTitle.ifBlank { label },
+                currentText = text,
+                nowMs = System.currentTimeMillis(),
+                isPassword = false,
+                fieldId = fieldId,
+            )
+            // Service field id updates only AFTER the recorder call.
+            currentFieldId = fieldId
+            if (previousFieldId.isNotEmpty() && fieldId != previousFieldId) {
+                clearDeletedBinding()
+            }
+            scheduleRecorderFlush()
+            if (prefs.floatingPillEnabled) {
+                scheduleAiSuggestion(
+                    text,
+                    knownSelectionRange(node, text.length),
+                    fieldId,
+                    immediate = false,
+                )
+            }
+        }
     }
 
     private fun readNodeText(node: AccessibilityNodeInfo): String {

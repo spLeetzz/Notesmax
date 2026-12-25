@@ -133,10 +133,42 @@ class AiClient(private val prefs: PrefsStore) {
         internal fun isRawEmpty(): Boolean = rawBuilder.isEmpty()
     }
 
+    /**
+     * Models from the last successful `/models` fetch for [baseUrl], or empty
+     * when the cache belongs to a different provider.
+     */
+    fun cachedModels(baseUrl: String): List<String> {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isEmpty() || prefs.modelsCacheBaseUrl != base) return emptyList()
+        return prefs.cachedModels
+    }
+
+    /**
+     * True when the cached model list for [baseUrl] is missing or older than
+     * [MODELS_CACHE_MAX_AGE_MS] (the periodic-refresh trigger).
+     */
+    fun modelsCacheStale(baseUrl: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isEmpty()) return true
+        if (prefs.modelsCacheBaseUrl != base) return true
+        return !isModelsCacheFresh(prefs.lastModelsFetchMs, nowMs)
+    }
+
+    /**
+     * Fetches `/models`. With [force] false a fresh cached list for the same
+     * base URL is returned without any network request (periodic refresh
+     * path); force true always re-fetches and replaces the cache.
+     */
     suspend fun fetchModels(baseUrl: String, apiKey: String, force: Boolean = true): Result<List<String>> =
         withContext(Dispatchers.IO) {
+            val base = baseUrl.trim().trimEnd('/')
+            if (!force) {
+                val cached = cachedModels(base)
+                if (cached.isNotEmpty() && !modelsCacheStale(base)) {
+                    return@withContext Result.success(cached)
+                }
+            }
             runCatching {
-                val base = baseUrl.trim().trimEnd('/')
                 require(base.startsWith("http://") || base.startsWith("https://")) {
                     "Base URL must start with http:// or https://"
                 }
@@ -176,9 +208,12 @@ class AiClient(private val prefs: PrefsStore) {
                     }
                     if (id.isNotBlank() && !isNonChatModelId(id)) seen += id
                 }
+                val sorted = seen.sortedBy { it.lowercase() }
                 prefs.saveModelReasoningEfforts(reasoningMap)
+                prefs.cachedModels = sorted
+                prefs.modelsCacheBaseUrl = base
                 prefs.lastModelsFetchMs = System.currentTimeMillis()
-                seen.sortedBy { it.lowercase() }
+                sorted
             }
         }
 
@@ -427,6 +462,16 @@ class AiClient(private val prefs: PrefsStore) {
         const val LATENCY_LIMIT_MS: Long = 1500L
         const val NEGATIVE_CACHE_PREFIX_CHARS: Int = 200
         const val NEGATIVE_CACHE_SUFFIX_CHARS: Int = 8000
+
+        /** How long a fetched `/models` list is served from cache before refetching. */
+        const val MODELS_CACHE_MAX_AGE_MS: Long = 24L * 60 * 60 * 1000L
+
+        /** True when [lastFetchMs] is set, not in the future, and within [maxAgeMs] of [nowMs]. */
+        fun isModelsCacheFresh(
+            lastFetchMs: Long,
+            nowMs: Long,
+            maxAgeMs: Long = MODELS_CACHE_MAX_AGE_MS,
+        ): Boolean = lastFetchMs > 0L && nowMs >= lastFetchMs && nowMs - lastFetchMs < maxAgeMs
 
         // Process-wide latch + negative-cache state, shared by every
         // AiClient instance (editor + accessibility service run in the

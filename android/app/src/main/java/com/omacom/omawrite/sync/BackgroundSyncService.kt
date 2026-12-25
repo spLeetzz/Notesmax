@@ -181,10 +181,31 @@ class BackgroundSyncService : Service() {
         }
 
         val notif = buildNotification("Auto-syncing notes & clipboard")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            lastStartError = null
+        } catch (e: Exception) {
+            // Android 15 can refuse startForeground when the dataSync quota
+            // is exhausted. Record the refusal + backoff and stop instead of
+            // crashing the process from onStartCommand.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            ) {
+                lastStartError = e.message ?: e.toString()
+            }
+            runCatching {
+                val timeouts = prefs.dataSyncTimeoutCount + 1
+                prefs.dataSyncTimeoutCount = timeouts
+                prefs.dataSyncNextRestartAtMs =
+                    DataSyncQuota.nextRestartAtMs(System.currentTimeMillis(), timeouts)
+            }
+            runCatching { PeriodicSyncWorker.enqueueOneTime(this) }
+            stopSelf()
+            return START_NOT_STICKY
         }
         // FGS is up: (re)assert the WorkManager fallback so it self-heals
         // even if the app hasn't been opened since install/update.
@@ -214,9 +235,17 @@ class BackgroundSyncService : Service() {
      * quota and calls onTimeout instead of crashing the app; stop cleanly.
      * Before stopping, queue a one-time WorkManager sync (REPLACE any
      * pending one-time pass) so pending notes/clipboard work is not lost
-     * with the service. (API 35 callback — never invoked on older Android.)
+     * with the service, and record an exponential backoff so the periodic
+     * worker does not burn a still-exhausted quota on every run.
+     * (API 35 callback — never invoked on older Android.)
      */
     override fun onTimeout(startId: Int) {
+        runCatching {
+            val timeouts = prefs.dataSyncTimeoutCount + 1
+            prefs.dataSyncTimeoutCount = timeouts
+            prefs.dataSyncNextRestartAtMs =
+                DataSyncQuota.nextRestartAtMs(System.currentTimeMillis(), timeouts)
+        }
         runCatching { PeriodicSyncWorker.enqueueOneTime(this) }
         stopSelf(startId)
     }
@@ -262,6 +291,11 @@ class BackgroundSyncService : Service() {
                     // Full vault notes sync runs every ~20s (every 8th tick)
                     if (tick % 8 == 0) {
                         val rep = syncEngine.syncAll()
+                        if (rep.ok && (prefs.dataSyncTimeoutCount != 0 || prefs.dataSyncNextRestartAtMs != 0L)) {
+                            // Healthy pass: quota backoff no longer applies.
+                            prefs.dataSyncTimeoutCount = 0
+                            prefs.dataSyncNextRestartAtMs = 0L
+                        }
                         // Adopt the engine's reachability verdict: ok ->
                         // refresh cache to the URL it actually used;
                         // unreachable (blank activeUrl) -> clear cache so

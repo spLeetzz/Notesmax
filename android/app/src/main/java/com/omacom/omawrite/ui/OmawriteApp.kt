@@ -103,12 +103,14 @@ import com.omacom.omawrite.data.TypedVaultEntry
 import com.omacom.omawrite.sync.BackgroundSyncService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 private val BgPage: Color @Composable get() = LocalNotesTheme.current.page
 private val BgPanel: Color @Composable get() = LocalNotesTheme.current.panel
@@ -134,6 +136,15 @@ fun OmawriteApp() {
     val syncEngine = remember { SyncEngine(db, prefs) }
     val aiClient = remember { AiClient(prefs) }
     val scope = rememberCoroutineScope()
+    // Page saves run on one dedicated thread in call order, so typing flushes
+    // never block the UI thread. `withContext(saveDispatcher) {}` is a barrier
+    // that drains queued saves before a path re-reads the DB (back/delete/etc).
+    val saveDispatcher = remember {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "notesmex-page-save").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    }
+    DisposableEffect(Unit) { onDispose { saveDispatcher.close() } }
 
     var activeTab by remember { mutableStateOf(MainTab.NOTES) }
     var scanningQr by remember { mutableStateOf(false) }
@@ -198,10 +209,23 @@ fun OmawriteApp() {
     }
 
     LaunchedEffect(pages) {
-        indexedPages = withContext(Dispatchers.Default) {
-            PageSearch.index(pages.map { PageSnapshot.fromPage(it) })
+        val snapshot = pages
+        val previousIndexed = indexedPages
+        val previousLinks = linkIndex
+        val (nextIndexed, nextLinks) = withContext(Dispatchers.Default) {
+            val indexed = PageSearch.updateIndexed(
+                previousIndexed,
+                snapshot.map { PageSnapshot.fromPage(it) },
+            )
+            val links = if (previousLinks == null) {
+                PageLinks.build(snapshot)
+            } else {
+                PageLinks.applyDiff(previousLinks, snapshot)
+            }
+            indexed to links
         }
-        linkIndex = withContext(Dispatchers.Default) { PageLinks.build(pages) }
+        indexedPages = nextIndexed
+        linkIndex = nextLinks
     }
 
     fun triggerSync(silent: Boolean = false) {
@@ -318,10 +342,13 @@ fun OmawriteApp() {
                         page = openPage,
                         linkIndex = linkIndex,
                         onOpenLinkedPage = { path ->
-                            reloadNotes()
-                            db.getPage(path)?.let { linked ->
-                                if (linked.hasConflict) resolvingConflictPath = linked.path
-                                else activePagePath = linked.path
+                            scope.launch {
+                                withContext(saveDispatcher) { }
+                                reloadNotes()
+                                db.getPage(path)?.let { linked ->
+                                    if (linked.hasConflict) resolvingConflictPath = linked.path
+                                    else activePagePath = linked.path
+                                }
                             }
                         },
                         aiClient = aiClient,
@@ -337,32 +364,44 @@ fun OmawriteApp() {
                             }
                         },
                         onSave = { newContent ->
-                            // Single-row SQLite persist only: onSave runs
-                            // synchronously on every text change and on
-                            // flush (pause/dispose/back/resolve). The list
-                            // reload and sync push stay debounced on
-                            // onBack/onResolveAndSync, so per-keystroke cost
-                            // is one saveLocalEdit upsert (no list scan).
-                            db.saveLocalEdit(openPage.collection, openPage.name, newContent)
+                            // Persist off the UI thread on the single save
+                            // thread. The editor debounces (600 ms idle) and
+                            // flushes on pause/back/dispose, so this runs after
+                            // a typing burst, never per keystroke.
+                            scope.launch {
+                                withContext(saveDispatcher) {
+                                    db.saveLocalEdit(openPage.collection, openPage.name, newContent)
+                                }
+                            }
                         },
+                        awaitPendingSaves = { withContext(saveDispatcher) { } },
                         onResolveAndSync = { resolvedContent ->
                             scope.launch {
-                                val rep = syncEngine.resolveConflict(openPage.path, resolvedContent)
+                                val rep = withContext(saveDispatcher) {
+                                    syncEngine.resolveConflict(openPage.path, resolvedContent)
+                                }
                                 syncStatusText = rep.message
                                 reloadNotes()
                                 Toast.makeText(context, rep.message, Toast.LENGTH_SHORT).show()
                             }
                         },
                         onDelete = {
-                            db.markPageDeleted(openPage.path)
                             activePagePath = null
-                            reloadNotes()
-                            triggerSync(silent = true)
+                            scope.launch {
+                                withContext(saveDispatcher) { db.markPageDeleted(openPage.path) }
+                                reloadNotes()
+                                triggerSync(silent = true)
+                            }
                         },
                         onBack = {
                             activePagePath = null
-                            reloadNotes()
-                            triggerSync(silent = true)
+                            scope.launch {
+                                // Barrier: drain any queued saves before the
+                                // list re-reads the DB.
+                                withContext(saveDispatcher) { }
+                                reloadNotes()
+                                triggerSync(silent = true)
+                            }
                         },
                         syncEngine = syncEngine,
                         isPaired = prefs.isPaired,
@@ -1603,6 +1642,7 @@ private fun PageEditorScreen(
     aiConfigured: Boolean,
     onToggleAi: () -> Unit,
     onSave: (String) -> Unit,
+    awaitPendingSaves: suspend () -> Unit,
     onResolveAndSync: (String) -> Unit,
     onDelete: () -> Unit,
     onBack: () -> Unit,
@@ -1732,9 +1772,9 @@ private fun PageEditorScreen(
         }
     }
 
-    // Debounced save as a safety net for programmatic text changes
-    // (accept/undo already flush synchronously; typing persists per
-    // keystroke in onValueChange). 600ms after the text stops changing.
+    // Debounced save for typing (and the safety net for programmatic text
+    // changes): 600 ms after the text stops changing. onSave persists off the
+    // UI thread; pause/back/dispose flush so nothing waits on this timer.
     LaunchedEffect(content.text) {
         val textAtDelay = content.text
         delay(600)
@@ -1969,6 +2009,9 @@ private fun PageEditorScreen(
         historyMessage = null
         invalidateAi()
         scope.launch {
+            // Drain queued saves first: a stale debounced write must never
+            // land after the restored version is written to the DB.
+            awaitPendingSaves()
             when (val o = syncEngine.restorePageVersion(page.path, v.id)) {
                 is HistoryOutcome.Ok -> {
                     pendingRestore = null
@@ -2165,10 +2208,8 @@ private fun PageEditorScreen(
                     content = next
                     aiStatusHint = null
                     if (textChanged) {
-                        // Synchronous single-row persist per keystroke:
-                        // a kill mid-burst loses nothing. onSave does not
-                        // trigger sync (that stays debounced on back).
-                        flushSave(next.text)
+                        // Persistence stays on the 600 ms debounce (plus
+                        // pause/back/dispose flush); never write per keystroke.
                         scheduleAi(next)
                     }
                 },
@@ -2700,6 +2741,10 @@ private fun TypedVaultScreen(
     var filterMode by remember { mutableIntStateOf(0) } // 0=All, 1=Deleted, 2=Pinned
     var localTick by remember { mutableIntStateOf(0) }
     var sendToPageEntry by remember { mutableStateOf<TypedVaultEntry?>(null) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+    val unpinnedCount = remember(refreshTick, localTick, showClearConfirm) {
+        db.countUnpinnedVault()
+    }
 
     val entries = remember(query, filterMode, refreshTick, localTick) {
         db.listVaultEntries(
@@ -2724,10 +2769,10 @@ private fun TypedVaultScreen(
                 Text("Typed Text Vault", color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 Text("On-device drafts & recovered deletions", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             }
-            TextButton(onClick = {
-                db.clearUnpinnedVault()
-                localTick++
-            }) {
+            TextButton(
+                onClick = { showClearConfirm = true },
+                enabled = unpinnedCount > 0,
+            ) {
                 Text("Clear", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             }
         }
@@ -2859,6 +2904,45 @@ private fun TypedVaultScreen(
         }
     }
 
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            containerColor = BgPanel,
+            title = {
+                Text(
+                    "Clear typed vault?",
+                    color = TextMain,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                )
+            },
+            text = {
+                Text(
+                    text = if (unpinnedCount == 1) {
+                        "Delete 1 unpinned entry? Pinned entries are kept."
+                    } else {
+                        "Delete $unpinnedCount unpinned entries? Pinned entries are kept."
+                    },
+                    color = TextMain,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    db.clearUnpinnedVault()
+                    showClearConfirm = false
+                    localTick++
+                }) { Text("Clear", color = Danger, fontFamily = FontFamily.Monospace) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text("Cancel", color = TextMuted, fontFamily = FontFamily.Monospace)
+                }
+            }
+        )
+    }
+
     sendToPageEntry?.let { item ->
         val defaultCol = collections.firstOrNull() ?: "Inbox"
         var chosenCol by remember { mutableStateOf(defaultCol) }
@@ -2932,8 +3016,39 @@ private fun SyncAndSettingsScreen(
     var aiEnabled by remember { mutableStateOf(prefs.aiEnabled) }
     var aiContextTokens by remember { mutableStateOf(prefs.aiContextTokens) }
     var aiReasoningMode by remember { mutableStateOf(prefs.aiReasoningMode) }
-    var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
+    var fetchedModels by remember { mutableStateOf(aiClient.cachedModels(aiBaseUrl)) }
     var modelsStatus by remember { mutableStateOf("") }
+
+    // Periodic (24 h) `/models` refresh: show the persisted cache at once,
+    // refetch only when stale, then re-check on a timer while this screen
+    // stays open. Manual `/models` still forces a fresh fetch.
+    val modelBaseKey = aiBaseUrl.trim().trimEnd('/')
+    val modelKeyReady = aiApiKey.isNotBlank() ||
+        modelBaseKey.contains("localhost") || modelBaseKey.contains("127.0.0.1")
+    LaunchedEffect(modelBaseKey, modelKeyReady) {
+        if (!modelBaseKey.startsWith("http://") && !modelBaseKey.startsWith("https://")) {
+            return@LaunchedEffect
+        }
+        while (true) {
+            val cached = aiClient.cachedModels(modelBaseKey)
+            if (cached.isNotEmpty()) fetchedModels = cached
+            var nextDelayMs = 6 * 60 * 60 * 1000L
+            if (modelKeyReady && aiClient.modelsCacheStale(modelBaseKey)) {
+                delay(400)
+                modelsStatus = "Refreshing models..."
+                aiClient.fetchModels(aiBaseUrl, aiApiKey, force = false)
+                    .onSuccess { list ->
+                        fetchedModels = list
+                        modelsStatus = "Loaded ${list.size} models"
+                    }
+                    .onFailure { err ->
+                        modelsStatus = err.message ?: "Failed"
+                        nextDelayMs = 15 * 60 * 1000L
+                    }
+            }
+            delay(nextDelayMs)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -3153,7 +3268,7 @@ private fun SyncAndSettingsScreen(
                 OutlinedButton(onClick = {
                     scope.launch {
                         modelsStatus = "Fetching..."
-                        aiClient.fetchModels(aiBaseUrl, aiApiKey)
+                        aiClient.fetchModels(aiBaseUrl, aiApiKey, force = true)
                             .onSuccess { list ->
                                 fetchedModels = list
                                 modelsStatus = "Loaded ${list.size} models"
@@ -3168,12 +3283,52 @@ private fun SyncAndSettingsScreen(
                 Text(modelsStatus, color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             }
             if (fetchedModels.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                var modelQuery by remember { mutableStateOf("") }
+                val filteredModels = remember(fetchedModels, modelQuery) {
+                    if (modelQuery.isBlank()) fetchedModels
+                    else fetchedModels.filter { it.contains(modelQuery.trim(), ignoreCase = true) }
+                }
+                OutlinedTextField(
+                    value = modelQuery,
+                    onValueChange = { modelQuery = it },
+                    placeholder = { Text("Filter models…", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = TextMain, fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                    colors = monoFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "${filteredModels.size} of ${fetchedModels.size} models",
+                    color = TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    fetchedModels.take(30).forEach { m ->
-                        MonoChip(m, selected = aiModel == m) { onAiModelChange(m) }
+                    filteredModels.forEach { m ->
+                        val selected = aiModel == m
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, if (selected) Accent else BorderSubtle)
+                                .clickable { onAiModelChange(m) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = m,
+                                color = if (selected) Accent else TextMain,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }

@@ -328,6 +328,29 @@ object PageLinks {
         return assemble(newPages, newRaw)
     }
 
+    /**
+     * Incremental update of a built [index] against a fresh [pages] list:
+     * removed paths are dropped, changed pages updated via [updatePage]
+     * (content-only changes re-extract just that page), and new pages added
+     * via [updatePage]. Unchanged pages keep their cached raw targets, so
+     * a single-page edit never re-scans the rest of the vault's content.
+     */
+    fun applyDiff(index: LinkIndex, pages: List<NotePage>): LinkIndex {
+        val incomingByPath = HashMap<String, NotePage>(pages.size * 2)
+        for (page in pages) incomingByPath[page.path] = page
+        val existingByPath = HashMap<String, NotePage>(index.pages.size * 2)
+        for (page in index.pages) existingByPath[page.path] = page
+        var out = index
+        for (page in index.pages) {
+            if (!incomingByPath.containsKey(page.path)) out = removePage(out, page.path)
+        }
+        for (page in pages) {
+            val existing = existingByPath[page.path]
+            if (existing == null || existing != page) out = updatePage(out, page)
+        }
+        return out
+    }
+
     private fun assemble(
         pages: List<NotePage>,
         rawBySource: Map<String, List<String>>,

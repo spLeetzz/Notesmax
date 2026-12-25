@@ -207,11 +207,11 @@ object PageSearch {
      * forms precomputed). The file name is derived from [PageSnapshot.path]
      * (its part after the last `/`), matching desktop `entry.name`.
      */
-    fun index(pages: List<PageSnapshot>): List<IndexedPage> = pages.map { page ->
+    fun indexPage(page: PageSnapshot): IndexedPage {
         val foldedTags = MarkdownScan.extractTags(
             MarkdownScan.stripFencedCodeBlocks(page.content),
         ).map { fold(it) }
-        IndexedPage(
+        return IndexedPage(
             page = page,
             foldedTitle = fold(page.title),
             foldedName = fold(page.fileName),
@@ -221,6 +221,27 @@ object PageSearch {
             foldedTags = foldedTags,
             foldedHashTags = foldedTags.map { "#$it" },
         )
+    }
+
+    fun index(pages: List<PageSnapshot>): List<IndexedPage> = pages.map { indexPage(it) }
+
+    /**
+     * Incremental update of a built index against a fresh [pages] list:
+     * unchanged snapshots (same path and equal fields) reuse their existing
+     * [IndexedPage] without re-folding the body; only added or changed pages
+     * are indexed. The result has exactly the content and order of
+     * `index(pages)`.
+     */
+    fun updateIndexed(existing: List<IndexedPage>, pages: List<PageSnapshot>): List<IndexedPage> {
+        if (existing.isEmpty()) return index(pages)
+        val byPath = HashMap<String, IndexedPage>(existing.size * 2)
+        for (entry in existing) byPath[entry.page.path] = entry
+        val out = ArrayList<IndexedPage>(pages.size)
+        for (page in pages) {
+            val previous = byPath[page.path]
+            out.add(if (previous != null && previous.page == page) previous else indexPage(page))
+        }
+        return out
     }
 
     /**
