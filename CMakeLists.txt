@@ -39,10 +39,12 @@ find_package(Qt6 REQUIRED COMPONENTS
   Core Gui Concurrent Network Widgets PrintSupport Qml Quick QuickControls2 DBus Test GuiPrivate)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
-# compiles once and a new file in src/ needs no line here.
+# compiles once and a new file in src/ needs no line here. An OBJECT library
+# links every member into both binaries, so QML type registrations in static
+# startup hooks (DeviceLink) are not dropped as unreferenced archive members.
 file(GLOB notesmax_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(REMOVE_ITEM notesmax_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
-add_library(notesmax_core STATIC ${notesmax_sources})
+add_library(notesmax_core OBJECT ${notesmax_sources})
 target_include_directories(notesmax_core PUBLIC src)
 target_link_libraries(notesmax_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Concurrent Qt6::Network Qt6::Widgets Qt6::PrintSupport

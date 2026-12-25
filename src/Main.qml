@@ -5,6 +5,7 @@ import QtQuick.Layouts
 import QtQuick.Window
 import Qt.labs.settings
 import "EditorMutations.js" as EditorMutations
+import notesmex.link 1.0
 
 ApplicationWindow {
     id: win
@@ -604,7 +605,7 @@ ApplicationWindow {
 
     Shortcut {
         sequence: "Ctrl+Shift+Y"
-        onActivated: syncDialog.open()
+        onActivated: devicesDialog.open()
     }
 
     Shortcut {
@@ -953,6 +954,62 @@ ApplicationWindow {
         containerWidth: win.width
         containerHeight: win.height
         onClosed: editor.forceActiveFocus()
+    }
+
+    DeviceLink {
+        id: deviceLink
+        objectName: "deviceLink"
+        vaultDir: backend.vault.vaultDir
+    }
+
+    DevicesDialog {
+        id: devicesDialog
+        objectName: "devicesDialog"
+        link: deviceLink
+        vault: backend.vault
+        darkMode: win.darkMode
+        pageColor: win.pageColor
+        panelColor: win.panelColor
+        textScale: win.textScale
+        textColor: win.textColor
+        strongTextColor: win.textColor
+        mutedColor: win.mutedColor
+        accentColor: backend.themeAccent
+        accentLabelColor: backend.themeAccentForeground
+        containerWidth: win.width
+        containerHeight: win.height
+        onToast: function(message, action, actionUrl) {
+            win.showToast(message, action, actionUrl);
+        }
+        onSyncRequested: {
+            devicesDialog.close();
+            syncDialog.open();
+        }
+        onClosed: editor.forceActiveFocus()
+    }
+
+    Connections {
+        target: deviceLink
+        function onPingReceived(from, data) {
+            var message = (data && data.message && data.message.length > 0)
+                ? data.message
+                : qsTr("Ping from %1").arg(win.deviceNameFor(from));
+            win.showToast(message, "", "");
+        }
+        function onFileReceived(from, data) {
+            if (!data || !data.path)
+                return;
+            var path = String(data.path);
+            var slash = path.lastIndexOf("/");
+            var folder = slash > 0 ? path.slice(0, slash) : path;
+            win.showToast(qsTr("%1 → %2").arg(data.name || "").arg(folder),
+                          qsTr("Open folder"),
+                          folder.indexOf("file://") === 0 ? folder : "file://" + folder);
+        }
+        function onShareTextReceived(from, data) {
+            if (data && data.text)
+                win.showToast(qsTr("Shared text: %1").arg(data.text), "", "");
+        }
     }
 
     GraphDialog {
@@ -3075,10 +3132,10 @@ ApplicationWindow {
                 size: win.scaledSize(16)
                 iconColor: backend.vault.syncOnline ? backend.themeAccent : win.mutedColor
                 opacity: backend.vault.syncOnline ? 0.85 : 0.55
-                tooltip: syncDialog.opened ? "" : qsTr("Phone Sync & QR (Ctrl+Shift+Y)")
+                tooltip: devicesDialog.opened ? "" : qsTr("Devices (Ctrl+Shift+Y)")
                 tooltipColor: win.panelColor
                 tooltipTextColor: win.textColor
-                onClicked: syncDialog.open()
+                onClicked: devicesDialog.open()
             }
 
             FooterIconButton {
@@ -3721,6 +3778,100 @@ ApplicationWindow {
                     }
                 }
             }
+        }
+    }
+
+    function deviceNameFor(id) {
+        var devices = (deviceLink && deviceLink.devices) ? deviceLink.devices : [];
+        for (var i = 0; i < devices.length; ++i) {
+            if (devices[i].id === id)
+                return devices[i].name || qsTr("phone");
+        }
+        return qsTr("phone");
+    }
+
+    function showToast(message, action, actionUrl) {
+        toastOverlay.message = message || "";
+        toastOverlay.action = action || "";
+        toastOverlay.actionUrl = actionUrl || "";
+        toastOverlay.opacity = 1;
+        toastTimer.restart();
+    }
+
+    function clearToast() {
+        toastOverlay.opacity = 0;
+    }
+
+    // One lightweight in-app toast for phone events (ping, file received,
+    // shared text) and the Devices dialog's own notices.
+    Item {
+        id: toastOverlay
+        objectName: "toastOverlay"
+        z: 500
+        visible: opacity > 0
+        opacity: 0
+        width: Math.min(win.width - 48,
+                        Math.max(toastLabel.implicitWidth, toastActionLabel.implicitWidth)
+                        + (toastActionLabel.visible ? toastActionLabel.implicitWidth + 16 : 0) + 32)
+        height: toastLabel.implicitHeight + 20
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: win.footerHeight + win.scaledSize(16)
+        property string message: ""
+        property string action: ""
+        property string actionUrl: ""
+
+        Behavior on opacity { NumberAnimation { duration: 120 } }
+
+        Rectangle {
+            anchors.fill: parent
+            color: win.panelColor
+            border.color: win.darkMode ? "#3a3a3a" : "#c8c8c8"
+            border.width: 1
+            radius: 0
+        }
+
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            spacing: 12
+
+            Label {
+                id: toastLabel
+                Layout.fillWidth: true
+                text: toastOverlay.message
+                color: win.textColor
+                elide: Text.ElideRight
+                font.family: "IBM Plex Mono"
+                font.pixelSize: win.scaledSize(11)
+            }
+
+            Label {
+                id: toastActionLabel
+                visible: toastOverlay.action.length > 0
+                text: toastOverlay.action
+                color: backend.themeAccent
+                font.family: "IBM Plex Mono"
+                font.pixelSize: win.scaledSize(11)
+                font.bold: true
+            }
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: toastOverlay.actionUrl.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: {
+                if (toastOverlay.actionUrl.length > 0)
+                    Qt.openUrlExternally(toastOverlay.actionUrl);
+                win.clearToast();
+            }
+        }
+
+        Timer {
+            id: toastTimer
+            interval: 4000
+            onTriggered: win.clearToast()
         }
     }
 

@@ -13,6 +13,14 @@
         <file alias="AiSettingsDialog.qml">AiSettingsDialog.qml</file>
         <file alias="VaultSidebar.qml">VaultSidebar.qml</file>
         <file alias="SyncDialog.qml">SyncDialog.qml</file>
+        <file alias="DevicesDialog.qml">DevicesDialog.qml</file>
+        <file alias="devices/Ping.qml">devices/Ping.qml</file>
+        <file alias="devices/Files.qml">devices/Files.qml</file>
+        <file alias="devices/Clipboard.qml">devices/Clipboard.qml</file>
+        <file alias="devices/Notifications.qml">devices/Notifications.qml</file>
+        <file alias="devices/Remote.qml">devices/Remote.qml</file>
+        <file alias="devices/Media.qml">devices/Media.qml</file>
+        <file alias="devices/Share.qml">devices/Share.qml</file>
         <file alias="EditorMutations.js">EditorMutations.js</file>
         <file alias="assets/swirl-buck.jpg">assets/swirl-buck.jpg</file>
         <file alias="fonts/IBMPlexMono-Regular.ttf">../fonts/IBMPlexMono-Regular.ttf</file>

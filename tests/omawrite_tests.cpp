@@ -27,6 +27,7 @@
 #include "markdownhighlighter.h"
 #include "portalfilepicker.h"
 #include "translator.h"
+#include "deviceLink.h"
 
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -37,6 +38,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QHostAddress>
 #include <QTcpServer>
 #include <QTcpSocket>
 
@@ -333,6 +335,151 @@ static QStringList catalogProblems(const QString &folder) {
         }
     }
     return problems;
+}
+
+// Repeater delegates are visual children of their layout without the layout
+// as QObject parent, so dialog tests walk the visual tree.
+static void collectVisualItems(QQuickItem *root, QList<QQuickItem *> &out) {
+    if (!root)
+        return;
+    out.append(root);
+    for (QQuickItem *child : root->childItems())
+        collectVisualItems(child, out);
+}
+
+// Minimal loopback daemon for DeviceLink tests: answers /local/events and
+// /local/devices (and any local POST) on an ephemeral port.
+class FakeDeviceDaemon : public QObject {
+    Q_OBJECT
+public:
+    explicit FakeDeviceDaemon(const QByteArray &adminToken, QObject *parent = nullptr)
+        : QObject(parent), m_token(adminToken) {
+        connect(&m_server, &QTcpServer::newConnection, this, &FakeDeviceDaemon::acceptConnections);
+    }
+
+    bool listen() { return m_server.listen(QHostAddress::LocalHost, 0); }
+    quint16 port() const { return m_server.serverPort(); }
+
+    void queueEvent(const QString &type, const QString &from, const QJsonObject &data) {
+        ++cursor;
+        QJsonObject event{
+            {QStringLiteral("seq"), cursor},
+            {QStringLiteral("tsMs"), 1766700000000.0},
+            {QStringLiteral("from"), from},
+            {QStringLiteral("type"), type},
+            {QStringLiteral("data"), data},
+        };
+        pendingEvents.append(event);
+    }
+
+    QJsonArray pendingEvents;
+    QJsonObject snapshot;
+    bool resyncNext = false;
+    bool unauthorized = false;
+    int postStatus = 200;
+    int cursor = 0;
+    int eventsRequests = 0;
+    QStringList postedPaths;
+    QList<QByteArray> postedBodies;
+
+private:
+    void acceptConnections() {
+        while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+            socket->setProperty("buffer", QByteArray());
+            connect(socket, &QTcpSocket::readyRead, this, [this, socket]() { readRequest(socket); });
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    }
+
+    void readRequest(QTcpSocket *socket) {
+        QByteArray buffer = socket->property("buffer").toByteArray() + socket->readAll();
+        socket->setProperty("buffer", buffer);
+        const int headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0)
+            return;
+        int contentLength = 0;
+        const QList<QByteArray> lines = buffer.left(headerEnd).split('\n');
+        for (const QByteArray &raw : lines) {
+            const QByteArray line = raw.trimmed();
+            if (line.toLower().startsWith("content-length:"))
+                contentLength = line.mid(15).trimmed().toInt();
+        }
+        if (buffer.size() < headerEnd + 4 + contentLength)
+            return;
+        const QList<QByteArray> parts = lines.value(0).trimmed().split(' ');
+        const QByteArray method = parts.value(0);
+        const QByteArray target = parts.value(1);
+        QByteArray adminHeader;
+        for (const QByteArray &raw : lines) {
+            const QByteArray line = raw.trimmed();
+            if (line.toLower().startsWith("x-notesmax-admin-token:"))
+                adminHeader = line.mid(line.indexOf(':') + 1).trimmed();
+        }
+        const QByteArray body = buffer.mid(headerEnd + 4, contentLength);
+        respond(socket, method, target, adminHeader, body);
+    }
+
+    void respond(QTcpSocket *socket, const QByteArray &method, const QByteArray &target,
+                 const QByteArray &adminHeader, const QByteArray &body) {
+        int status = 200;
+        QByteArray responseBody;
+        const bool authorized = !unauthorized && adminHeader == m_token;
+        if (!authorized) {
+            status = 401;
+            responseBody = "{\"error\":\"unauthorized\"}";
+        } else if (method == "GET" && target.startsWith("/local/events")) {
+            ++eventsRequests;
+            QJsonObject reply{
+                {QStringLiteral("events"), pendingEvents},
+                {QStringLiteral("cursor"), cursor},
+            };
+            if (resyncNext) {
+                reply.insert(QStringLiteral("resync"), true);
+                resyncNext = false;
+            }
+            pendingEvents = QJsonArray();
+            responseBody = QJsonDocument(reply).toJson(QJsonDocument::Compact);
+        } else if (method == "GET" && target.startsWith("/local/devices")) {
+            responseBody = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
+        } else if (method == "POST" && target.startsWith("/local/")) {
+            postedPaths << QString::fromUtf8(target);
+            postedBodies << body;
+            status = postStatus;
+            responseBody = status == 200 ? QByteArray("{\"ok\":true}")
+                                         : QByteArray("{\"error\":\"failed\"}");
+        } else {
+            status = 404;
+            responseBody = "{\"error\":\"not found\"}";
+        }
+        socket->write("HTTP/1.1 " + QByteArray::number(status)
+                      + " OK\r\nContent-Type: application/json\r\nContent-Length: "
+                      + QByteArray::number(responseBody.size())
+                      + "\r\nConnection: close\r\n\r\n" + responseBody);
+        socket->disconnectFromHost();
+    }
+
+    QTcpServer m_server;
+    QByteArray m_token;
+};
+
+static QJsonObject fakeDeviceSnapshot(const QJsonArray &capabilities = QJsonArray{
+                                          QStringLiteral("ping"), QStringLiteral("files"),
+                                          QStringLiteral("clipboard")}) {
+    const QJsonObject device{
+        {QStringLiteral("id"), QStringLiteral("dev1")},
+        {QStringLiteral("name"), QStringLiteral("Pixel 8 Pro")},
+        {QStringLiteral("online"), true},
+        {QStringLiteral("lastSeenMs"), 1766700000000.0},
+        {QStringLiteral("battery"), QJsonObject{{QStringLiteral("level"), 72},
+                                                {QStringLiteral("charging"), true}}},
+        {QStringLiteral("notificationCount"), 0},
+    };
+    return QJsonObject{
+        {QStringLiteral("devices"), QJsonArray{device}},
+        {QStringLiteral("desktop"), QJsonObject{{QStringLiteral("name"), QStringLiteral("aditya")},
+                                                {QStringLiteral("online"), true}}},
+        {QStringLiteral("capabilities"), capabilities},
+    };
 }
 
 class OmawriteTest : public QObject {
@@ -7151,6 +7298,286 @@ private slots:
         QCOMPARE(sidebar->property("flatRows").toList().last().toMap()
                      .value(QStringLiteral("path")).toString(),
                  lastPagePath);
+    }
+
+    void deviceLinkReadsSnapshotAndReceivesEvents() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        QVERIFY(QDir().mkpath(vault.filePath(QStringLiteral(".notesmax-sync"))));
+        writeFile(vault.filePath(QStringLiteral(".notesmax-sync/local-admin.token")),
+                  QByteArray("test-admin-token\n"));
+        FakeDeviceDaemon daemon("test-admin-token");
+        QVERIFY(daemon.listen());
+        daemon.snapshot = fakeDeviceSnapshot();
+
+        DeviceLink link;
+        link.setVaultDir(vault.path());
+        link.setDaemonPort(daemon.port());
+        link.setPollTimeoutMs(2000);
+        QSignalSpy connectedSpy(&link, &DeviceLink::connectedChanged);
+        QSignalSpy pingSpy(&link, &DeviceLink::pingReceived);
+        QSignalSpy batterySpy(&link, &DeviceLink::batteryReceived);
+        QSignalSpy postedSpy(&link, &DeviceLink::notificationPosted);
+        QSignalSpy genericSpy(&link, &DeviceLink::eventReceived);
+
+        link.start();
+        QTRY_VERIFY(link.connected());
+        QVERIFY(connectedSpy.count() >= 1);
+        QTRY_COMPARE(link.devices().size(), 1);
+        const QVariantMap device = link.devices().first().toMap();
+        QCOMPARE(device.value(QStringLiteral("name")).toString(), QStringLiteral("Pixel 8 Pro"));
+        QCOMPARE(device.value(QStringLiteral("battery")).toMap().value(QStringLiteral("level")).toInt(), 72);
+        QCOMPARE(link.desktop().value(QStringLiteral("name")).toString(), QStringLiteral("aditya"));
+        QVERIFY(link.capabilities().contains(QStringLiteral("ping")));
+
+        daemon.queueEvent(QStringLiteral("ping"), QStringLiteral("dev1"),
+                          QJsonObject{{QStringLiteral("message"), QStringLiteral("hey")}});
+        QTRY_COMPARE(pingSpy.count(), 1);
+        QCOMPARE(pingSpy.first().at(0).toString(), QStringLiteral("dev1"));
+        QCOMPARE(pingSpy.first().at(1).toMap().value(QStringLiteral("message")).toString(),
+                 QStringLiteral("hey"));
+        QTRY_VERIFY(genericSpy.count() >= 1);
+        QCOMPARE(genericSpy.first().at(0).toString(), QStringLiteral("ping"));
+
+        daemon.queueEvent(QStringLiteral("battery"), QStringLiteral("dev1"),
+                          QJsonObject{{QStringLiteral("level"), 55},
+                                      {QStringLiteral("charging"), false}});
+        QTRY_COMPARE(batterySpy.count(), 1);
+        QTRY_COMPARE(link.devices().first().toMap().value(QStringLiteral("battery")).toMap()
+                         .value(QStringLiteral("level")).toInt(), 55);
+
+        daemon.queueEvent(QStringLiteral("notification.posted"), QStringLiteral("dev1"),
+                          QJsonObject{{QStringLiteral("key"), QStringLiteral("k1")},
+                                      {QStringLiteral("title"), QStringLiteral("Hi")}});
+        QTRY_COMPARE(postedSpy.count(), 1);
+        QTRY_COMPARE(link.devices().first().toMap().value(QStringLiteral("notificationCount")).toInt(), 1);
+
+        daemon.queueEvent(QStringLiteral("notification.removed"), QStringLiteral("dev1"),
+                          QJsonObject{{QStringLiteral("key"), QStringLiteral("k1")}});
+        QTRY_COMPARE(link.devices().first().toMap().value(QStringLiteral("notificationCount")).toInt(), 0);
+
+        link.stop();
+        QVERIFY(!link.running());
+        QVERIFY(!link.connected());
+    }
+
+    void deviceLinkResyncsAfterRestartAndSends() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        QVERIFY(QDir().mkpath(vault.filePath(QStringLiteral(".notesmax-sync"))));
+        writeFile(vault.filePath(QStringLiteral(".notesmax-sync/local-admin.token")),
+                  QByteArray("test-admin-token"));
+        FakeDeviceDaemon daemon("test-admin-token");
+        QVERIFY(daemon.listen());
+        daemon.snapshot = QJsonObject{
+            {QStringLiteral("devices"), QJsonArray{}},
+            {QStringLiteral("desktop"), QJsonObject{{QStringLiteral("name"), QStringLiteral("aditya")}}},
+            {QStringLiteral("capabilities"), QJsonArray{}},
+        };
+
+        DeviceLink link;
+        link.setVaultDir(vault.path());
+        link.setDaemonPort(daemon.port());
+        link.setPollTimeoutMs(2000);
+        link.start();
+        QTRY_VERIFY(link.connected());
+        QTRY_VERIFY(link.devices().isEmpty());
+
+        // A resync flag makes the link re-fetch the device snapshot.
+        daemon.snapshot = fakeDeviceSnapshot();
+        daemon.resyncNext = true;
+        QTRY_COMPARE(link.devices().size(), 1);
+        QCOMPARE(link.devices().first().toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("Pixel 8 Pro"));
+
+        // A cursor that goes backwards means the daemon restarted: refresh again.
+        QSignalSpy pingSpy(&link, &DeviceLink::pingReceived);
+        daemon.queueEvent(QStringLiteral("ping"), QStringLiteral("dev1"), QJsonObject{});
+        QTRY_COMPARE(pingSpy.count(), 1);
+        QVERIFY(link.cursor() >= 1);
+        daemon.cursor = 0;
+        daemon.snapshot = fakeDeviceSnapshot();
+        QJsonArray restartedDevices = daemon.snapshot.value(QStringLiteral("devices")).toArray();
+        QJsonObject restartedDevice = restartedDevices[0].toObject();
+        restartedDevice.insert(QStringLiteral("name"), QStringLiteral("Restarted Phone"));
+        restartedDevices[0] = restartedDevice;
+        daemon.snapshot.insert(QStringLiteral("devices"), restartedDevices);
+        QTRY_COMPARE(link.devices().first().toMap().value(QStringLiteral("name")).toString(),
+                     QStringLiteral("Restarted Phone"));
+
+        // send() posts to the loopback /local surface and reports completion.
+        QSignalSpy sendSpy(&link, &DeviceLink::sendFinished);
+        link.send(QStringLiteral("ping"), QVariantMap{{QStringLiteral("deviceId"), QStringLiteral("dev1")}});
+        QTRY_COMPARE(sendSpy.count(), 1);
+        QVERIFY(sendSpy.first().at(1).toBool());
+        QCOMPARE(sendSpy.first().at(2).toInt(), 200);
+        QCOMPARE(daemon.postedPaths.last(), QStringLiteral("/local/ping"));
+        const QJsonObject posted = QJsonDocument::fromJson(daemon.postedBodies.last()).object();
+        QCOMPARE(posted.value(QStringLiteral("deviceId")).toString(), QStringLiteral("dev1"));
+
+        daemon.postStatus = 401;
+        link.send(QStringLiteral("/local/ping"), QVariantMap{});
+        QTRY_COMPARE(sendSpy.count(), 2);
+        QVERIFY(!sendSpy.at(1).at(1).toBool());
+        QCOMPARE(sendSpy.at(1).at(2).toInt(), 401);
+        QVERIFY(sendSpy.at(1).at(3).toString().contains(QStringLiteral("401")));
+
+        link.send(QStringLiteral("https://evil.example/local/ping"), QVariantMap{});
+        QTRY_COMPARE(sendSpy.count(), 3);
+        QVERIFY(!sendSpy.at(2).at(1).toBool());
+        QVERIFY(sendSpy.at(2).at(3).toString().contains(QStringLiteral("Invalid")));
+        link.stop();
+    }
+
+    void deviceLinkReportsOfflineDaemon() {
+        QTcpServer probe;
+        QVERIFY(probe.listen(QHostAddress::LocalHost, 0));
+        const quint16 closedPort = probe.serverPort();
+        probe.close();
+
+        DeviceLink link;
+        link.setDaemonPort(closedPort);
+        link.setPollTimeoutMs(500);
+        QSignalSpy sendSpy(&link, &DeviceLink::sendFinished);
+        link.start();
+        QTRY_VERIFY(link.error().contains(QStringLiteral("not running")));
+        QVERIFY(!link.connected());
+        link.send(QStringLiteral("ping"), QVariantMap{});
+        QTRY_COMPARE(sendSpy.count(), 1);
+        QVERIFY(!sendSpy.first().at(1).toBool());
+        QVERIFY(!sendSpy.first().at(3).toString().isEmpty());
+        link.stop();
+    }
+
+    void devicesDialogShellTilesSheetsAndPairing() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        QVERIFY(QDir().mkpath(vault.filePath(QStringLiteral(".notesmax-sync"))));
+        writeFile(vault.filePath(QStringLiteral(".notesmax-sync/local-admin.token")),
+                  QByteArray("qt-token"));
+        FakeDeviceDaemon daemon("qt-token");
+        QVERIFY(daemon.listen());
+        daemon.snapshot = fakeDeviceSnapshot(QJsonArray{
+            QStringLiteral("ping"), QStringLiteral("files"), QStringLiteral("clipboard"),
+            QStringLiteral("notifications"), QStringLiteral("remote"), QStringLiteral("media"),
+            QStringLiteral("share")});
+        qputenv("NOTESMAX_SYNC_PORT", QByteArray::number(daemon.port()));
+        qputenv("NOTESMAX_VAULT_DIR", vault.path().toUtf8());
+        QScopeGuard restoreEnv([]() {
+            qunsetenv("NOTESMAX_SYNC_PORT");
+            qunsetenv("NOTESMAX_VAULT_DIR");
+        });
+
+        Backend backend;
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->resize(1024, 768);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *devicesDialog = window->findChild<QObject *>(QStringLiteral("devicesDialog"));
+        auto *syncDialog = window->findChild<QObject *>(QStringLiteral("syncDialog"));
+        auto *syncButton = window->findChild<QQuickItem *>(QStringLiteral("syncButton"));
+        QVERIFY(devicesDialog && syncDialog && syncButton);
+        QVERIFY(!devicesDialog->property("opened").toBool());
+
+        // The footer button opens the Devices dialog, not the old Sync dialog.
+        QVERIFY(QMetaObject::invokeMethod(syncButton, "clicked"));
+        QTRY_VERIFY(devicesDialog->property("opened").toBool());
+        QVERIFY(!syncDialog->property("opened").toBool());
+
+        auto *card = window->findChild<QQuickItem *>(QStringLiteral("devicesCard"));
+        QVERIFY(card);
+        QTRY_VERIFY(card->isVisible());
+        auto *nameLabel = window->findChild<QQuickItem *>(QStringLiteral("devicesDeviceName"));
+        QVERIFY(nameLabel);
+        QCOMPARE(nameLabel->property("text").toString(), QStringLiteral("Pixel 8 Pro"));
+
+        // All eight tile slots load their feature QML files.
+        QList<QQuickItem *> tiles;
+        QList<QQuickItem *> visualItems;
+        collectVisualItems(window->contentItem(), visualItems);
+        for (QQuickItem *item : visualItems) {
+            if (item->objectName().startsWith(QStringLiteral("devicesTile_")))
+                tiles.append(item);
+        }
+        QCOMPARE(tiles.size(), 8);
+
+        // An incoming ping from the phone lands as an in-app toast.
+        daemon.queueEvent(QStringLiteral("ping"), QStringLiteral("dev1"),
+                          QJsonObject{{QStringLiteral("message"), QStringLiteral("hello from phone")}});
+        auto *toast = window->findChild<QQuickItem *>(QStringLiteral("toastOverlay"));
+        QVERIFY(toast);
+        QTRY_COMPARE(toast->property("message").toString(), QStringLiteral("hello from phone"));
+        QTRY_VERIFY(toast->opacity() > 0.0);
+
+        // Clicking the Ping tile fires /local/ping immediately.
+        QQuickItem *pingTile = nullptr;
+        for (QQuickItem *item : visualItems) {
+            if (item->objectName() == QStringLiteral("devicesTile_ping"))
+                pingTile = item;
+        }
+        QVERIFY(pingTile);
+        const QPointF pingCenter = pingTile->mapToScene(QPointF(pingTile->width() / 2.0,
+                                                                pingTile->height() / 2.0));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pingCenter.toPoint());
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/ping")));
+        QTRY_VERIFY(devicesDialog->property("pingActive").toBool());
+
+        // Clicking the Clipboard tile opens its sheet; Escape closes the
+        // sheet first, then the dialog.
+        QQuickItem *clipboardTile = nullptr;
+        for (QQuickItem *item : visualItems) {
+            if (item->objectName() == QStringLiteral("devicesTile_clipboard"))
+                clipboardTile = item;
+        }
+        QVERIFY(clipboardTile);
+        const QPointF clipCenter = clipboardTile->mapToScene(QPointF(clipboardTile->width() / 2.0,
+                                                                     clipboardTile->height() / 2.0));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clipCenter.toPoint());
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QStringLiteral("clipboard"));
+        auto *sheetLoader = window->findChild<QObject *>(QStringLiteral("devicesSheetLoader"));
+        QVERIFY(sheetLoader);
+        QTRY_VERIFY(sheetLoader->property("item").value<QObject *>() != nullptr);
+        QVERIFY(sheetLoader->property("item").value<QObject *>()->property("sheetMode").toBool());
+        QCOMPARE(devicesDialog->property("headerTitle").toString(), QStringLiteral("Clipboard"));
+
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QString());
+        QVERIFY(devicesDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!devicesDialog->property("opened").toBool());
+
+        // With no paired device the dialog shows the pairing empty state.
+        daemon.snapshot = QJsonObject{
+            {QStringLiteral("devices"), QJsonArray{}},
+            {QStringLiteral("desktop"), QJsonObject{{QStringLiteral("name"), QStringLiteral("aditya")}}},
+            {QStringLiteral("capabilities"), QJsonArray{}},
+        };
+        QVERIFY(QMetaObject::invokeMethod(syncButton, "clicked"));
+        QTRY_VERIFY(devicesDialog->property("opened").toBool());
+        auto *link = window->findChild<QObject *>(QStringLiteral("deviceLink"));
+        QVERIFY(link);
+        QTRY_VERIFY(link->property("devices").toList().isEmpty());
+        bool pairingVisible = false;
+        visualItems.clear();
+        collectVisualItems(window->contentItem(), visualItems);
+        for (QQuickItem *item : visualItems) {
+            if (item->property("text").toString() == QStringLiteral("Pair a phone") && item->isVisible()) {
+                pairingVisible = true;
+                break;
+            }
+        }
+        QVERIFY(pairingVisible);
+        QVERIFY(!card->isVisible());
     }
 
 private:
