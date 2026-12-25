@@ -7580,6 +7580,146 @@ private slots:
         QVERIFY(!card->isVisible());
     }
 
+    void devicesTilesPingShareAndClipboard() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        QVERIFY(QDir().mkpath(vault.filePath(QStringLiteral(".notesmax-sync"))));
+        writeFile(vault.filePath(QStringLiteral(".notesmax-sync/local-admin.token")),
+                  QByteArray("qt-token"));
+        FakeDeviceDaemon daemon("qt-token");
+        QVERIFY(daemon.listen());
+        daemon.snapshot = fakeDeviceSnapshot(QJsonArray{
+            QStringLiteral("ping"), QStringLiteral("clipboard"), QStringLiteral("share")});
+        qputenv("NOTESMAX_SYNC_PORT", QByteArray::number(daemon.port()));
+        qputenv("NOTESMAX_VAULT_DIR", vault.path().toUtf8());
+        QScopeGuard restoreEnv([]() {
+            qunsetenv("NOTESMAX_SYNC_PORT");
+            qunsetenv("NOTESMAX_VAULT_DIR");
+        });
+
+        Backend backend;
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->resize(1024, 768);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *devicesDialog = window->findChild<QObject *>(QStringLiteral("devicesDialog"));
+        QVERIFY(devicesDialog);
+        QVERIFY(QMetaObject::invokeMethod(devicesDialog, "open"));
+        QTRY_VERIFY(devicesDialog->property("opened").toBool());
+
+        auto tileCenter = [&](const QString &id) {
+            QList<QQuickItem *> visualItems;
+            collectVisualItems(window->contentItem(), visualItems);
+            for (QQuickItem *item : visualItems) {
+                if (item->objectName() == QStringLiteral("devicesTile_") + id)
+                    return item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0))
+                        .toPoint();
+            }
+            return QPoint(-1, -1);
+        };
+
+        auto findItem = [&](const QString &name) -> QQuickItem * {
+            QList<QQuickItem *> visualItems;
+            collectVisualItems(window->contentItem(), visualItems);
+            for (QQuickItem *item : visualItems) {
+                if (item->objectName() == name)
+                    return item;
+            }
+            return nullptr;
+        };
+
+        // Ping: clicking the tile rings immediately and shows Ringing… for 2 s.
+        const QPoint pingPoint = tileCenter(QStringLiteral("ping"));
+        QVERIFY(pingPoint.x() >= 0);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pingPoint);
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/ping")));
+        const QJsonObject pingBody =
+            QJsonDocument::fromJson(daemon.postedBodies.last()).object();
+        QCOMPARE(pingBody.value(QStringLiteral("deviceId")).toString(), QStringLiteral("dev1"));
+        auto *pingTitle = findItem(QStringLiteral("pingTileTitle"));
+        QVERIFY(pingTitle);
+        QTRY_COMPARE(pingTitle->property("text").toString(), QStringLiteral("Ringing…"));
+        QTRY_COMPARE_WITH_TIMEOUT(pingTitle->property("text").toString(),
+                                  QStringLiteral("Ping"), 4000);
+        daemon.postedPaths.clear();
+        daemon.postedBodies.clear();
+
+        // Share: one field, auto-detected URL vs text, posted to /local/share.
+        const QPoint sharePoint = tileCenter(QStringLiteral("share"));
+        QVERIFY(sharePoint.x() >= 0);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, sharePoint);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QStringLiteral("share"));
+        auto *shareInput = findItem(QStringLiteral("shareInput"));
+        QVERIFY(shareInput);
+        QTRY_VERIFY(shareInput->isVisible());
+        auto *shareSend = findItem(QStringLiteral("shareSendButton"));
+        QVERIFY(shareSend);
+        QVERIFY(!shareSend->property("enabled").toBool());
+
+        shareInput->setProperty("text", QStringLiteral("https://example.com/article"));
+        auto *kindPill = findItem(QStringLiteral("shareKindPill"));
+        QVERIFY(kindPill);
+        QTRY_VERIFY(kindPill->isVisible());
+        QTRY_VERIFY(shareSend->property("enabled").toBool());
+        QMetaObject::invokeMethod(shareSend, "clicked");
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/share")));
+        QJsonObject shareBody = QJsonDocument::fromJson(daemon.postedBodies.last()).object();
+        QCOMPARE(shareBody.value(QStringLiteral("deviceId")).toString(), QStringLiteral("dev1"));
+        QCOMPARE(shareBody.value(QStringLiteral("kind")).toString(), QStringLiteral("url"));
+        QCOMPARE(shareBody.value(QStringLiteral("text")).toString(),
+                 QStringLiteral("https://example.com/article"));
+        QTRY_COMPARE(shareInput->property("text").toString(), QString());
+
+        daemon.postedPaths.clear();
+        daemon.postedBodies.clear();
+        shareInput->setProperty("text", QStringLiteral("hello from desktop 42"));
+        QTRY_VERIFY(shareSend->property("enabled").toBool());
+        QMetaObject::invokeMethod(shareSend, "clicked");
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/share")));
+        shareBody = QJsonDocument::fromJson(daemon.postedBodies.last()).object();
+        QCOMPARE(shareBody.value(QStringLiteral("kind")).toString(), QStringLiteral("text"));
+        QCOMPARE(shareBody.value(QStringLiteral("text")).toString(),
+                 QStringLiteral("hello from desktop 42"));
+        QTRY_COMPARE(shareInput->property("text").toString(), QString());
+
+        // Clipboard sheet: Send PC clipboard posts the text clipboard to the daemon.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QString());
+        const QPoint clipPoint = tileCenter(QStringLiteral("clipboard"));
+        QVERIFY(clipPoint.x() >= 0);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clipPoint);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QStringLiteral("clipboard"));
+        auto *sendPc = findItem(QStringLiteral("clipboardSendButton"));
+        QVERIFY(sendPc);
+        auto *historyStatus = findItem(QStringLiteral("clipboardHistoryStatus"));
+        QVERIFY(historyStatus);
+        QGuiApplication::clipboard()->setText(QStringLiteral("pc clipboard sample"));
+        daemon.postedPaths.clear();
+        daemon.postedBodies.clear();
+        QTRY_VERIFY(sendPc->property("enabled").toBool());
+        QMetaObject::invokeMethod(sendPc, "clicked");
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/clipboard")));
+        const QJsonObject clipBody =
+            QJsonDocument::fromJson(daemon.postedBodies.last()).object();
+        QCOMPARE(clipBody.value(QStringLiteral("kind")).toString(), QStringLiteral("text"));
+        QCOMPARE(clipBody.value(QStringLiteral("text")).toString(),
+                 QStringLiteral("pc clipboard sample"));
+        auto *feedback = findItem(QStringLiteral("clipboardFeedback"));
+        QVERIFY(feedback);
+        QTRY_COMPARE(feedback->property("text").toString(),
+                     QStringLiteral("Sent to Pixel 8 Pro"));
+    }
+
 private:
     // The character formats the highlighter gives a single line of text.
     static QList<QTextCharFormat> highlightedFormats(const QString &text, int caret = -1) {
