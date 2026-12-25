@@ -381,6 +381,7 @@ public:
     int eventsRequests = 0;
     QStringList postedPaths;
     QList<QByteArray> postedBodies;
+    QList<QByteArray> postedContentTypes;
 
 private:
     void acceptConnections() {
@@ -410,17 +411,21 @@ private:
         const QByteArray method = parts.value(0);
         const QByteArray target = parts.value(1);
         QByteArray adminHeader;
+        QByteArray contentType;
         for (const QByteArray &raw : lines) {
             const QByteArray line = raw.trimmed();
             if (line.toLower().startsWith("x-notesmax-admin-token:"))
                 adminHeader = line.mid(line.indexOf(':') + 1).trimmed();
+            else if (line.toLower().startsWith("content-type:"))
+                contentType = line.mid(line.indexOf(':') + 1).trimmed();
         }
         const QByteArray body = buffer.mid(headerEnd + 4, contentLength);
-        respond(socket, method, target, adminHeader, body);
+        respond(socket, method, target, adminHeader, contentType, body);
     }
 
     void respond(QTcpSocket *socket, const QByteArray &method, const QByteArray &target,
-                 const QByteArray &adminHeader, const QByteArray &body) {
+                 const QByteArray &adminHeader, const QByteArray &contentType,
+                 const QByteArray &body) {
         int status = 200;
         QByteArray responseBody;
         const bool authorized = !unauthorized && adminHeader == m_token;
@@ -444,6 +449,7 @@ private:
         } else if (method == "POST" && target.startsWith("/local/")) {
             postedPaths << QString::fromUtf8(target);
             postedBodies << body;
+            postedContentTypes << contentType;
             status = postStatus;
             responseBody = status == 200 ? QByteArray("{\"ok\":true}")
                                          : QByteArray("{\"error\":\"failed\"}");
@@ -7578,6 +7584,112 @@ private slots:
         }
         QVERIFY(pairingVisible);
         QVERIFY(!card->isVisible());
+    }
+
+    void filesTileUploadsAndShowsReceivedFiles() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        QVERIFY(QDir().mkpath(vault.filePath(QStringLiteral(".notesmax-sync"))));
+        writeFile(vault.filePath(QStringLiteral(".notesmax-sync/local-admin.token")),
+                  QByteArray("qt-token"));
+        FakeDeviceDaemon daemon("qt-token");
+        QVERIFY(daemon.listen());
+        daemon.snapshot = fakeDeviceSnapshot(QJsonArray{QStringLiteral("ping"),
+                                                       QStringLiteral("files")});
+        qputenv("NOTESMAX_SYNC_PORT", QByteArray::number(daemon.port()));
+        qputenv("NOTESMAX_VAULT_DIR", vault.path().toUtf8());
+        QScopeGuard restoreEnv([]() {
+            qunsetenv("NOTESMAX_SYNC_PORT");
+            qunsetenv("NOTESMAX_VAULT_DIR");
+        });
+
+        QTemporaryDir uploadDir;
+        QVERIFY(uploadDir.isValid());
+        const QString uploadPath = uploadDir.filePath(QStringLiteral("hello.txt"));
+        writeFile(uploadPath, QByteArray("hello files"));
+
+        Backend backend;
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->resize(1024, 768);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *devicesDialog = window->findChild<QObject *>(QStringLiteral("devicesDialog"));
+        auto *syncButton = window->findChild<QQuickItem *>(QStringLiteral("syncButton"));
+        auto *link = window->findChild<QObject *>(QStringLiteral("deviceLink"));
+        QVERIFY(devicesDialog && syncButton && link);
+        QVERIFY(QMetaObject::invokeMethod(syncButton, "clicked"));
+        QTRY_VERIFY(devicesDialog->property("opened").toBool());
+        QTRY_COMPARE(link->property("devices").toList().size(), 1);
+
+        // The Files tile opens its sheet with a Send file button.
+        QVERIFY(QMetaObject::invokeMethod(devicesDialog, "handleTile",
+                                          Q_ARG(QVariant, QStringLiteral("files"))));
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QStringLiteral("files"));
+        auto *sheetLoader = window->findChild<QObject *>(QStringLiteral("devicesSheetLoader"));
+        QVERIFY(sheetLoader);
+        QTRY_VERIFY(sheetLoader->property("item").value<QObject *>() != nullptr);
+        QObject *sheetItem = sheetLoader->property("item").value<QObject *>();
+        QVERIFY(sheetItem->property("sheetMode").toBool());
+
+        QList<QQuickItem *> visualItems;
+        collectVisualItems(window->contentItem(), visualItems);
+        bool sendButtonVisible = false;
+        for (QQuickItem *item : visualItems) {
+            if (item->objectName() == QStringLiteral("devicesFilesSendButton") && item->isVisible())
+                sendButtonVisible = true;
+        }
+        QVERIFY(sendButtonVisible);
+
+        // Uploading streams the raw file bytes to /local/files with the admin
+        // token and the JSON content type the daemon's /local gate requires.
+        QVariant uploadId;
+        QVERIFY(QMetaObject::invokeMethod(sheetItem, "uploadUrl",
+                                          Q_RETURN_ARG(QVariant, uploadId),
+                                          Q_ARG(QVariant, QVariant(QUrl::fromLocalFile(uploadPath)))));
+        QVERIFY(!uploadId.toString().isEmpty());
+        QTRY_VERIFY(!daemon.postedPaths.filter(QStringLiteral("/local/files?")).isEmpty());
+        const QString postedPath = daemon.postedPaths.filter(QStringLiteral("/local/files?")).last();
+        const int postedIndex = daemon.postedPaths.lastIndexOf(postedPath);
+        QVERIFY2(postedPath.startsWith(QStringLiteral("/local/files?")), qPrintable(postedPath));
+        QVERIFY2(postedPath.contains(QStringLiteral("name=hello.txt")), qPrintable(postedPath));
+        QVERIFY2(postedPath.contains(QStringLiteral("mime=text/plain")), qPrintable(postedPath));
+        QVERIFY2(postedPath.contains(QStringLiteral("deviceId=dev1")), qPrintable(postedPath));
+        QCOMPARE(daemon.postedBodies.value(postedIndex), QByteArray("hello files"));
+        QVERIFY(daemon.postedContentTypes.value(postedIndex).toLower().contains("application/json"));
+
+        auto filesLabel = [&](const QString &name) -> QString {
+            QList<QQuickItem *> items;
+            collectVisualItems(window->contentItem(), items);
+            for (QQuickItem *item : items) {
+                if (item->objectName() == name)
+                    return item->property("text").toString();
+            }
+            return QString();
+        };
+        QTRY_VERIFY(filesLabel(QStringLiteral("devicesFilesResult"))
+                        .contains(QStringLiteral("hello.txt sent")));
+
+        // An incoming file.received event toasts and appears in the sheet.
+        const QString receivedPath = QStringLiteral("/home/aditya/Downloads/notesmex/photo.jpg");
+        daemon.queueEvent(QStringLiteral("file.received"), QStringLiteral("dev1"),
+                          QJsonObject{{QStringLiteral("id"), QStringLiteral("f1")},
+                                      {QStringLiteral("name"), QStringLiteral("photo.jpg")},
+                                      {QStringLiteral("path"), receivedPath},
+                                      {QStringLiteral("size"), 1234}});
+        auto *toast = window->findChild<QQuickItem *>(QStringLiteral("toastOverlay"));
+        QVERIFY(toast);
+        QTRY_VERIFY(toast->property("message").toString().contains(QStringLiteral("photo.jpg")));
+        QTRY_COMPARE(filesLabel(QStringLiteral("devicesFilesReceivedPath")), receivedPath);
     }
 
 private:
