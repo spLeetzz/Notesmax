@@ -62,6 +62,13 @@ Dialog {
             ai.fetchModels(baseUrlInput.text.trim(), apiKeyInput.text.trim(), true);
     }
 
+    function effectiveEffortLabel() {
+        if (!ai)
+            return "";
+        var effort = ai.effectiveReasoningEffort(draftReasoningMode, modelInput.text.trim());
+        return effort.length > 0 ? effort : qsTr("provider default");
+    }
+
     title: qsTr("AI Autocomplete")
     modal: true
     focus: true
@@ -76,6 +83,7 @@ Dialog {
 
     onAboutToShow: {
         if (ai) {
+            ai.clearFetchedModelsDraft();
             draftEnabled = ai.enabled;
             draftMouseFlickAccept = ai.mouseFlickAccept;
             draftContextTokens = ai.contextTokens;
@@ -98,6 +106,11 @@ Dialog {
             modelFilterField.forceActiveFocus();
         else
             saveButton.forceActiveFocus();
+    }
+
+    onClosed: {
+        if (ai)
+            ai.clearFetchedModelsDraft();
     }
 
     Overlay.modal: Rectangle {
@@ -697,11 +710,7 @@ Dialog {
                 Label {
                     Layout.fillWidth: true
                     visible: !!ai
-                    text: qsTr("Effective effort: %1").arg(root.draftReasoningMode === "auto"
-                                                           ? (ai && ai.activeReasoningEffort.length > 0
-                                                              ? ai.activeReasoningEffort
-                                                              : qsTr("provider default"))
-                                                           : root.draftReasoningMode)
+                    text: qsTr("Effective effort: %1").arg(root.effectiveEffortLabel())
                     color: root.mutedColor
                     font.family: "IBM Plex Mono"
                     font.pixelSize: root.scaledSize(10)

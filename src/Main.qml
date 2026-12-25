@@ -1456,7 +1456,7 @@ ApplicationWindow {
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
                 onCursorPositionChanged: {
                     backend.setCaretPosition(cursorPosition);
-                    if (backend.ai.hasSuggestion || backend.ai.loading)
+                    if (backend.ai.active || backend.ai.hasSuggestion || backend.ai.loading)
                         backend.ai.onCursorMoved(rawText(), cursorPosition,
                                                  selectionStart !== selectionEnd);
                     updateWikiPopup();
@@ -1930,22 +1930,27 @@ ApplicationWindow {
                         return;
                     }
 
-                    if (noMod && event.key === Qt.Key_Tab && backend.ai.hasSuggestion
+                    if (noMod && event.key === Qt.Key_Tab && aiGhostLayer.activeGhost
                             && !wikiPopup.popupVisible) {
-                        if (acceptAiFull()) {
+                        if (acceptAiFull() || backend.ai.provisional) {
                             event.accepted = true;
                             return;
                         }
-                    } else if (noMod && event.key === Qt.Key_Right
-                               && backend.ai.hasSuggestion && aiGhostLayer.atLineEnd
-                               && !wikiPopup.popupVisible) {
-                        if (acceptAiFull()) {
+                    } else if (noMod && event.key === Qt.Key_Right && aiGhostLayer.activeGhost
+                               && aiGhostLayer.atLineEnd && !wikiPopup.popupVisible) {
+                        if (acceptAiFull() || backend.ai.provisional) {
                             event.accepted = true;
                             return;
                         }
-                    } else if (pureCtrl && event.key === Qt.Key_Right && backend.ai.hasSuggestion
+                    } else if (pureCtrl && event.key === Qt.Key_Right && aiGhostLayer.activeGhost
                                && !wikiPopup.popupVisible) {
                         if (acceptAiNextWord()) {
+                            event.accepted = true;
+                            return;
+                        }
+                        // Provisional ghost without a stable word boundary: consume the
+                        // key instead of letting the caret jump away from the stream.
+                        if (backend.ai.provisional) {
                             event.accepted = true;
                             return;
                         }

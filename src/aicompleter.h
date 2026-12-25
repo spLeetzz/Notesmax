@@ -61,7 +61,9 @@ public:
     void setReasoningMode(const QString &mode);
     bool autoLatencyLimited() const { return m_autoLatencyLimited; }
     qint64 lastLatencyMs() const { return m_lastLatencyMs; }
-    QStringList availableModels() const { return m_availableModels; }
+    QStringList availableModels() const {
+        return m_draftModelsUrl.isEmpty() ? m_availableModels : m_draftAvailableModels;
+    }
     bool fetchingModels() const { return m_fetchingModels; }
     QString fetchError() const { return m_fetchError; }
     QString fetchStatus() const { return m_fetchStatus; }
@@ -82,6 +84,9 @@ public:
                                const QString &apiKey, const QString &model);
     Q_INVOKABLE void fetchModels(const QString &baseUrl, const QString &apiKey, bool force = true);
     Q_INVOKABLE void refreshModelsIfStale();
+    Q_INVOKABLE void clearFetchedModelsDraft();
+    Q_INVOKABLE QString effectiveReasoningEffort(const QString &mode,
+                                                 const QString &model) const;
     Q_INVOKABLE void onDocumentEdited(const QString &text, int cursorPosition,
                                       bool hasSelection, bool hasFocus);
     Q_INVOKABLE void onCursorMoved(const QString &text, int cursorPosition,
@@ -162,6 +167,10 @@ private:
     QString m_model;
     QStringList m_availableModels;
     QHash<QString, QString> m_modelReasoningEfforts;
+    QString m_draftModelsUrl;
+    QStringList m_draftAvailableModels;
+    QHash<QString, QString> m_draftModelReasoningEfforts;
+    qint64 m_draftModelsFetchMs = 0;
     QString m_reasoningMode = QStringLiteral("auto");
     bool m_autoLatencyLimited = false;
     qint64 m_lastLatencyMs = 0;

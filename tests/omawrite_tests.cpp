@@ -5140,12 +5140,46 @@ private slots:
                      QStringLiteral("ing a note"),
                      QStringLiteral("I am writ"), QString()),
                  QStringLiteral("ing a note"));
+        // Lowercase words that are not suffix fragments still get the leading space.
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("ask you"),
+                     QStringLiteral("I want to"), QString()),
+                 QStringLiteral(" ask you"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("write the"),
+                     QStringLiteral("Please"), QString()),
+                 QStringLiteral(" write the"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("check the"),
+                     QStringLiteral("We should"), QString()),
+                 QStringLiteral(" check the"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("continue"),
+                     QStringLiteral("Then"), QString()),
+                 QStringLiteral(" continue"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("an answer"),
+                     QStringLiteral("I need"), QString()),
+                 QStringLiteral(" an answer"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("able to go"),
+                     QStringLiteral("I am"), QString()),
+                 QStringLiteral(" able to go"));
 
         // Em dashes and en dashes are replaced cleanly (ASD-STE100 plain style).
+        // A suggestion-initial dash is dropped instead of becoming a leading comma.
         QCOMPARE(AiCompleter::sanitizeSuggestion(
                      QStringLiteral("works — very fast"),
                      QStringLiteral("this "), QString()),
                  QStringLiteral("works, very fast"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("— very fast"),
+                     QStringLiteral("typing"), QString()),
+                 QStringLiteral(" very fast"));
+        QCOMPARE(AiCompleter::sanitizeSuggestion(
+                     QStringLiteral("– fast"),
+                     QStringLiteral("this "), QString()),
+                 QStringLiteral("fast"));
 
         // /models reasoning effort discovery selects lowest allowed effort else none (empty).
         QHash<QString, QString> efforts;
@@ -6529,17 +6563,357 @@ private slots:
         // Twin leg: the QML full-accept path re-triggers at the new caret,
         // and a mid-stream word accept settles its remainder the same way.
         ai->finishAccept(QStringLiteral("Say real answer continues"), 25, false, true);
-        QTRY_COMPARE(ai->suggestion(), QStringLiteral("again more text"));
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral(" again more text"));
         QVERIFY(ai->isProvisional());
         QCOMPARE(completionRequests, 2);
-        QCOMPARE(ai->takeNextWord(), QStringLiteral("again"));
+        QCOMPARE(ai->takeNextWord(), QStringLiteral(" again"));
         QCOMPARE(ai->suggestion(), QStringLiteral(" more text"));
         QVERIFY(!ai->isProvisional());
-        ai->finishAccept(QStringLiteral("Say real answer continuesagain"), 30, false, true);
+        ai->finishAccept(QStringLiteral("Say real answer continues again"), 31, false, true);
         QCOMPARE(ai->takeFullSuggestion(), QStringLiteral(" more text"));
         QVERIFY(!ai->hasSuggestion());
 
         ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiSseDoneFinalizesWithoutServerClose() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                if (buf->mid(headerEnd + 4).size() < contentLength)
+                    return;
+                sock->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                            "Connection: keep-alive\r\n\r\n");
+                sock->write(R"(data: {"choices":[{"delta":{"content":" done now"}}]})" "\n\n");
+                sock->flush();
+                // [DONE] arrives, but the connection is intentionally kept open.
+                QTimer::singleShot(80, sock, [sock]() {
+                    sock->write("data: [DONE]\n\n");
+                    sock->flush();
+                });
+                delete buf;
+            });
+        });
+
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->setDebounceMs(15);
+        ai->configure(true, QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+                      QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+
+        ai->onDocumentEdited(QStringLiteral("I am ready"), 10, false, true);
+        QTRY_COMPARE(ai->suggestion(), QStringLiteral(" done now"));
+        QVERIFY(ai->provisional());
+        // [DONE] must settle the stream even though the server never closes it.
+        QTRY_VERIFY(!ai->loading());
+        QTRY_VERIFY(!ai->provisional());
+        QVERIFY(ai->lastError().isEmpty());
+        QCOMPARE(ai->takeFullSuggestion(), QStringLiteral(" done now"));
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiCursorMoveCancelsPendingRequest() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &completionRequests]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                if (buf->mid(headerEnd + 4).size() < contentLength)
+                    return;
+                ++completionRequests;
+                QTimer::singleShot(250, sock, [sock]() {
+                    const QByteArray payload =
+                        R"({"choices":[{"message":{"role":"assistant","content":" stale text"}}]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                delete buf;
+            });
+        });
+
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+        ai->setDebounceMs(150);
+        ai->configure(true, QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+                      QStringLiteral("sk-test"), QStringLiteral("fast-writer-model"));
+
+        // Caret moves during the debounce window: the pending request is dropped.
+        ai->onDocumentEdited(QStringLiteral("The quick"), 9, false, true);
+        ai->onCursorMoved(QStringLiteral("The quick"), 0, false);
+        QTest::qWait(350);
+        QCOMPARE(completionRequests, 0);
+        QVERIFY(!ai->hasSuggestion());
+        QVERIFY(!ai->loading());
+
+        // Caret moves after the request is in flight: the late reply is discarded.
+        ai->onDocumentEdited(QStringLiteral("The quick"), 9, false, true);
+        QTRY_COMPARE(completionRequests, 1);
+        ai->onCursorMoved(QStringLiteral("The quick"), 0, false);
+        QTest::qWait(450);
+        QVERIFY(!ai->hasSuggestion());
+        QVERIFY(!ai->loading());
+        QCOMPARE(ai->takeFullSuggestion(), QString());
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiModelFetchDraftDoesNotClobberSavedEffort() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int savedFetches = 0;
+        int draftFetches = 0;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &savedFetches, &draftFetches]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                const QString path = headers.section(QLatin1Char(' '), 1, 1);
+                QByteArray payload;
+                if (path.startsWith(QStringLiteral("/a/"))) {
+                    ++savedFetches;
+                    payload = R"({"data":[{"id":"saved-model","reasoning_efforts":["high","low"]}]})";
+                } else {
+                    ++draftFetches;
+                    payload = R"({"data":[{"id":"draft-model","reasoning_efforts":["high"]}]})";
+                }
+                const QByteArray response =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                sock->write(response);
+                sock->flush();
+                sock->disconnectFromHost();
+                delete buf;
+            });
+        });
+
+        const QString baseA = QStringLiteral("http://127.0.0.1:%1/a/v1").arg(server.serverPort());
+        const QString baseB = QStringLiteral("http://127.0.0.1:%1/b/v1").arg(server.serverPort());
+        Backend backend;
+        AiCompleter *ai = backend.ai();
+
+        ai->configure(true, baseA, QStringLiteral("sk-test"), QStringLiteral("saved-model"));
+        QTRY_VERIFY(ai->availableModels().contains(QStringLiteral("saved-model")));
+        QTRY_COMPARE(ai->activeReasoningEffort(), QStringLiteral("low"));
+        QCOMPARE(savedFetches, 1);
+
+        // Dialog fetches a different endpoint's /models before saving.
+        ai->fetchModels(baseB, QStringLiteral("sk-test"), true);
+        QTRY_VERIFY(ai->availableModels().contains(QStringLiteral("draft-model")));
+        QCOMPARE(draftFetches, 1);
+        // Saved provider's effort cache and refresh timestamp are untouched.
+        QCOMPARE(ai->activeReasoningEffort(), QStringLiteral("low"));
+        QCOMPARE(ai->effectiveReasoningEffort(QStringLiteral("auto"),
+                                              QStringLiteral("draft-model")),
+                 QStringLiteral("high"));
+        QCOMPARE(ai->effectiveReasoningEffort(QStringLiteral("auto"),
+                                              QStringLiteral("saved-model")),
+                 QStringLiteral("low"));
+        QCOMPARE(ai->effectiveReasoningEffort(QStringLiteral("none"),
+                                              QStringLiteral("draft-model")),
+                 QString());
+        QCOMPARE(ai->effectiveReasoningEffort(QStringLiteral("high"),
+                                              QStringLiteral("draft-model")),
+                 QStringLiteral("high"));
+
+        // Cancel returns the saved provider's model list.
+        ai->clearFetchedModelsDraft();
+        QCOMPARE(ai->availableModels(), QStringList({QStringLiteral("saved-model")}));
+        QCOMPARE(ai->activeReasoningEffort(), QStringLiteral("low"));
+
+        // A draft fetch for the endpoint the user then saves is promoted
+        // without another /models request.
+        ai->fetchModels(baseB, QStringLiteral("sk-test"), true);
+        QTRY_VERIFY(ai->availableModels().contains(QStringLiteral("draft-model")));
+        QCOMPARE(draftFetches, 2);
+        ai->configure(true, baseB, QStringLiteral("sk-test"), QStringLiteral("draft-model"));
+        QCOMPARE(ai->activeReasoningEffort(), QStringLiteral("high"));
+        QTest::qWait(100);
+        QCOMPARE(draftFetches, 2);
+
+        // configure clears stale fetch error/status text.
+        ai->fetchModels(QString(), QString(), true);
+        QVERIFY(!ai->fetchError().isEmpty());
+        ai->configure(true, baseB, QStringLiteral("sk-test"), QStringLiteral("draft-model"));
+        QCOMPARE(ai->fetchError(), QString());
+        QCOMPARE(ai->fetchStatus(), QString());
+
+        ai->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
+    }
+
+    void aiInlinePreviewSplitIsWidthBounded() {
+        QFont font(QStringLiteral("DejaVu Sans"));
+        font.setPixelSize(14);
+        AiCompleter ai;
+        const QString text = QStringLiteral("the quick brown fox jumps over the lazy dog");
+        const QFontMetricsF metrics(font);
+        const qreal width = metrics.horizontalAdvance(QStringLiteral("the quick brown"));
+        const QVariantMap split = ai.splitInlinePreview(text, font, width);
+        const QString first = split.value(QStringLiteral("firstLine")).toString();
+        const QString rest = split.value(QStringLiteral("rest")).toString();
+        QVERIFY(!first.isEmpty());
+        QCOMPARE(first + rest, text);
+        QVERIFY(metrics.horizontalAdvance(first) <= width);
+        QVERIFY(first.endsWith(QLatin1Char(' ')));
+
+        const QVariantMap tooNarrow = ai.splitInlinePreview(text, font, 0.01);
+        QCOMPARE(tooNarrow.value(QStringLiteral("firstLine")).toString(), QString());
+        QCOMPARE(tooNarrow.value(QStringLiteral("rest")).toString(), text);
+
+        const QVariantMap wide = ai.splitInlinePreview(text, font, 100000.0);
+        QCOMPARE(wide.value(QStringLiteral("firstLine")).toString(), text);
+        QCOMPARE(wide.value(QStringLiteral("rest")).toString(), QString());
+    }
+
+    void aiCursorMoveDuringDebounceCancelsStaleAccept() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        int completionRequests = 0;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            QTcpSocket *sock = server.nextPendingConnection();
+            auto *buf = new QByteArray();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, &completionRequests]() {
+                buf->append(sock->readAll());
+                const int headerEnd = buf->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QString headers = QString::fromUtf8(buf->left(headerEnd));
+                if (headers.startsWith(QStringLiteral("GET "))) {
+                    const QByteArray payload = R"({"data":[]})";
+                    const QByteArray response =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(response);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    delete buf;
+                    return;
+                }
+                int contentLength = 0;
+                for (const QString &line : headers.split(QStringLiteral("\r\n"))) {
+                    if (line.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive))
+                        contentLength = line.mid(15).trimmed().toInt();
+                }
+                if (buf->mid(headerEnd + 4).size() < contentLength)
+                    return;
+                ++completionRequests;
+                const QByteArray payload =
+                    R"({"choices":[{"message":{"role":"assistant","content":" stale reply"}}]})";
+                const QByteArray response =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                sock->write(response);
+                sock->flush();
+                sock->disconnectFromHost();
+                delete buf;
+            });
+        });
+
+        QTemporaryDir vaultDir;
+        QVERIFY(vaultDir.isValid());
+        qputenv("NOTESMAX_VAULT_DIR", vaultDir.path().toUtf8());
+        const auto restoreVaultEnv = qScopeGuard([] { qunsetenv("NOTESMAX_VAULT_DIR"); });
+
+        Backend backend;
+        backend.ai()->setDebounceMs(500);
+        backend.ai()->configure(true,
+                                QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+                                QStringLiteral("sk-inline"),
+                                QStringLiteral("fast-writer-model"));
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        QVERIFY(QMetaObject::invokeMethod(editor, "forceActiveFocus"));
+        QTRY_VERIFY(editor->hasActiveFocus());
+
+        for (char ch : QByteArray("The quick"))
+            QTest::keyClick(window, ch);
+        // Move the caret while the debounced request is still pending.
+        QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        QCOMPARE(editor->property("cursorPosition").toInt(), 0);
+        QTest::qWait(750);
+        QCOMPARE(completionRequests, 0);
+        QVERIFY(!backend.ai()->hasSuggestion());
+        // Tab at the moved caret must never insert a stale suggestion.
+        QTest::keyClick(window, Qt::Key_Tab);
+        QVERIFY(!backend.documentText().contains(QStringLiteral("stale reply")));
+
+        backend.ai()->configure(false, QStringLiteral("https://api.openai.com/v1"), QString(), QString());
     }
 
     void aiTriggersInsideOpenWikilink() {

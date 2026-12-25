@@ -66,7 +66,7 @@ QString buildUserPrompt(const QString &prefix, const QString &suffix, int contex
     QString documentTitle;
     QString lastHeading;
     bool inFence = false;
-    const QStringList lines = prefix.split(QLatin1Char('\n'));
+    const QStringList lines = clippedPrefix.split(QLatin1Char('\n'));
     for (const QString &line : lines) {
         const QString trimmed = line.trimmed();
         if (trimmed.startsWith(QStringLiteral("```"))) {
@@ -180,6 +180,7 @@ struct CompletionStreamState {
     QString rawText; // accumulated choices[0] delta text
     QString errorMessage; // first mid-stream {"error": ...} chunk message
     bool sawDataPayload = false; // a "data:" payload (incl. [DONE]) parsed successfully
+    bool sawDone = false; // a data: [DONE] terminator arrived; the stream is complete
     qint64 firstPreviewElapsedMs = -1; // elapsed at first non-empty cleaned preview, or -1
 };
 
@@ -205,6 +206,7 @@ void processStreamPayload(const QString &payloadText, CompletionStreamState *sta
     if (payload == QStringLiteral("[DONE]")) {
         if (fromDataLine)
             state->sawDataPayload = true;
+        state->sawDone = true;
         return;
     }
 
@@ -514,13 +516,27 @@ void AiCompleter::setReasoningMode(const QString &mode) {
 }
 
 QString AiCompleter::activeReasoningEffort() const {
-    if (m_reasoningMode == QStringLiteral("none"))
+    const QString normalized = normalizeReasoningMode(m_reasoningMode);
+    if (normalized == QStringLiteral("none"))
         return {};
-    if (m_reasoningMode == QStringLiteral("minimal") || m_reasoningMode == QStringLiteral("low")
-            || m_reasoningMode == QStringLiteral("medium") || m_reasoningMode == QStringLiteral("high")
-            || m_reasoningMode == QStringLiteral("xhigh"))
-        return m_reasoningMode;
+    if (normalized != QStringLiteral("auto"))
+        return normalized;
     return m_modelReasoningEfforts.value(m_model.trimmed());
+}
+
+QString AiCompleter::effectiveReasoningEffort(const QString &mode, const QString &model) const {
+    const QString normalized = normalizeReasoningMode(mode);
+    if (normalized == QStringLiteral("none"))
+        return {};
+    if (normalized != QStringLiteral("auto"))
+        return normalized;
+    const QString cleanModel = model.trimmed();
+    if (!m_draftModelsUrl.isEmpty()) {
+        const QString draftEffort = m_draftModelReasoningEfforts.value(cleanModel);
+        if (!draftEffort.isEmpty())
+            return draftEffort;
+    }
+    return m_modelReasoningEfforts.value(cleanModel);
 }
 
 void AiCompleter::configure(bool enabled, const QString &baseUrl,
@@ -538,7 +554,19 @@ void AiCompleter::configure(bool enabled, const QString &baseUrl,
     m_apiKey = cleanKey;
     m_model = cleanModel;
     if (endpointChanged) {
-        m_lastModelsFetchMs = 0;
+        if (!m_draftModelsUrl.isEmpty() && m_draftModelsUrl == effectiveUrl) {
+            // A draft /models fetch already loaded this endpoint from the
+            // settings dialog: promote it instead of refetching.
+            m_availableModels = m_draftAvailableModels;
+            m_modelReasoningEfforts = m_draftModelReasoningEfforts;
+            m_lastModelsFetchMs = m_draftModelsFetchMs;
+        } else {
+            m_lastModelsFetchMs = 0;
+        }
+        m_draftModelsUrl.clear();
+        m_draftAvailableModels.clear();
+        m_draftModelReasoningEfforts.clear();
+        m_draftModelsFetchMs = 0;
     }
 
     saveSettings();
@@ -546,6 +574,11 @@ void AiCompleter::configure(bool enabled, const QString &baseUrl,
     if (valuesChanged) {
         clearLatencyLatch();
         clearNegativeCache();
+    }
+    if (!m_fetchError.isEmpty() || !m_fetchStatus.isEmpty()) {
+        m_fetchError.clear();
+        m_fetchStatus.clear();
+        emit fetchStatusChanged();
     }
     setLastError(QString());
     if (configured()) {
@@ -877,8 +910,13 @@ QString AiCompleter::sanitizeSuggestion(const QString &raw, const QString &prefi
     }
 
     // Never allow em dashes (—) or en dashes (–) in replies (STE plain style).
-    out.replace(QRegularExpression(QStringLiteral("\\s*[\\x{2014}\\x{2013}]\\s*")), QStringLiteral(", "));
-    out.replace(QRegularExpression(QStringLiteral("^,\\s+")), QStringLiteral(", "));
+    // A suggestion-initial dash is dropped; embedded ones become a comma.
+    static const QRegularExpression leadingDashPattern(
+        QStringLiteral("^\\s*[\\x{2014}\\x{2013}]+\\s*"));
+    static const QRegularExpression dashPattern(
+        QStringLiteral("\\s*[\\x{2014}\\x{2013}]+\\s*"));
+    out.remove(leadingDashPattern);
+    out.replace(dashPattern, QStringLiteral(", "));
 
     // Avoid duplicate leading whitespace when prefix already ends with whitespace.
     if (!prefix.isEmpty() && prefix.back().isSpace()) {
@@ -895,54 +933,34 @@ QString AiCompleter::sanitizeSuggestion(const QString &raw, const QString &prefi
             out.prepend(QLatin1Char(' '));
         } else if (isWordChar(prevCh) && firstCh.isLetter()) {
             // Detect standalone next words when models omit leading space (e.g. "how" + "are you").
+            // Only suffix-like fragments that extend the previous word stay glued
+            // ("I am writ" + "ing a note"); everything else gets the separating space.
             int wordEnd = 0;
-            while (wordEnd < out.size() && (out.at(wordEnd).isLetter() || out.at(wordEnd) == QLatin1Char('\'')))
+            while (wordEnd < out.size()
+                   && (out.at(wordEnd).isLetter() || out.at(wordEnd) == QLatin1Char('\'')))
                 ++wordEnd;
             const QString firstToken = out.left(wordEnd).toLower();
             const bool tokenEndsAtBoundary = (wordEnd == out.size())
                 || out.at(wordEnd).isSpace()
                 || !isWordChar(out.at(wordEnd));
-            static const QSet<QString> standaloneStarters = {
-                QStringLiteral("the"), QStringLiteral("a"), QStringLiteral("an"),
-                QStringLiteral("and"), QStringLiteral("or"), QStringLiteral("but"),
-                QStringLiteral("is"), QStringLiteral("are"), QStringLiteral("was"),
-                QStringLiteral("were"), QStringLiteral("be"), QStringLiteral("been"),
-                QStringLiteral("being"), QStringLiteral("to"), QStringLiteral("of"),
-                QStringLiteral("in"), QStringLiteral("on"), QStringLiteral("at"),
-                QStringLiteral("for"), QStringLiteral("with"), QStringLiteral("from"),
-                QStringLiteral("by"), QStringLiteral("about"), QStringLiteral("as"),
-                QStringLiteral("into"), QStringLiteral("that"), QStringLiteral("this"),
-                QStringLiteral("these"), QStringLiteral("those"), QStringLiteral("it"),
-                QStringLiteral("it's"), QStringLiteral("you"), QStringLiteral("you're"),
-                QStringLiteral("we"), QStringLiteral("we're"), QStringLiteral("they"),
-                QStringLiteral("they're"), QStringLiteral("he"), QStringLiteral("she"),
-                QStringLiteral("i"), QStringLiteral("i'm"), QStringLiteral("my"),
-                QStringLiteral("your"), QStringLiteral("our"), QStringLiteral("their"),
-                QStringLiteral("not"), QStringLiteral("no"), QStringLiteral("do"),
-                QStringLiteral("does"), QStringLiteral("did"), QStringLiteral("don't"),
-                QStringLiteral("can"), QStringLiteral("can't"), QStringLiteral("could"),
-                QStringLiteral("will"), QStringLiteral("won't"), QStringLiteral("would"),
-                QStringLiteral("should"), QStringLiteral("must"), QStringLiteral("may"),
-                QStringLiteral("have"), QStringLiteral("has"), QStringLiteral("had"),
-                QStringLiteral("if"), QStringLiteral("when"), QStringLiteral("where"),
-                QStringLiteral("what"), QStringLiteral("why"), QStringLiteral("how"),
-                QStringLiteral("who"), QStringLiteral("which"), QStringLiteral("so"),
-                QStringLiteral("then"), QStringLiteral("than"), QStringLiteral("just"),
-                QStringLiteral("very"), QStringLiteral("more"), QStringLiteral("most"),
-                QStringLiteral("all"), QStringLiteral("some"), QStringLiteral("any"),
-                QStringLiteral("now"), QStringLiteral("here"), QStringLiteral("there"),
-                QStringLiteral("also"), QStringLiteral("still"), QStringLiteral("even"),
-                QStringLiteral("only"), QStringLiteral("because"), QStringLiteral("while"),
-                QStringLiteral("before"), QStringLiteral("after"), QStringLiteral("use"),
-                QStringLiteral("make"), QStringLiteral("get"), QStringLiteral("go"),
-                QStringLiteral("take"), QStringLiteral("give"), QStringLiteral("need"),
-                QStringLiteral("want"), QStringLiteral("know"), QStringLiteral("think"),
-                QStringLiteral("see"), QStringLiteral("work"), QStringLiteral("works"),
-                QStringLiteral("help"), QStringLiteral("keep"), QStringLiteral("show"),
+            static const QSet<QString> continuationSuffixes = {
+                QStringLiteral("s"), QStringLiteral("es"), QStringLiteral("ed"),
+                QStringLiteral("d"), QStringLiteral("ing"), QStringLiteral("ings"),
+                QStringLiteral("er"), QStringLiteral("ers"), QStringLiteral("est"),
+                QStringLiteral("ly"), QStringLiteral("ies"), QStringLiteral("ied"),
+                QStringLiteral("ying"), QStringLiteral("ion"), QStringLiteral("ions"),
+                QStringLiteral("tion"), QStringLiteral("tions"), QStringLiteral("en"),
+                QStringLiteral("e"), QStringLiteral("y"),
             };
-            if (firstCh.isUpper() || (tokenEndsAtBoundary && standaloneStarters.contains(firstToken))) {
+            // Inside an open [[wikilink]] the reply usually finishes the link
+            // target, so a lowercase fragment stays glued to the link text.
+            const int lastOpen = prefix.lastIndexOf(QStringLiteral("[["));
+            const int lastClose = prefix.lastIndexOf(QStringLiteral("]]"));
+            const bool inOpenWikilink = lastOpen > lastClose;
+            const bool isContinuation = tokenEndsAtBoundary
+                && continuationSuffixes.contains(firstToken);
+            if (firstCh.isUpper() || (!isContinuation && !inOpenWikilink))
                 out.prepend(QLatin1Char(' '));
-            }
         }
     }
 
@@ -1046,12 +1064,16 @@ QVariantMap AiCompleter::splitInlinePreview(const QString &text, const QFont &fo
     }
 
     // Find the largest prefix fitting in firstLineMaxWidth, preferring a space boundary.
-    int fit = 0;
-    for (int i = 1; i <= text.size(); ++i) {
-        if (metrics.horizontalAdvance(text.left(i)) > firstLineMaxWidth)
-            break;
-        fit = i;
+    int low = 0;
+    int high = text.size();
+    while (low < high) {
+        const int mid = low + (high - low + 1) / 2;
+        if (metrics.horizontalAdvance(text.left(mid)) <= firstLineMaxWidth)
+            low = mid;
+        else
+            high = mid - 1;
     }
+    const int fit = low;
 
     if (fit == 0) {
         return {
@@ -1099,6 +1121,16 @@ void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey, boo
         return;
     }
 
+    // A fetch for an endpoint other than the saved one is dialog draft state:
+    // clear any earlier draft so stale models never linger while loading.
+    if (normalized != m_baseUrl) {
+        m_draftModelsUrl.clear();
+        m_draftAvailableModels.clear();
+        m_draftModelReasoningEfforts.clear();
+        m_draftModelsFetchMs = 0;
+        emit availableModelsChanged();
+    }
+
     const QUrl url(normalized + QStringLiteral("/models"));
     if (!url.isValid() || (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))) {
         m_fetchError = QStringLiteral("Base URL must start with http:// or https://");
@@ -1124,7 +1156,7 @@ void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey, boo
     QNetworkReply *reply = m_network.get(req);
     m_modelsReply = reply;
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, normalized]() {
         const bool isCurrent = (m_modelsReply == reply);
         if (isCurrent)
             m_modelsReply = nullptr;
@@ -1161,15 +1193,41 @@ void AiCompleter::fetchModels(const QString &baseUrl, const QString &apiKey, boo
             return;
         }
 
-        m_availableModels = models;
-        m_modelReasoningEfforts = discoveredEfforts;
-        m_lastModelsFetchMs = QDateTime::currentMSecsSinceEpoch();
-        saveSettings();
+        const qint64 fetchedMs = QDateTime::currentMSecsSinceEpoch();
+        if (normalized == m_baseUrl) {
+            m_availableModels = models;
+            m_modelReasoningEfforts = discoveredEfforts;
+            m_lastModelsFetchMs = fetchedMs;
+            m_draftModelsUrl.clear();
+            m_draftAvailableModels.clear();
+            m_draftModelReasoningEfforts.clear();
+            m_draftModelsFetchMs = 0;
+            saveSettings();
+        } else {
+            // Draft fetch from the settings dialog: keep the saved endpoint's
+            // effort cache and refresh timestamp untouched.
+            m_draftModelsUrl = normalized;
+            m_draftAvailableModels = models;
+            m_draftModelReasoningEfforts = discoveredEfforts;
+            m_draftModelsFetchMs = fetchedMs;
+        }
         m_fetchError.clear();
         m_fetchStatus = QStringLiteral("Loaded %1 models").arg(models.size());
         emit availableModelsChanged();
         emit fetchStatusChanged();
     });
+}
+
+void AiCompleter::clearFetchedModelsDraft() {
+    if (m_draftModelsUrl.isEmpty() && m_draftAvailableModels.isEmpty()
+            && m_draftModelReasoningEfforts.isEmpty()) {
+        return;
+    }
+    m_draftModelsUrl.clear();
+    m_draftAvailableModels.clear();
+    m_draftModelReasoningEfforts.clear();
+    m_draftModelsFetchMs = 0;
+    emit availableModelsChanged();
 }
 
 bool AiCompleter::canTriggerAt(const QString &text, int cursorPosition, bool hasSelection,
@@ -1467,9 +1525,30 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
         streamState->allBody.append(chunk);
         streamState->buffer.append(chunk);
         drainStreamLines(streamState.get(), false);
+        if (!streamState->sawDone) {
+            // Tolerate a final "data: [DONE]" the provider sent without a newline.
+            const QByteArray partial = streamState->buffer.trimmed();
+            if (partial == "data: [DONE]" || partial == "data:[DONE]") {
+                streamState->sawDataPayload = true;
+                streamState->sawDone = true;
+                streamState->buffer.clear();
+            }
+        }
+        if (streamState->sawDone) {
+            // SSE [DONE] is terminal even if the provider keeps the socket open.
+            // Aborting now finishes the reply; finished() treats this as success.
+            reply->abort();
+            return;
+        }
 
         if (streamState->rawText.isEmpty() || m_lastCursorPosition != anchor
                 || m_lastDocumentText.left(anchor) != prefix)
+            return;
+        // Coalesce previews to at most one emit per 40ms. Throttled chunks
+        // still accumulate in streamState; the next chunk or the finished
+        // handler (which always emits the final text) picks up the latest.
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_lastPreviewEmitMs > 0 && nowMs - m_lastPreviewEmitMs < 40)
             return;
         const QString cleaned = sanitizeSuggestion(streamingPreviewRaw(streamState->rawText),
                                                    prefix, suffix);
@@ -1478,17 +1557,11 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
                 clearSuggestion();
             return;
         }
-        if (streamState->firstPreviewElapsedMs < 0)
-            streamState->firstPreviewElapsedMs =
-                qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs);
         if (cleaned == m_suggestion && m_suggestionAnchor == anchor)
             return;
-        // Coalesce previews to at most one emit per 40ms. Throttled chunks
-        // still accumulate in streamState; the next chunk or the finished
-        // handler (which always emits the final text) picks up the latest.
-        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        if (m_lastPreviewEmitMs > 0 && nowMs - m_lastPreviewEmitMs < 40)
-            return;
+        if (streamState->firstPreviewElapsedMs < 0)
+            streamState->firstPreviewElapsedMs =
+                qMax<qint64>(0, nowMs - startedMs);
         m_lastPreviewEmitMs = nowMs;
         setProvisional(true);
         setSuggestion(cleaned, anchor);
@@ -1520,9 +1593,6 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
 
         setLoading(false);
 
-        if (netErr == QNetworkReply::OperationCanceledError)
-            return;
-
         const qint64 totalElapsedMs =
             qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs);
         // Latency latch measures time-to-first-preview for streamed
@@ -1532,7 +1602,25 @@ void AiCompleter::sendPendingCompletion(bool allowRetry, bool manual, bool omitR
             : totalElapsedMs;
         const QString requestText = prefix + suffix;
 
-        if (netErr != QNetworkReply::NoError) {
+        if (netErr == QNetworkReply::OperationCanceledError && !streamState->sawDone) {
+            // Transfer timeout (or an unexpected cancel) on the current
+            // generation: roll back any provisional preview and surface an
+            // error instead of leaving a stuck, un-acceptable ghost.
+            recordLatency(elapsedMs, manual, false);
+            setLastError(QStringLiteral("AI request timed out."));
+            if (m_suggestionAnchor == anchor)
+                clearSuggestion();
+            rememberNegativeCache(requestText, anchor);
+            return;
+        }
+        // We abort the reply ourselves right after reading data: [DONE]; the
+        // resulting OperationCanceledError is a successful completion.
+        const auto effectiveNetErr =
+            (netErr == QNetworkReply::OperationCanceledError && streamState->sawDone)
+                ? QNetworkReply::NoError
+                : netErr;
+
+        if (effectiveNetErr != QNetworkReply::NoError) {
             if (httpStatus == 400 && allowRetry && hadEffort && body.contains("reasoning_effort")) {
                 // Provider rejected the explicit effort: retry once without it
                 // instead of negative-caching the spot.
