@@ -7580,6 +7580,166 @@ private slots:
         QVERIFY(!card->isVisible());
     }
 
+    void devicesDialogMediaAndRemoteTiles() {
+        QTemporaryDir vault;
+        QVERIFY(vault.isValid());
+        QVERIFY(QDir().mkpath(vault.filePath(QStringLiteral(".notesmax-sync"))));
+        writeFile(vault.filePath(QStringLiteral(".notesmax-sync/local-admin.token")),
+                  QByteArray("qt-token"));
+        FakeDeviceDaemon daemon("qt-token");
+        QVERIFY(daemon.listen());
+        daemon.snapshot = fakeDeviceSnapshot(QJsonArray{
+            QStringLiteral("media"), QStringLiteral("remote")});
+        QJsonArray devices = daemon.snapshot.value(QStringLiteral("devices")).toArray();
+        QJsonObject phone = devices.at(0).toObject();
+        phone.insert(QStringLiteral("media"), QJsonObject{
+            {QStringLiteral("title"), QStringLiteral("Song A")},
+            {QStringLiteral("artist"), QStringLiteral("Artist B")},
+            {QStringLiteral("playing"), true}});
+        devices.replace(0, phone);
+        daemon.snapshot.insert(QStringLiteral("devices"), devices);
+        QJsonObject desktop = daemon.snapshot.value(QStringLiteral("desktop")).toObject();
+        desktop.insert(QStringLiteral("media"), QJsonObject{
+            {QStringLiteral("title"), QStringLiteral("PC Song")},
+            {QStringLiteral("artist"), QStringLiteral("PC Artist")},
+            {QStringLiteral("playing"), false}});
+        daemon.snapshot.insert(QStringLiteral("desktop"), desktop);
+
+        qputenv("NOTESMAX_SYNC_PORT", QByteArray::number(daemon.port()));
+        qputenv("NOTESMAX_VAULT_DIR", vault.path().toUtf8());
+        QScopeGuard restoreEnv([]() {
+            qunsetenv("NOTESMAX_SYNC_PORT");
+            qunsetenv("NOTESMAX_VAULT_DIR");
+        });
+
+        Backend backend;
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> rootObj(component.create());
+        QVERIFY2(rootObj, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(rootObj.data());
+        QVERIFY(window);
+        window->resize(1024, 768);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto findItem = [&](const QString &name) -> QQuickItem * {
+            QList<QQuickItem *> items;
+            collectVisualItems(window->contentItem(), items);
+            for (QQuickItem *item : items) {
+                if (item->objectName() == name)
+                    return item;
+            }
+            return nullptr;
+        };
+        auto clickItem = [&](QQuickItem *item) {
+            const QPointF center = item->mapToScene(QPointF(item->width() / 2.0,
+                                                            item->height() / 2.0));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+        };
+        auto lastPost = [&]() -> QJsonObject {
+            if (daemon.postedBodies.isEmpty())
+                return QJsonObject();
+            return QJsonDocument::fromJson(daemon.postedBodies.last()).object();
+        };
+        auto lastPostFor = [&](const QString &path) -> QJsonObject {
+            for (int i = daemon.postedBodies.size() - 1; i >= 0; --i) {
+                if (daemon.postedPaths.value(i) == path)
+                    return QJsonDocument::fromJson(daemon.postedBodies.at(i)).object();
+            }
+            return QJsonObject();
+        };
+
+        auto *devicesDialog = window->findChild<QObject *>(QStringLiteral("devicesDialog"));
+        auto *syncButton = window->findChild<QQuickItem *>(QStringLiteral("syncButton"));
+        auto *link = window->findChild<QObject *>(QStringLiteral("deviceLink"));
+        QVERIFY(devicesDialog && syncButton && link);
+        QVERIFY(QMetaObject::invokeMethod(syncButton, "clicked"));
+        QTRY_VERIFY(devicesDialog->property("opened").toBool());
+        auto *mediaTile = findItem(QStringLiteral("devicesTile_media"));
+        QVERIFY(mediaTile);
+        QTRY_VERIFY(mediaTile->isVisible());
+        clickItem(mediaTile);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QStringLiteral("media"));
+        QQuickItem *phoneTitle = nullptr;
+        QTRY_VERIFY((phoneTitle = findItem(QStringLiteral("mediaPhoneTitle"))) != nullptr);
+        QCOMPARE(phoneTitle->property("text").toString(), QStringLiteral("Song A"));
+        auto *phoneArtist = findItem(QStringLiteral("mediaPhoneArtist"));
+        QVERIFY(phoneArtist);
+        QCOMPARE(phoneArtist->property("text").toString(), QStringLiteral("Artist B"));
+        auto *pcTitle = findItem(QStringLiteral("mediaPcTitle"));
+        QVERIFY(pcTitle);
+        QVERIFY(pcTitle->isVisible());
+        QCOMPARE(pcTitle->property("text").toString(), QStringLiteral("PC Song \u2014 PC Artist"));
+
+        // Phone and PC controls post /local/media {deviceId, action}.
+        auto *playPause = findItem(QStringLiteral("mediaPhone_playPause"));
+        QVERIFY(playPause);
+        clickItem(playPause);
+        QTRY_VERIFY(daemon.postedPaths.contains(QStringLiteral("/local/media")));
+        QJsonObject body = lastPostFor(QStringLiteral("/local/media"));
+        QCOMPARE(body.value(QStringLiteral("deviceId")).toString(), QStringLiteral("dev1"));
+        QCOMPARE(body.value(QStringLiteral("action")).toString(), QStringLiteral("playPause"));
+
+        auto *pcNext = findItem(QStringLiteral("mediaPc_next"));
+        QVERIFY(pcNext);
+        clickItem(pcNext);
+        QTRY_COMPARE(lastPost().value(QStringLiteral("action")).toString(), QStringLiteral("next"));
+
+        // The "This PC" line hides when the PC player has no media.
+        QJsonObject desktopNoMedia = daemon.snapshot.value(QStringLiteral("desktop")).toObject();
+        desktopNoMedia.remove(QStringLiteral("media"));
+        daemon.snapshot.insert(QStringLiteral("desktop"), desktopNoMedia);
+        QVERIFY(QMetaObject::invokeMethod(link, "refreshDevices"));
+        QTRY_VERIFY(!pcTitle->isVisible());
+
+        // No phone media: the phone line says so.
+        QJsonArray noMediaDevices = daemon.snapshot.value(QStringLiteral("devices")).toArray();
+        QJsonObject bare = noMediaDevices.at(0).toObject();
+        bare.remove(QStringLiteral("media"));
+        noMediaDevices.replace(0, bare);
+        daemon.snapshot.insert(QStringLiteral("devices"), noMediaDevices);
+        QVERIFY(QMetaObject::invokeMethod(link, "refreshDevices"));
+        QTRY_COMPARE(phoneTitle->property("text").toString(), QStringLiteral("No media playing"));
+
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QString());
+
+        // Remote sheet arms on open, shows status + capability fallback line,
+        // disarms on user click and on close.
+        auto *remoteTile = findItem(QStringLiteral("devicesTile_remote"));
+        QVERIFY(remoteTile);
+        clickItem(remoteTile);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QStringLiteral("remote"));
+        QTRY_VERIFY(lastPostFor(QStringLiteral("/local/remote/arm")).value(QStringLiteral("enabled")).toBool());
+        QCOMPARE(lastPostFor(QStringLiteral("/local/remote/arm")).value(QStringLiteral("deviceId")).toString(),
+                 QStringLiteral("dev1"));
+        auto *statusLabel = findItem(QStringLiteral("remoteStatusLabel"));
+        QVERIFY(statusLabel);
+        QCOMPARE(statusLabel->property("text").toString(), QStringLiteral("Remote input active"));
+        auto *capMessage = findItem(QStringLiteral("remoteCapabilityMessage"));
+        QVERIFY(capMessage);
+        QVERIFY(capMessage->isVisible());
+        QVERIFY(capMessage->property("text").toString().contains(QStringLiteral("not reported")));
+
+        auto *armButton = findItem(QStringLiteral("remoteArmButton"));
+        QVERIFY(armButton);
+        clickItem(armButton);
+        QTRY_COMPARE(statusLabel->property("text").toString(), QStringLiteral("Remote input paused"));
+        QTRY_VERIFY(!lastPostFor(QStringLiteral("/local/remote/arm")).value(QStringLiteral("enabled")).toBool());
+        clickItem(armButton);
+        QTRY_COMPARE(statusLabel->property("text").toString(), QStringLiteral("Remote input active"));
+        QTRY_VERIFY(lastPostFor(QStringLiteral("/local/remote/arm")).value(QStringLiteral("enabled")).toBool());
+
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(devicesDialog->property("sheet").toString(), QString());
+        QTRY_VERIFY(!lastPostFor(QStringLiteral("/local/remote/arm")).value(QStringLiteral("enabled")).toBool());
+    }
+
 private:
     // The character formats the highlighter gives a single line of text.
     static QList<QTextCharFormat> highlightedFormats(const QString &text, int caret = -1) {
